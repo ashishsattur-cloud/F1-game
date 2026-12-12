@@ -1,0 +1,247 @@
+export type CameraMode = 'chase' | 'tcam' | 'cockpit' | 'nose' | 'broadcast';
+
+export type WeatherPhase = 'clear' | 'overcast' | 'light_rain' | 'heavy_rain';
+
+export type WeatherPreset = 'dynamic' | 'clear' | 'overcast' | 'light_rain' | 'heavy_rain';
+
+export type TireCompound = 'soft' | 'medium' | 'hard' | 'inter' | 'wet';
+
+export type CircuitId = 'monaco' | 'spa' | 'silverstone' | 'suzuka';
+
+export type SessionType = 'quick_race' | 'qualifying' | 'career_race';
+
+export interface GamepadInputSource {
+  type: 'button' | 'axis';
+  index: number;
+  restValue: number; // e.g., 0 for button, -1 or 0 for axis
+  activeSign: 1 | -1; // direction pressed relative to restValue
+}
+
+export interface GamepadMapping {
+  preferredPadIndex: number | null;
+  steerAxis: number;
+  steerInvert: boolean;
+  throttleSource: GamepadInputSource;
+  brakeSource: GamepadInputSource;
+  shiftUpButton: number;
+  shiftDownButton: number;
+  drsButton: number;
+  ersButton: number;
+  cameraButton: number;
+  pitButton: number;
+  pauseButton: number;
+}
+
+export interface AssistSettings {
+  abs: boolean;
+  tractionControl: boolean;
+  autoGearbox: boolean;
+  racingLine: boolean;
+  steeringSensitivity: number; // 0.5 to 1.5
+  gamepadDeadzone: number; // 0.02 to 0.25
+  audioVolume: number; // 0 to 1
+  muted: boolean;
+  gamepadMapping: GamepadMapping;
+}
+
+export interface TeamSpecs {
+  id: string;
+  name: string;
+  shortName: string;
+  primaryColor: string;
+  secondaryColor: string;
+  accentColor: string;
+  haloColor: string;
+  tier: 1 | 2 | 3;
+  baseAero: number; // 0.90 - 1.05
+  basePower: number; // 0.90 - 1.05
+  baseChassis: number; // 0.90 - 1.05
+  baseTireWear: number; // 0.90 - 1.05
+  contractTargetPosition: number;
+  signingBonus: number;
+  drivers: [
+    { name: string; code: string; number: number; skill: number },
+    { name: string; code: string; number: number; skill: number }
+  ];
+}
+
+export interface CircuitPoint {
+  x: number;
+  y: number;
+  z: number;
+  width?: number;
+  banking?: number;
+}
+
+export interface CircuitDefinition {
+  id: CircuitId;
+  name: string;
+  country: string;
+  inspiration: string;
+  description: string;
+  lengthKm: number;
+  defaultLaps: number;
+  trackWidth: number;
+  skyColorClear: string;
+  skyColorRain: string;
+  groundColor: string;
+  barrierStyle: 'street_wall' | 'forest_armco' | 'airfield_runoff' | 'suzuka_tecpro';
+  points: CircuitPoint[];
+  drsZones: Array<{ startT: number; endT: number }>;
+  pitLaneRange: { entryT: number; boxT: number; exitT: number; side: 1 | -1 };
+  curbRanges: Array<{ startT: number; endT: number; side: 'left' | 'right' | 'both' }>;
+  targetLapTimeSec: number;
+}
+
+export interface DamageState {
+  frontWingLeft: number; // 0 - 100 (100 = pristine)
+  frontWingRight: number; // 0 - 100
+  rearWing: number; // 0 - 100
+  floor: number; // 0 - 100
+  suspension: number; // 0 - 100
+  powerUnit: number; // 0 - 100
+}
+
+export interface TireState {
+  compound: TireCompound;
+  wear: number; // 0 (fresh) - 100 (blown)
+  temp: number; // Celsius
+}
+
+export interface RadioTransmission {
+  id: number;
+  speaker: 'engineer' | 'driver' | 'crew';
+  senderLabel: string;
+  message: string;
+  accentColor: string;
+}
+
+export interface TelemetrySnapshot {
+  speedKmh: number;
+  gear: number; // -1 = R, 0 = N, 1..8
+  rpm: number;
+  maxRpm: number;
+  throttle: number;
+  brake: number;
+  steer: number;
+  ersBattery: number; // 0 - 100
+  ersActive: boolean;
+  drsAvailable: boolean;
+  drsActive: boolean;
+  pitLimiter: boolean;
+  pitRequested: boolean;
+  inPitLane: boolean;
+  pitServingTimer: number;
+  pitTotalTime: number;
+  nextPitCompound: TireCompound;
+  repairInPit: boolean;
+  pitMandatory: boolean;
+  playerPitStops: number;
+  pitPenaltySec: number;
+  lap: number;
+  totalLaps: number;
+  position: number;
+  totalCars: number;
+  currentLapTime: number;
+  lastLapTime: number | null;
+  bestLapTime: number | null;
+  sectorProgress: number; // 0 - 1
+  gapToLeader: number;
+  weatherPhase: WeatherPhase;
+  nextWeatherPhase: WeatherPhase | null;
+  weatherCountdownSec: number;
+  trackWetness: number; // 0 - 1
+  rainIntensity: number; // 0 - 1
+  damage: DamageState;
+  tires: TireState;
+  gForceLat: number;
+  gForceLong: number;
+  racePhase: 'countdown' | 'racing' | 'pitting' | 'finished';
+  podiumCeremonyMode: 'none' | 'victory' | 'podium';
+  countdownLights: number; // 0..5 red lights, -1 = lights out!
+  cameraMode: CameraMode;
+  gamepadConnected: boolean;
+  gamepadName: string;
+  standings: Array<{
+    id: string;
+    name: string;
+    code: string;
+    teamColor: string;
+    position: number;
+    lap: number;
+    progress: number;
+    gapSec: number;
+    bestLap: number | null;
+    isPlayer: boolean;
+    pitting: boolean;
+    pitStops: number;
+    retired: boolean;
+  }>;
+  minimapCars: Array<{
+    id: string;
+    x: number;
+    z: number;
+    color: string;
+    isPlayer: boolean;
+  }>;
+  penaltiesSec: number;
+  offTrackWarning: boolean;
+  activeRadio: RadioTransmission | null;
+  playerTeamShortName: string;
+  playerTeamColor: string;
+}
+
+export interface RnDLevels {
+  aero: number; // 1..5
+  powertrain: number; // 1..5
+  chassis: number; // 1..5
+  tirePreservation: number; // 1..5
+}
+
+export interface DriverStandingEntry {
+  driverCode: string;
+  driverName: string;
+  teamId: string;
+  teamName: string;
+  teamColor: string;
+  points: number;
+  wins: number;
+  podiums: number;
+  isPlayer: boolean;
+}
+
+export interface CareerRaceRecord {
+  round: number;
+  season: number;
+  circuitId: CircuitId;
+  circuitName: string;
+  finishPosition: number;
+  fastestLapSec: number | null;
+  creditsEarned: number;
+  pointsEarned: number;
+  weather: WeatherPhase;
+}
+
+export interface CareerState {
+  driverName: string;
+  driverNumber: number;
+  teamId: string;
+  season: number;
+  roundIndex: number; // 0..3 across the 4 circuits
+  credits: number;
+  reputation: number; // 0..100
+  rnd: RnDLevels;
+  driverStandings: DriverStandingEntry[];
+  raceHistory: CareerRaceRecord[];
+  bestLapsByCircuit: Partial<Record<CircuitId, number>>;
+}
+
+export interface RaceLaunchConfig {
+  mode: SessionType;
+  circuitId: CircuitId;
+  teamId: string;
+  laps: number;
+  weatherPreset: WeatherPreset;
+  startingCompound: TireCompound;
+  gridStartPosition: number;
+}

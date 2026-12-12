@@ -1,0 +1,945 @@
+import { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Award,
+  Camera,
+  CloudRain,
+  Flag,
+  Gamepad2,
+  Pause,
+  Play,
+  Radio,
+  Sun,
+  Trophy,
+  Volume2,
+  VolumeX,
+  Wrench,
+} from 'lucide-react';
+import {
+  AssistSettings,
+  CameraMode,
+  RaceLaunchConfig,
+  TelemetrySnapshot,
+  TireCompound,
+  WeatherPhase,
+} from '../types/game';
+import { CIRCUITS, TIRE_COMPOUND_SPECS } from '../data/teamsAndCircuits';
+import { UpgradeMultipliers } from '../engine/physics';
+import { RaceEngine } from '../engine/RaceEngine';
+
+interface RaceHUDProps {
+  config: RaceLaunchConfig;
+  upgrades: UpgradeMultipliers;
+  assists: AssistSettings;
+  onUpdateAssists: (next: AssistSettings) => void;
+  onRaceFinished: (snap: TelemetrySnapshot) => void;
+  onExitToPaddock: () => void;
+}
+
+function formatClock(sec: number | null): string {
+  if (sec === null) return '--:--.---';
+  const m = Math.floor(sec / 60);
+  const s = sec % 60;
+  return `${m}:${s < 10 ? '0' : ''}${s.toFixed(3)}`;
+}
+
+function damageColor(val: number): string {
+  if (val >= 80) return '#10B981';
+  if (val >= 50) return '#F59E0B';
+  return '#EF4444';
+}
+
+function weatherLabel(w: WeatherPhase): string {
+  switch (w) {
+    case 'clear':
+      return 'Clear Dry';
+    case 'overcast':
+      return 'Overcast';
+    case 'light_rain':
+      return 'Light Rain';
+    case 'heavy_rain':
+      return 'Heavy Storm';
+  }
+}
+
+const CAMERA_LABELS: Record<CameraMode, string> = {
+  chase: 'Chase',
+  tcam: 'T-Cam',
+  cockpit: 'Cockpit',
+  nose: 'Nose',
+  broadcast: 'TV Cam',
+};
+
+export default function RaceHUD({
+  config,
+  upgrades,
+  assists,
+  onUpdateAssists,
+  onRaceFinished,
+  onExitToPaddock,
+}: RaceHUDProps) {
+  const mountRef = useRef<HTMLDivElement>(null);
+  const engineRef = useRef<RaceEngine | null>(null);
+  const finishedHandledRef = useRef(false);
+
+  const [telemetry, setTelemetry] = useState<TelemetrySnapshot | null>(null);
+  const [paused, setPaused] = useState(false);
+  const [showPitPanel, setShowPitPanel] = useState(false);
+  const [finishSummary, setFinishSummary] = useState<TelemetrySnapshot | null>(null);
+  const [showPodiumStandings, setShowPodiumStandings] = useState(false);
+
+  const assistsRef = useRef(assists);
+  assistsRef.current = assists;
+
+  const circuit = CIRCUITS[config.circuitId];
+
+  // Minimap SVG normalization
+  const minimapTransform = useMemo(() => {
+    const pts = circuit.points;
+    let minX = Infinity,
+      maxX = -Infinity,
+      minZ = Infinity,
+      maxZ = -Infinity;
+    pts.forEach((p) => {
+      if (p.x < minX) minX = p.x;
+      if (p.x > maxX) maxX = p.x;
+      if (p.z < minZ) minZ = p.z;
+      if (p.z > maxZ) maxZ = p.z;
+    });
+    const w = Math.max(1, maxX - minX);
+    const h = Math.max(1, maxZ - minZ);
+    const size = 148;
+    const pad = 16;
+    const scale = Math.min((size - pad * 2) / w, (size - pad * 2) / h);
+    const offsetX = (size - w * scale) / 2 - minX * scale;
+    const offsetY = (size - h * scale) / 2 - minZ * scale;
+
+    const pathD =
+      pts
+        .map((p, idx) => {
+          const x = (p.x * scale + offsetX).toFixed(1);
+          const y = (p.z * scale + offsetY).toFixed(1);
+          return `${idx === 0 ? 'M' : 'L'}${x},${y}`;
+        })
+        .join(' ') + ' Z';
+
+    return { size, scale, offsetX, offsetY, pathD };
+  }, [circuit]);
+
+  useEffect(() => {
+    const container = mountRef.current;
+    if (!container) return;
+    finishedHandledRef.current = false;
+
+    const engine = new RaceEngine(
+      container,
+      config,
+      upgrades,
+      assistsRef.current,
+      (snap) => {
+        setTelemetry(snap);
+        if (snap.racePhase === 'finished' && !finishedHandledRef.current) {
+          finishedHandledRef.current = true;
+          setFinishSummary(snap);
+          setShowPodiumStandings(snap.podiumCeremonyMode === 'none');
+          onRaceFinished(snap);
+        }
+      },
+      () => {
+        setPaused((prev) => {
+          const next = !prev;
+          engine.setPaused(next);
+          return next;
+        });
+      }
+    );
+    engineRef.current = engine;
+
+    return () => {
+      engine.dispose();
+      engineRef.current = null;
+    };
+  }, [config]);
+
+  useEffect(() => {
+    engineRef.current?.updateAssists(assists);
+  }, [assists]);
+
+  const togglePause = () => {
+    setPaused((prev) => {
+      const next = !prev;
+      engineRef.current?.setPaused(next);
+      return next;
+    });
+  };
+
+  const handleSelectCamera = (mode: CameraMode) => {
+    engineRef.current?.setCameraMode(mode);
+  };
+
+  const handlePitCompoundSelect = (comp: TireCompound) => {
+    if (!telemetry) return;
+    engineRef.current?.requestPitStop(comp, telemetry.repairInPit);
+  };
+
+  const handlePitRepairToggle = () => {
+    if (!telemetry) return;
+    engineRef.current?.setPitStrategy(telemetry.nextPitCompound, !telemetry.repairInPit);
+  };
+
+  // RPM Shift LED count (15 LEDs)
+  const rpmRatio = telemetry ? Math.min(1, Math.max(0, (telemetry.rpm - 4500) / 8100)) : 0;
+  const litLeds = Math.round(rpmRatio * 15);
+  const gearLabel = !telemetry
+    ? '1'
+    : telemetry.gear === -1
+      ? 'R'
+      : telemetry.gear === 0
+        ? 'N'
+        : String(telemetry.gear);
+
+  return (
+    <div className="relative w-full h-full overflow-hidden bg-[#0B0D11]">
+      {/* Isolated WebGL Viewport Container */}
+      <div ref={mountRef} className="w-full h-full" />
+
+      {/* Top-Left: Position, Lap, Timing & Weather */}
+      {telemetry && telemetry.podiumCeremonyMode === 'none' && (
+        <div className="pointer-events-none absolute top-4 left-4 z-10 flex flex-col gap-2">
+          <div className="bg-[#0B0D11]/88 border border-white/12 rounded-lg px-4 py-2.5 flex items-center gap-5">
+            <div>
+              <div className="text-[10px] uppercase tracking-wider text-slate-400">Position</div>
+              <div className="font-display text-2xl font-bold text-white tabular-nums">
+                P{telemetry.position}
+                <span className="text-sm text-slate-400 font-normal">/{telemetry.totalCars}</span>
+              </div>
+            </div>
+            <div className="h-8 w-px bg-white/10" />
+            <div>
+              <div className="text-[10px] uppercase tracking-wider text-slate-400">Lap</div>
+              <div className="font-display text-2xl font-bold text-white tabular-nums">
+                {telemetry.lap}
+                <span className="text-sm text-slate-400 font-normal">/{telemetry.totalLaps}</span>
+              </div>
+            </div>
+            <div className="h-8 w-px bg-white/10" />
+            <div className="font-mono text-xs tabular-nums space-y-0.5">
+              <div className="text-white font-semibold">
+                LAP {formatClock(telemetry.currentLapTime)}
+              </div>
+              <div className="text-emerald-400">
+                BEST {formatClock(telemetry.bestLapTime)}
+              </div>
+            </div>
+          </div>
+
+          {/* Dynamic Weather & Wetness Readout */}
+          <div className="bg-[#0B0D11]/85 border border-white/12 rounded-lg px-3.5 py-2 flex items-center gap-3 text-xs">
+            {telemetry.rainIntensity > 0.1 ? (
+              <CloudRain className="w-4 h-4 text-cyan-400 shrink-0" />
+            ) : (
+              <Sun className="w-4 h-4 text-amber-400 shrink-0" />
+            )}
+            <div className="font-medium text-white">{weatherLabel(telemetry.weatherPhase)}</div>
+            <span className="text-slate-500">·</span>
+            <div className="font-mono tabular-nums text-cyan-300">
+              Wet {Math.round(telemetry.trackWetness * 100)}%
+            </div>
+            {telemetry.nextWeatherPhase && telemetry.weatherCountdownSec < 20 && (
+              <>
+                <span className="text-slate-500">·</span>
+                <div className="text-amber-300 font-mono tabular-nums">
+                  Next: {weatherLabel(telemetry.nextWeatherPhase)} ({telemetry.weatherCountdownSec}s)
+                </div>
+              </>
+            )}
+          </div>
+
+          {telemetry.pitMandatory && (
+            <div className="bg-[#0B0D11]/85 border border-white/12 rounded-lg px-3.5 py-1.5 flex items-center gap-2.5 text-xs font-mono tabular-nums">
+              <Wrench
+                className={`w-3.5 h-3.5 shrink-0 ${
+                  telemetry.playerPitStops >= 1 ? 'text-emerald-400' : 'text-amber-400'
+                }`}
+              />
+              {telemetry.playerPitStops >= 1 ? (
+                <span className="text-emerald-400 font-semibold">
+                  Pit Stop: Complete ({telemetry.playerPitStops}/1)
+                </span>
+              ) : telemetry.pitRequested ? (
+                <span className="text-amber-300 font-semibold">
+                  Pit Stop: Box This Lap (0/1)
+                </span>
+              ) : (
+                <span className="text-amber-300">
+                  Mandatory Pit: Required (0/1) · {telemetry.playerTeamShortName} Bay
+                </span>
+              )}
+            </div>
+          )}
+
+          {telemetry.activeRadio && (
+            <div className="w-80 bg-[#0B0D11]/92 border border-white/15 rounded-xl px-3.5 py-2.5 shadow-xl">
+              <div className="flex items-center justify-between text-[10px] font-mono uppercase tracking-wider mb-1">
+                <div className="flex items-center gap-1.5 text-white font-semibold">
+                  <Radio className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
+                  <span
+                    className="inline-block w-2 h-2 rounded-sm shrink-0"
+                    style={{ backgroundColor: telemetry.activeRadio.accentColor }}
+                  />
+                  <span>{telemetry.activeRadio.senderLabel}</span>
+                </div>
+                <span className="text-cyan-400">TEAM RADIO</span>
+              </div>
+              <div className="text-xs text-slate-100 leading-snug">
+                &ldquo;{telemetry.activeRadio.message}&rdquo;
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Top-Center: Lights-Out Gantry, In-Pit Tire Picker, DRS, Pit Limiter & Warnings */}
+      {telemetry && (
+        <div className="pointer-events-none absolute top-4 left-1/2 -translate-x-1/2 z-10 flex flex-col items-center gap-2">
+          {telemetry.racePhase === 'countdown' && (
+            <div className="bg-[#0B0D11]/95 border border-white/15 rounded-xl px-6 py-4 flex flex-col items-center gap-3">
+              <div className="flex items-center gap-3">
+                {[0, 1, 2, 3, 4].map((idx) => (
+                  <div
+                    key={idx}
+                    className={`w-6 h-6 rounded-full border ${
+                      idx < telemetry.countdownLights
+                        ? 'bg-[#E10600] border-red-300 shadow-[0_0_16px_rgba(225,6,0,0.85)]'
+                        : 'bg-[#1a0a0a] border-white/15'
+                    }`}
+                  />
+                ))}
+              </div>
+              <div className="font-display text-xs uppercase tracking-widest text-slate-300">
+                Hold Throttle · Wait For Lights Out
+              </div>
+            </div>
+          )}
+
+          {telemetry.racePhase === 'pitting' && (
+            <div className="bg-[#0B0D11]/95 border border-[#E10600] rounded-lg px-5 py-2.5 text-center">
+              <div className="font-display text-sm font-bold text-white uppercase">
+                {telemetry.playerTeamShortName} Pit Crew Servicing · {telemetry.pitServingTimer.toFixed(1)}s
+              </div>
+              <div className="w-56 h-1.5 bg-slate-800 rounded mt-1.5 overflow-hidden mx-auto">
+                <div
+                  className="h-full bg-[#E10600]"
+                  style={{
+                    width: `${Math.max(0, (1 - telemetry.pitServingTimer / telemetry.pitTotalTime) * 100)}%`,
+                  }}
+                />
+              </div>
+            </div>
+          )}
+
+          {(telemetry.inPitLane || telemetry.racePhase === 'pitting') && telemetry.racePhase !== 'finished' && (
+            <div className="pointer-events-auto bg-[#0B0D11]/95 border border-white/20 rounded-xl px-3.5 py-2.5 shadow-2xl space-y-1.5">
+              <div className="flex items-center justify-between gap-4 text-[10px] font-mono uppercase tracking-wider text-slate-300">
+                <span>In-Pit Tire Selection ({telemetry.playerTeamShortName} Bay)</span>
+                <span className="text-amber-300">Click or Keys 1–5</span>
+              </div>
+              <div className="grid grid-cols-5 gap-1.5">
+                {(Object.keys(TIRE_COMPOUND_SPECS) as TireCompound[]).map((comp, idx) => {
+                  const spec = TIRE_COMPOUND_SPECS[comp];
+                  const active = telemetry.nextPitCompound === comp;
+                  return (
+                    <button
+                      key={comp}
+                      onClick={() => handlePitCompoundSelect(comp)}
+                      className={`px-2.5 py-1.5 rounded border text-center cursor-pointer transition-colors ${
+                        active
+                          ? 'bg-[#1B202C] border-white text-white'
+                          : 'bg-[#131720] border-white/10 text-slate-300 hover:border-white/35'
+                      }`}
+                    >
+                      <div className="flex items-center justify-center gap-1">
+                        <span
+                          className="w-2.5 h-2.5 rounded-full inline-block"
+                          style={{ backgroundColor: spec.color }}
+                        />
+                        <span className="font-mono text-xs font-bold">{spec.short}</span>
+                      </div>
+                      <div className="font-mono text-[9px] text-slate-400">Key {idx + 1}</div>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          <div className="flex items-center gap-2">
+            {telemetry.pitLimiter && telemetry.racePhase !== 'pitting' && (
+              <div className="bg-amber-500 text-black font-mono text-xs font-bold px-3 py-1 rounded">
+                PIT LIMITER 80 KM/H
+              </div>
+            )}
+            {telemetry.pitRequested && !telemetry.inPitLane && (
+              <div className="bg-[#E10600] text-white font-mono text-xs font-bold px-3 py-1 rounded">
+                BOX THIS LAP ({telemetry.playerTeamShortName}) · {TIRE_COMPOUND_SPECS[telemetry.nextPitCompound].short}
+              </div>
+            )}
+            {telemetry.drsActive ? (
+              <div className="bg-emerald-500 text-black font-mono text-xs font-bold px-3 py-1 rounded">
+                DRS OPEN
+              </div>
+            ) : telemetry.drsAvailable ? (
+              <div className="bg-emerald-950/90 border border-emerald-400 text-emerald-300 font-mono text-xs font-bold px-3 py-1 rounded">
+                DRS AVAILABLE (F / Y)
+              </div>
+            ) : null}
+            {telemetry.offTrackWarning && (
+              <div className="bg-amber-950/90 border border-amber-400 text-amber-300 font-mono text-xs font-semibold px-3 py-1 rounded">
+                TRACK LIMITS · +{telemetry.penaltiesSec}s
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Top-Right: Camera Mode Switcher, Pit Toggle, Mute & Pause */}
+      {telemetry?.podiumCeremonyMode === 'none' && (
+        <div className="absolute top-4 right-4 z-10 flex items-center gap-2">
+          <div className="bg-[#0B0D11]/88 border border-white/12 rounded-lg p-1 flex items-center gap-1">
+            <Camera className="w-3.5 h-3.5 text-slate-400 mx-1.5" />
+            {(Object.keys(CAMERA_LABELS) as CameraMode[]).map((mode) => (
+              <button
+                key={mode}
+                onClick={() => handleSelectCamera(mode)}
+                className={`px-2.5 py-1 rounded text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                  telemetry?.cameraMode === mode
+                    ? 'bg-[#E10600] text-white'
+                    : 'text-slate-300 hover:text-white hover:bg-white/5'
+                }`}
+              >
+                {CAMERA_LABELS[mode]}
+              </button>
+            ))}
+          </div>
+
+          <button
+            onClick={() => engineRef.current?.triggerDriverRadio()}
+            className="px-3 py-2 rounded-lg bg-[#0B0D11]/88 border border-white/12 text-slate-200 hover:border-cyan-400/60 hover:text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer transition-colors"
+            title="Team Radio Check (R)"
+          >
+            <Radio className="w-3.5 h-3.5 text-cyan-400" />
+            Radio
+          </button>
+
+          <button
+            onClick={() => setShowPitPanel((v) => !v)}
+            className={`px-3 py-2 rounded-lg border text-xs font-semibold flex items-center gap-1.5 cursor-pointer transition-colors ${
+              telemetry?.pitRequested || showPitPanel
+                ? 'bg-[#E10600] border-[#E10600] text-white'
+                : 'bg-[#0B0D11]/88 border-white/12 text-slate-200 hover:border-white/30'
+            }`}
+          >
+            <Wrench className="w-3.5 h-3.5" />
+            Pit
+          </button>
+
+          <button
+            onClick={() => onUpdateAssists({ ...assists, muted: !assists.muted })}
+            className="p-2 rounded-lg bg-[#0B0D11]/88 border border-white/12 text-slate-200 hover:text-white cursor-pointer"
+            title="Mute / Unmute"
+          >
+            {assists.muted ? <VolumeX className="w-4 h-4 text-red-400" /> : <Volume2 className="w-4 h-4" />}
+          </button>
+
+          <button
+            onClick={togglePause}
+            className="p-2 rounded-lg bg-[#0B0D11]/88 border border-white/12 text-slate-200 hover:text-white cursor-pointer"
+            title="Pause (Esc)"
+          >
+            {paused ? <Play className="w-4 h-4" /> : <Pause className="w-4 h-4" />}
+          </button>
+        </div>
+      )}
+
+      {/* Pit Stop Strategy Popover */}
+      {showPitPanel && telemetry && (
+        <div className="absolute top-16 right-4 z-20 w-72 bg-[#131720]/98 border border-white/15 rounded-xl p-4 shadow-2xl space-y-3">
+          <div className="flex items-center justify-between">
+            <h3 className="font-display text-sm font-bold text-white">Pit Wall Strategy</h3>
+            <button
+              onClick={() => setShowPitPanel(false)}
+              className="text-xs text-slate-400 hover:text-white cursor-pointer"
+            >
+              Close
+            </button>
+          </div>
+          {telemetry.pitMandatory && telemetry.playerPitStops === 0 && (
+            <div className="text-[11px] font-mono text-amber-300 bg-[#0B0D11]/80 border border-amber-500/30 rounded px-2.5 py-1.5">
+              Mandatory 1-stop race (or +20s penalty)
+            </div>
+          )}
+          <div className="text-xs text-slate-400 flex items-center justify-between">
+            <span>Next Pit Tire Compound:</span>
+            <span className="font-mono text-[10px] text-slate-400">Keys 1–5 / T · D-Dn</span>
+          </div>
+          <div className="grid grid-cols-5 gap-1.5">
+            {(Object.keys(TIRE_COMPOUND_SPECS) as TireCompound[]).map((comp, idx) => {
+              const spec = TIRE_COMPOUND_SPECS[comp];
+              const active = telemetry.nextPitCompound === comp;
+              return (
+                <button
+                  key={comp}
+                  onClick={() => handlePitCompoundSelect(comp)}
+                  className={`py-2 rounded border text-center cursor-pointer transition-colors ${
+                    active
+                      ? 'bg-[#1B202C] border-white text-white'
+                      : 'bg-[#0B0D11] border-white/10 text-slate-300 hover:border-white/30'
+                  }`}
+                >
+                  <div
+                    className="w-3 h-3 rounded-full mx-auto mb-1"
+                    style={{ backgroundColor: spec.color }}
+                  />
+                  <div className="font-mono text-xs font-bold">{spec.short}</div>
+                  <div className="font-mono text-[9px] text-slate-400">{idx + 1}</div>
+                </button>
+              );
+            })}
+          </div>
+
+          <button
+            onClick={handlePitRepairToggle}
+            className={`w-full py-2 px-3 rounded-md border text-xs font-medium flex items-center justify-between cursor-pointer ${
+              telemetry.repairInPit
+                ? 'bg-[#1B202C] border-emerald-500/60 text-white'
+                : 'bg-[#0B0D11] border-white/10 text-slate-400'
+            }`}
+          >
+            <span>Repair Wings & Floor (+2.1s)</span>
+            <span className="font-mono">{telemetry.repairInPit ? 'ON' : 'OFF'}</span>
+          </button>
+
+          <button
+            onClick={() => {
+              if (telemetry.pitRequested) {
+                engineRef.current?.cancelPitStop();
+              } else {
+                engineRef.current?.requestPitStop(telemetry.nextPitCompound, telemetry.repairInPit);
+              }
+              setShowPitPanel(false);
+            }}
+            className="w-full py-2 rounded-md bg-[#E10600] hover:bg-[#c50500] text-white text-xs font-semibold uppercase tracking-wide cursor-pointer"
+          >
+            {telemetry.pitRequested ? 'Cancel Pit Call' : 'Confirm Box This Lap'}
+          </button>
+        </div>
+      )}
+
+      {/* Bottom-Left: Minimap + Live 5-Zone Damage Schematic + Tires */}
+      {telemetry && telemetry.podiumCeremonyMode === 'none' && (
+        <div className="pointer-events-none absolute bottom-4 left-4 z-10 flex items-end gap-3">
+          {/* Track Minimap */}
+          <div className="bg-[#0B0D11]/88 border border-white/12 rounded-lg p-2">
+            <svg width={minimapTransform.size} height={minimapTransform.size}>
+              <path
+                d={minimapTransform.pathD}
+                fill="none"
+                stroke="#475569"
+                strokeWidth="4"
+                strokeLinejoin="round"
+              />
+              {telemetry.minimapCars.map((c) => {
+                const cx = c.x * minimapTransform.scale + minimapTransform.offsetX;
+                const cy = c.z * minimapTransform.scale + minimapTransform.offsetY;
+                return (
+                  <circle
+                    key={c.id}
+                    cx={cx}
+                    cy={cy}
+                    r={c.isPlayer ? 4.8 : 2.8}
+                    fill={c.isPlayer ? '#E10600' : c.color}
+                    stroke="#ffffff"
+                    strokeWidth={c.isPlayer ? 1.5 : 0.6}
+                  />
+                );
+              })}
+            </svg>
+          </div>
+
+          {/* Car Damage & Tire Wear Telemetry */}
+          <div className="bg-[#0B0D11]/88 border border-white/12 rounded-lg p-3 flex items-center gap-4">
+            {/* SVG F1 Damage Schematic */}
+            <div className="flex flex-col items-center">
+              <svg width="64" height="96" viewBox="0 0 64 96" aria-label="Car Damage Schematic">
+                {/* Front Wing Left & Right */}
+                <rect
+                  x="6"
+                  y="6"
+                  width="24"
+                  height="8"
+                  rx="2"
+                  fill={damageColor(telemetry.damage.frontWingLeft)}
+                />
+                <rect
+                  x="34"
+                  y="6"
+                  width="24"
+                  height="8"
+                  rx="2"
+                  fill={damageColor(telemetry.damage.frontWingRight)}
+                />
+                {/* Nose & Suspension */}
+                <rect
+                  x="27"
+                  y="14"
+                  width="10"
+                  height="22"
+                  rx="2"
+                  fill={damageColor(telemetry.damage.suspension)}
+                />
+                {/* Floor & Sidepods */}
+                <rect
+                  x="16"
+                  y="36"
+                  width="32"
+                  height="28"
+                  rx="4"
+                  fill={damageColor(telemetry.damage.floor)}
+                />
+                {/* Power Unit */}
+                <rect
+                  x="24"
+                  y="44"
+                  width="16"
+                  height="24"
+                  rx="3"
+                  fill={damageColor(telemetry.damage.powerUnit)}
+                />
+                {/* Rear Wing */}
+                <rect
+                  x="14"
+                  y="78"
+                  width="36"
+                  height="10"
+                  rx="2"
+                  fill={damageColor(telemetry.damage.rearWing)}
+                />
+              </svg>
+              <span className="text-[10px] text-slate-400 font-mono">DAMAGE</span>
+            </div>
+
+            {/* Numeric Health + Tire Compound */}
+            <div className="space-y-1.5 text-[11px] font-mono tabular-nums min-w-[120px]">
+              <div className="flex items-center justify-between">
+                <span className="text-slate-400">FW L/R</span>
+                <span className="text-white">
+                  {Math.round(telemetry.damage.frontWingLeft)}/{Math.round(telemetry.damage.frontWingRight)}%
+                </span>
+              </div>
+              <div className="flex items-center justify-between">
+                <span className="text-slate-400">RW / FLR</span>
+                <span className="text-white">
+                  {Math.round(telemetry.damage.rearWing)}/{Math.round(telemetry.damage.floor)}%
+                </span>
+              </div>
+              <div className="flex items-center justify-between">
+                <span className="text-slate-400">PU / SUSP</span>
+                <span className="text-white">
+                  {Math.round(telemetry.damage.powerUnit)}/{Math.round(telemetry.damage.suspension)}%
+                </span>
+              </div>
+              <div className="h-px bg-white/10 my-1" />
+              <div className="flex items-center justify-between">
+                <span
+                  className="font-bold"
+                  style={{ color: TIRE_COMPOUND_SPECS[telemetry.tires.compound].color }}
+                >
+                  {TIRE_COMPOUND_SPECS[telemetry.tires.compound].short} TIRE
+                </span>
+                <span className="text-white">
+                  {Math.round(100 - telemetry.tires.wear)}% · {Math.round(telemetry.tires.temp)}°C
+                </span>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Bottom-Right: RPM LED Shift Bar, Gear, Speedometer, ERS & Input Bars */}
+      {telemetry && telemetry.podiumCeremonyMode === 'none' && (
+        <div className="pointer-events-none absolute bottom-4 right-4 z-10 bg-[#0B0D11]/90 border border-white/12 rounded-xl px-5 py-3.5 w-80 space-y-2.5">
+          {/* 15-LED Shift Light Bar */}
+          <div className="flex items-center gap-1">
+            {Array.from({ length: 15 }).map((_, idx) => {
+              const lit = idx < litLeds;
+              const bg = !lit
+                ? 'bg-slate-800'
+                : idx < 5
+                  ? 'bg-emerald-400'
+                  : idx < 10
+                    ? 'bg-[#E10600]'
+                    : 'bg-cyan-400';
+              return <div key={idx} className={`flex-1 h-2 rounded-xs ${bg}`} />;
+            })}
+          </div>
+
+          <div className="flex items-baseline justify-between">
+            <div className="flex items-baseline gap-2">
+              <span className="font-display text-5xl font-bold text-white leading-none tabular-nums">
+                {gearLabel}
+              </span>
+              <span className="text-[11px] font-mono text-slate-400">
+                {assists.autoGearbox ? 'AUTO' : 'MAN'}
+              </span>
+            </div>
+
+            <div className="text-right">
+              <div className="font-mono text-4xl font-bold text-white leading-none tabular-nums">
+                {telemetry.speedKmh}
+              </div>
+              <div className="text-[10px] font-mono text-slate-400 tracking-wider">
+                KM/H · {telemetry.rpm.toLocaleString()} RPM
+              </div>
+            </div>
+          </div>
+
+          {/* ERS Battery + Throttle/Brake Bars */}
+          <div className="space-y-1.5">
+            <div className="flex items-center gap-2 text-[11px] font-mono tabular-nums">
+              <span className={telemetry.ersActive ? 'text-cyan-300 font-bold' : 'text-slate-400'}>
+                ERS
+              </span>
+              <div className="flex-1 h-2 bg-slate-800 rounded overflow-hidden">
+                <div
+                  className="h-full bg-cyan-400 transition-all"
+                  style={{ width: `${telemetry.ersBattery}%` }}
+                />
+              </div>
+              <span className="text-white w-9 text-right">{telemetry.ersBattery}%</span>
+            </div>
+
+            <div className="grid grid-cols-2 gap-2">
+              <div className="h-1.5 bg-slate-800 rounded overflow-hidden">
+                <div
+                  className="h-full bg-[#E10600]"
+                  style={{ width: `${telemetry.brake * 100}%` }}
+                />
+              </div>
+              <div className="h-1.5 bg-slate-800 rounded overflow-hidden">
+                <div
+                  className="h-full bg-emerald-400"
+                  style={{ width: `${telemetry.throttle * 100}%` }}
+                />
+              </div>
+            </div>
+
+            <div className="flex items-center justify-between text-[10px] font-mono text-slate-400 tabular-nums">
+              <span>
+                G: {telemetry.gForceLat >= 0 ? '+' : ''}
+                {telemetry.gForceLat.toFixed(1)} Lat
+              </span>
+              <span className="flex items-center gap-1">
+                {telemetry.gamepadConnected && <Gamepad2 className="w-3 h-3 text-cyan-400" />}
+                {telemetry.gamepadConnected
+                  ? 'PAD · D-Dn Tire'
+                  : assists.autoGearbox
+                    ? 'KEY · 1-5 Tire · P Pit · R Radio'
+                    : 'KEY · G/Q Shift · 1-5 Tire · R Radio'}
+              </span>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Pause Overlay */}
+      {paused && !finishSummary && (
+        <div className="absolute inset-0 z-30 bg-[#0B0D11]/85 flex items-center justify-center p-6">
+          <div className="w-full max-w-md bg-[#131720] border border-white/15 rounded-xl p-6 space-y-4">
+            <h2 className="font-display text-2xl font-bold text-white">Race Paused</h2>
+            <p className="text-xs text-slate-400">
+              {circuit.name} · {config.laps} Laps
+            </p>
+
+            <div className="grid grid-cols-2 gap-2.5 text-xs">
+              {(
+                [
+                  { key: 'autoGearbox', label: 'Auto Gearbox' },
+                  { key: 'tractionControl', label: 'Traction Control' },
+                  { key: 'abs', label: 'ABS Brakes' },
+                  { key: 'racingLine', label: 'Racing Line' },
+                ] as const
+              ).map((item) => (
+                <button
+                  key={item.key}
+                  onClick={() => onUpdateAssists({ ...assists, [item.key]: !assists[item.key] })}
+                  className={`py-2 px-3 rounded border text-left cursor-pointer ${
+                    assists[item.key]
+                      ? 'bg-[#1B202C] border-emerald-500/60 text-white'
+                      : 'bg-[#0B0D11] border-white/10 text-slate-400'
+                  }`}
+                >
+                  {item.label}: {assists[item.key] ? 'ON' : 'OFF'}
+                </button>
+              ))}
+            </div>
+
+            <div className="flex items-center gap-3 pt-2">
+              <button
+                onClick={togglePause}
+                className="flex-1 py-2.5 bg-[#E10600] hover:bg-[#c50500] text-white text-xs font-semibold uppercase rounded-md cursor-pointer"
+              >
+                Resume Race
+              </button>
+              <button
+                onClick={onExitToPaddock}
+                className="py-2.5 px-4 bg-[#1B202C] hover:bg-[#252c3b] border border-white/15 text-slate-200 text-xs font-semibold uppercase rounded-md cursor-pointer"
+              >
+                Quit to Paddock
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Live 3D Podium Trophy Celebration Bottom Dock */}
+      {finishSummary && finishSummary.podiumCeremonyMode !== 'none' && !showPodiumStandings && (
+        <div className="absolute inset-x-0 bottom-5 z-30 flex justify-center px-6">
+          <div className="w-full max-w-3xl bg-[#0B0D11]/92 border border-amber-400/35 rounded-xl px-6 py-4 shadow-2xl flex flex-wrap items-center justify-between gap-4">
+            <div className="flex items-center gap-4">
+              <div className="w-11 h-11 rounded-lg bg-amber-500/15 border border-amber-400/40 flex items-center justify-center shrink-0">
+                {finishSummary.position === 1 ? (
+                  <Trophy className="w-6 h-6 text-amber-400" />
+                ) : (
+                  <Award className="w-6 h-6 text-slate-200" />
+                )}
+              </div>
+              <div>
+                <div className="text-xs text-amber-300 font-mono uppercase tracking-wider">
+                  {finishSummary.position === 1
+                    ? 'Grand Prix Winner · Championship Trophy'
+                    : `Podium Finish P${finishSummary.position} · ${circuit.name}`}
+                </div>
+                <div className="font-display text-xl font-bold text-white">
+                  {finishSummary.position === 1
+                    ? `${circuit.name} Champion`
+                    : `Finished P${finishSummary.position} on the Podium`}
+                </div>
+              </div>
+            </div>
+
+            <div className="flex items-center gap-4 font-mono tabular-nums text-xs">
+              <div className="text-right">
+                <div className="text-emerald-400 font-semibold">
+                  Best {formatClock(finishSummary.bestLapTime)}
+                </div>
+                <div className="text-slate-400">
+                  Penalties +{finishSummary.penaltiesSec}s
+                </div>
+              </div>
+              <button
+                onClick={() => setShowPodiumStandings(true)}
+                className="px-4 py-2 bg-[#1B202C] hover:bg-[#252c3b] border border-white/15 text-white text-xs font-semibold uppercase tracking-wide rounded-md cursor-pointer whitespace-nowrap"
+              >
+                Race Classification
+              </button>
+              <button
+                onClick={onExitToPaddock}
+                className="px-5 py-2 bg-[#E10600] hover:bg-[#c50500] text-white text-xs font-semibold uppercase tracking-wide rounded-md cursor-pointer whitespace-nowrap"
+              >
+                Return to Paddock
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Post-Race Classification Modal */}
+      {finishSummary && (finishSummary.podiumCeremonyMode === 'none' || showPodiumStandings) && (
+        <div className="absolute inset-0 z-30 bg-[#0B0D11]/88 flex items-center justify-center p-6">
+          <div className="w-full max-w-2xl bg-[#131720] border border-white/15 rounded-xl p-6 space-y-4">
+            <div className="flex items-center justify-between">
+              <div>
+                <div className="text-xs text-slate-400 uppercase tracking-wider">
+                  Checkered Flag · {circuit.name}
+                </div>
+                <h2 className="font-display text-2xl font-bold text-white mt-0.5 flex items-center gap-2">
+                  {finishSummary.position === 1 ? (
+                    <Trophy className="w-5 h-5 text-amber-400" />
+                  ) : (
+                    <Flag className="w-5 h-5 text-[#E10600]" />
+                  )}
+                  Finished P{finishSummary.position}
+                </h2>
+              </div>
+              <div className="text-right font-mono tabular-nums text-xs">
+                <div className="text-emerald-400 font-semibold">
+                  Best Lap: {formatClock(finishSummary.bestLapTime)}
+                </div>
+                <div className="text-slate-400">
+                  Penalties: +{finishSummary.penaltiesSec}s
+                  {finishSummary.pitPenaltySec > 0 ? ` (incl. +${finishSummary.pitPenaltySec}s No Pit)` : ''}
+                </div>
+              </div>
+            </div>
+
+            <div className="max-h-72 overflow-y-auto rounded-lg border border-white/10 bg-[#0B0D11]/70">
+              <table className="w-full text-xs">
+                <thead className="bg-[#1B202C] text-slate-400">
+                  <tr>
+                    <th className="py-2 px-3 text-left">Pos</th>
+                    <th className="py-2 px-3 text-left">Driver</th>
+                    <th className="py-2 px-3 text-right">Pits</th>
+                    <th className="py-2 px-3 text-right">Gap</th>
+                    <th className="py-2 px-3 text-right">Best Lap</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-white/5">
+                  {finishSummary.standings.map((s) => (
+                    <tr
+                      key={s.id}
+                      className={s.isPlayer ? 'bg-[#E10600]/20 text-white font-semibold' : 'text-slate-300'}
+                    >
+                      <td className="py-2 px-3 font-mono tabular-nums">{s.position}</td>
+                      <td className="py-2 px-3 flex items-center gap-2">
+                        <span
+                          className="inline-block w-2.5 h-2.5 rounded-sm"
+                          style={{ backgroundColor: s.teamColor }}
+                        />
+                        {s.name}
+                      </td>
+                      <td className="py-2 px-3 text-right font-mono tabular-nums text-slate-300">
+                        {s.pitStops}
+                      </td>
+                      <td className="py-2 px-3 text-right font-mono tabular-nums">
+                        {s.position === 1 ? 'LEADER' : `+${s.gapSec.toFixed(2)}s`}
+                      </td>
+                      <td className="py-2 px-3 text-right font-mono tabular-nums">
+                        {formatClock(s.bestLap)}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+
+            <div className="flex items-center justify-end gap-3 pt-1">
+              {finishSummary.podiumCeremonyMode !== 'none' && (
+                <button
+                  onClick={() => setShowPodiumStandings(false)}
+                  className="px-5 py-2.5 bg-[#1B202C] hover:bg-[#252c3b] border border-white/15 text-white text-xs font-semibold uppercase tracking-wide rounded-md cursor-pointer"
+                >
+                  Watch Trophy Celebration
+                </button>
+              )}
+              <button
+                onClick={onExitToPaddock}
+                className="px-6 py-2.5 bg-[#E10600] hover:bg-[#c50500] text-white text-xs font-semibold uppercase tracking-wide rounded-md cursor-pointer"
+              >
+                Return to Paddock
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
