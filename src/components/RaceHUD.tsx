@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   Award,
   Camera,
   CloudRain,
@@ -8,6 +9,7 @@ import {
   Pause,
   Play,
   Radio,
+  RotateCcw,
   Sun,
   Trophy,
   Volume2,
@@ -32,6 +34,7 @@ interface RaceHUDProps {
   assists: AssistSettings;
   onUpdateAssists: (next: AssistSettings) => void;
   onRaceFinished: (snap: TelemetrySnapshot) => void;
+  onRestartRace: () => void;
   onExitToPaddock: () => void;
 }
 
@@ -75,6 +78,7 @@ export default function RaceHUD({
   assists,
   onUpdateAssists,
   onRaceFinished,
+  onRestartRace,
   onExitToPaddock,
 }: RaceHUDProps) {
   const mountRef = useRef<HTMLDivElement>(null);
@@ -85,14 +89,20 @@ export default function RaceHUD({
   const [paused, setPaused] = useState(false);
   const [showPitPanel, setShowPitPanel] = useState(false);
   const [finishSummary, setFinishSummary] = useState<TelemetrySnapshot | null>(null);
+  const [dnfSummary, setDnfSummary] = useState<TelemetrySnapshot | null>(null);
+  const [showDnfClassification, setShowDnfClassification] = useState(false);
   const [showPodiumStandings, setShowPodiumStandings] = useState(false);
+  const [showLeaderboard, setShowLeaderboard] = useState(false);
+  const [minimapPit, setMinimapPit] = useState<ReturnType<RaceEngine['getMinimapInfo']> | null>(
+    null
+  );
 
   const assistsRef = useRef(assists);
   assistsRef.current = assists;
 
   const circuit = CIRCUITS[config.circuitId];
 
-  // Minimap SVG normalization
+  // Minimap SVG normalization (includes main track + pit lane loop bounds)
   const minimapTransform = useMemo(() => {
     const pts = circuit.points;
     let minX = Infinity,
@@ -105,6 +115,14 @@ export default function RaceHUD({
       if (p.z < minZ) minZ = p.z;
       if (p.z > maxZ) maxZ = p.z;
     });
+    if (minimapPit) {
+      minimapPit.pitPath.forEach((p) => {
+        if (p.x < minX) minX = p.x;
+        if (p.x > maxX) maxX = p.x;
+        if (p.z < minZ) minZ = p.z;
+        if (p.z > maxZ) maxZ = p.z;
+      });
+    }
     const w = Math.max(1, maxX - minX);
     const h = Math.max(1, maxZ - minZ);
     const size = 148;
@@ -122,8 +140,19 @@ export default function RaceHUD({
         })
         .join(' ') + ' Z';
 
-    return { size, scale, offsetX, offsetY, pathD };
-  }, [circuit]);
+    const pitPathD =
+      minimapPit && minimapPit.pitPath.length >= 2
+        ? minimapPit.pitPath
+            .map((p, idx) => {
+              const x = (p.x * scale + offsetX).toFixed(1);
+              const y = (p.z * scale + offsetY).toFixed(1);
+              return `${idx === 0 ? 'M' : 'L'}${x},${y}`;
+            })
+            .join(' ')
+        : '';
+
+    return { size, scale, offsetX, offsetY, pathD, pitPathD };
+  }, [circuit, minimapPit]);
 
   useEffect(() => {
     const container = mountRef.current;
@@ -137,6 +166,10 @@ export default function RaceHUD({
       assistsRef.current,
       (snap) => {
         setTelemetry(snap);
+        if (snap.racePhase === 'dnf') {
+          setDnfSummary(snap);
+          setShowPitPanel(false);
+        }
         if (snap.racePhase === 'finished' && !finishedHandledRef.current) {
           finishedHandledRef.current = true;
           setFinishSummary(snap);
@@ -150,9 +183,13 @@ export default function RaceHUD({
           engine.setPaused(next);
           return next;
         });
+      },
+      () => {
+        setShowLeaderboard((prev) => !prev);
       }
     );
     engineRef.current = engine;
+    setMinimapPit(engine.getMinimapInfo());
 
     return () => {
       engine.dispose();
@@ -184,6 +221,23 @@ export default function RaceHUD({
   const handlePitRepairToggle = () => {
     if (!telemetry) return;
     engineRef.current?.setPitStrategy(telemetry.nextPitCompound, !telemetry.repairInPit);
+  };
+
+  const commitDnfResultOnce = () => {
+    if (dnfSummary && !finishedHandledRef.current) {
+      finishedHandledRef.current = true;
+      onRaceFinished(dnfSummary);
+    }
+  };
+
+  const handleDnfExitToPaddock = () => {
+    commitDnfResultOnce();
+    onExitToPaddock();
+  };
+
+  const handleOpenDnfClassification = () => {
+    commitDnfResultOnce();
+    setShowDnfClassification(true);
   };
 
   // RPM Shift LED count (15 LEDs)
@@ -337,7 +391,9 @@ export default function RaceHUD({
             </div>
           )}
 
-          {(telemetry.inPitLane || telemetry.racePhase === 'pitting') && telemetry.racePhase !== 'finished' && (
+          {(telemetry.inPitLane || telemetry.racePhase === 'pitting') &&
+            telemetry.racePhase !== 'finished' &&
+            telemetry.racePhase !== 'dnf' && (
             <div className="pointer-events-auto bg-[#0B0D11]/95 border border-white/20 rounded-xl px-3.5 py-2.5 shadow-2xl space-y-1.5">
               <div className="flex items-center justify-between gap-4 text-[10px] font-mono uppercase tracking-wider text-slate-300">
                 <span>In-Pit Tire Selection ({telemetry.playerTeamShortName} Bay)</span>
@@ -422,6 +478,19 @@ export default function RaceHUD({
           </div>
 
           <button
+            onClick={() => setShowLeaderboard((v) => !v)}
+            className={`px-3 py-2 rounded-lg border text-xs font-semibold flex items-center gap-1.5 cursor-pointer transition-colors ${
+              showLeaderboard
+                ? 'bg-[#1B202C] border-cyan-400/70 text-white'
+                : 'bg-[#0B0D11]/88 border-white/12 text-slate-200 hover:border-white/30'
+            }`}
+            title="Live Standings (X)"
+          >
+            Tower
+            <span className="font-mono text-[10px] text-slate-400">X</span>
+          </button>
+
+          <button
             onClick={() => engineRef.current?.triggerDriverRadio()}
             className="px-3 py-2 rounded-lg bg-[#0B0D11]/88 border border-white/12 text-slate-200 hover:border-cyan-400/60 hover:text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer transition-colors"
             title="Team Radio Check (R)"
@@ -459,6 +528,57 @@ export default function RaceHUD({
           </button>
         </div>
       )}
+
+      {/* Compact Live Leaderboard Tower (toggled via X key / Gamepad X) */}
+      {showLeaderboard &&
+        telemetry &&
+        telemetry.podiumCeremonyMode === 'none' &&
+        !showPitPanel &&
+        !finishSummary &&
+        !dnfSummary && (
+          <div className="pointer-events-none absolute top-16 right-4 z-10 w-64 bg-[#0B0D11]/90 border border-white/15 rounded-lg p-2.5 shadow-xl">
+            <div className="flex items-center justify-between pb-1.5 mb-1 border-b border-white/10">
+              <span className="font-display text-[10px] font-bold uppercase tracking-wider text-slate-200">
+                Live Standings
+              </span>
+              <span className="font-mono text-[10px] text-slate-400 tabular-nums">
+                Lap {telemetry.lap}/{telemetry.totalLaps} · X
+              </span>
+            </div>
+            <div className="space-y-0.5">
+              {telemetry.standings.map((s) => {
+                const isFl = telemetry.fastestLapDriverId === s.id;
+                return (
+                  <div
+                    key={s.id}
+                    className={`flex items-center justify-between px-1.5 py-0.5 rounded text-[11px] font-mono tabular-nums ${
+                      s.isPlayer ? 'bg-[#E10600]/25 text-white font-semibold' : 'text-slate-300'
+                    }`}
+                  >
+                    <div className="flex items-center gap-1.5">
+                      <span className="w-4 text-slate-400">{s.position}</span>
+                      <span
+                        className="w-1 h-3 rounded-xs shrink-0"
+                        style={{ backgroundColor: s.teamColor }}
+                      />
+                      <span className="font-semibold tracking-tight">{s.code}</span>
+                      {isFl && <span className="text-[9px] text-cyan-300 font-bold">FL</span>}
+                    </div>
+                    {s.retired ? (
+                      <span className="text-red-400 font-semibold">DNF</span>
+                    ) : s.pitting ? (
+                      <span className="text-amber-400 font-semibold">PIT</span>
+                    ) : s.position === 1 ? (
+                      <span className="text-emerald-400">LDR</span>
+                    ) : (
+                      <span className="text-slate-300">+{s.gapSec.toFixed(1)}s</span>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
 
       {/* Pit Stop Strategy Popover */}
       {showPitPanel && telemetry && (
@@ -537,7 +657,7 @@ export default function RaceHUD({
       {/* Bottom-Left: Minimap + Live 5-Zone Damage Schematic + Tires */}
       {telemetry && telemetry.podiumCeremonyMode === 'none' && (
         <div className="pointer-events-none absolute bottom-4 left-4 z-10 flex items-end gap-3">
-          {/* Track Minimap */}
+          {/* Track Minimap with Pit Lane Loop, Entry Gate & Team Pit Box */}
           <div className="bg-[#0B0D11]/88 border border-white/12 rounded-lg p-2">
             <svg width={minimapTransform.size} height={minimapTransform.size}>
               <path
@@ -547,6 +667,60 @@ export default function RaceHUD({
                 strokeWidth="4"
                 strokeLinejoin="round"
               />
+              {minimapTransform.pitPathD && (
+                <path
+                  d={minimapTransform.pitPathD}
+                  fill="none"
+                  stroke="#22D3EE"
+                  strokeWidth="2.8"
+                  strokeDasharray="4 2"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                />
+              )}
+              {minimapPit && (
+                <>
+                  <circle
+                    cx={minimapPit.pitEntry.x * minimapTransform.scale + minimapTransform.offsetX}
+                    cy={minimapPit.pitEntry.z * minimapTransform.scale + minimapTransform.offsetY}
+                    r={4.2}
+                    fill="#10B981"
+                    stroke="#0B0D11"
+                    strokeWidth={1.2}
+                  />
+                  {(() => {
+                    const bx =
+                      minimapPit.pitBox.x * minimapTransform.scale + minimapTransform.offsetX;
+                    const by =
+                      minimapPit.pitBox.z * minimapTransform.scale + minimapTransform.offsetY;
+                    return (
+                      <g>
+                        <rect
+                          x={bx - 5}
+                          y={by - 5}
+                          width={10}
+                          height={10}
+                          rx={2}
+                          fill="#FACC15"
+                          stroke="#0B0D11"
+                          strokeWidth={1.2}
+                        />
+                        <text
+                          x={bx}
+                          y={by + 0.5}
+                          textAnchor="middle"
+                          dominantBaseline="central"
+                          fontSize="7.5"
+                          fontWeight="800"
+                          fill="#0B0D11"
+                        >
+                          P
+                        </text>
+                      </g>
+                    );
+                  })()}
+                </>
+              )}
               {telemetry.minimapCars.map((c) => {
                 const cx = c.x * minimapTransform.scale + minimapTransform.offsetX;
                 const cy = c.z * minimapTransform.scale + minimapTransform.offsetY;
@@ -563,6 +737,10 @@ export default function RaceHUD({
                 );
               })}
             </svg>
+            <div className="flex items-center justify-between text-[9px] font-mono pt-1 px-0.5 text-slate-400">
+              <span className="text-emerald-400">● Pit Entry</span>
+              <span className="text-amber-300">■ P Pit Box</span>
+            </div>
           </div>
 
           {/* Car Damage & Tire Wear Telemetry */}
@@ -624,7 +802,13 @@ export default function RaceHUD({
                   fill={damageColor(telemetry.damage.rearWing)}
                 />
               </svg>
-              <span className="text-[10px] text-slate-400 font-mono">DAMAGE</span>
+              <span
+                className={`text-[10px] font-mono font-semibold ${
+                  telemetry.playerRetired ? 'text-red-400' : 'text-slate-400'
+                }`}
+              >
+                {telemetry.playerRetired ? 'DNF' : 'DAMAGE'}
+              </span>
             </div>
 
             {/* Numeric Health + Tire Compound */}
@@ -740,10 +924,10 @@ export default function RaceHUD({
               <span className="flex items-center gap-1">
                 {telemetry.gamepadConnected && <Gamepad2 className="w-3 h-3 text-cyan-400" />}
                 {telemetry.gamepadConnected
-                  ? 'PAD · D-Dn Tire'
+                  ? 'PAD · A Cam · X Tower · D-Dn Tire'
                   : assists.autoGearbox
-                    ? 'KEY · 1-5 Tire · P Pit · R Radio'
-                    : 'KEY · G/Q Shift · 1-5 Tire · R Radio'}
+                    ? 'KEY · X Tower · 1-5 Tire · P Pit'
+                    : 'KEY · X Tower · G/Q Shift · P Pit'}
               </span>
             </div>
           </div>
@@ -751,7 +935,7 @@ export default function RaceHUD({
       )}
 
       {/* Pause Overlay */}
-      {paused && !finishSummary && (
+      {paused && !finishSummary && !dnfSummary && (
         <div className="absolute inset-0 z-30 bg-[#0B0D11]/85 flex items-center justify-center p-6">
           <div className="w-full max-w-md bg-[#131720] border border-white/15 rounded-xl p-6 space-y-4">
             <h2 className="font-display text-2xl font-bold text-white">Race Paused</h2>
@@ -790,10 +974,59 @@ export default function RaceHUD({
                 Resume Race
               </button>
               <button
+                onClick={onRestartRace}
+                className="py-2.5 px-4 bg-[#1B202C] hover:bg-[#252c3b] border border-white/15 text-slate-200 text-xs font-semibold uppercase rounded-md cursor-pointer"
+              >
+                Restart
+              </button>
+              <button
                 onClick={onExitToPaddock}
                 className="py-2.5 px-4 bg-[#1B202C] hover:bg-[#252c3b] border border-white/15 text-slate-200 text-xs font-semibold uppercase rounded-md cursor-pointer"
               >
-                Quit to Paddock
+                Paddock
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Terminal Crash / DNF Retirement Dock */}
+      {dnfSummary && !finishSummary && !showDnfClassification && (
+        <div className="absolute inset-x-0 bottom-5 z-30 flex justify-center px-6">
+          <div className="w-full max-w-3xl bg-[#0B0D11]/95 border border-red-500/55 rounded-xl px-6 py-4 shadow-2xl flex flex-wrap items-center justify-between gap-4">
+            <div className="flex items-center gap-4">
+              <div className="w-11 h-11 rounded-lg bg-red-500/15 border border-red-500/40 flex items-center justify-center shrink-0">
+                <AlertTriangle className="w-6 h-6 text-red-400" />
+              </div>
+              <div>
+                <div className="text-xs text-red-400 font-mono uppercase tracking-wider font-semibold">
+                  DNF · Retired From Race
+                </div>
+                <div className="font-display text-xl font-bold text-white">
+                  {dnfSummary.dnfReason ?? 'Terminal Crash Damage'} · Lap {dnfSummary.lap}/{dnfSummary.totalLaps}
+                </div>
+              </div>
+            </div>
+
+            <div className="flex items-center gap-2.5">
+              <button
+                onClick={onRestartRace}
+                className="px-4 py-2 bg-[#E10600] hover:bg-[#c50500] text-white text-xs font-semibold uppercase tracking-wide rounded-md cursor-pointer flex items-center gap-1.5 whitespace-nowrap"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                Restart Race
+              </button>
+              <button
+                onClick={handleOpenDnfClassification}
+                className="px-4 py-2 bg-[#1B202C] hover:bg-[#252c3b] border border-white/15 text-white text-xs font-semibold uppercase tracking-wide rounded-md cursor-pointer whitespace-nowrap"
+              >
+                Race Classification
+              </button>
+              <button
+                onClick={handleDnfExitToPaddock}
+                className="px-4 py-2 bg-[#131720] hover:bg-[#1B202C] border border-white/15 text-slate-200 text-xs font-semibold uppercase tracking-wide rounded-md cursor-pointer whitespace-nowrap"
+              >
+                Return to Paddock
               </button>
             </div>
           </div>
@@ -852,94 +1085,140 @@ export default function RaceHUD({
         </div>
       )}
 
-      {/* Post-Race Classification Modal */}
-      {finishSummary && (finishSummary.podiumCeremonyMode === 'none' || showPodiumStandings) && (
-        <div className="absolute inset-0 z-30 bg-[#0B0D11]/88 flex items-center justify-center p-6">
-          <div className="w-full max-w-2xl bg-[#131720] border border-white/15 rounded-xl p-6 space-y-4">
-            <div className="flex items-center justify-between">
-              <div>
-                <div className="text-xs text-slate-400 uppercase tracking-wider">
-                  Checkered Flag · {circuit.name}
+      {/* Post-Race / DNF Classification Modal */}
+      {(() => {
+        const modalSummary =
+          finishSummary && (finishSummary.podiumCeremonyMode === 'none' || showPodiumStandings)
+            ? finishSummary
+            : dnfSummary && showDnfClassification
+              ? dnfSummary
+              : null;
+        if (!modalSummary) return null;
+        const isDnfModal = modalSummary.playerRetired || modalSummary.racePhase === 'dnf';
+        return (
+          <div className="absolute inset-0 z-30 bg-[#0B0D11]/88 flex items-center justify-center p-6">
+            <div className="w-full max-w-2xl bg-[#131720] border border-white/15 rounded-xl p-6 space-y-4">
+              <div className="flex items-center justify-between">
+                <div>
+                  <div className="text-xs text-slate-400 uppercase tracking-wider">
+                    {isDnfModal ? `Retired (DNF) · ${circuit.name}` : `Checkered Flag · ${circuit.name}`}
+                  </div>
+                  <h2 className="font-display text-2xl font-bold text-white mt-0.5 flex items-center gap-2">
+                    {isDnfModal ? (
+                      <AlertTriangle className="w-5 h-5 text-red-400" />
+                    ) : modalSummary.position === 1 ? (
+                      <Trophy className="w-5 h-5 text-amber-400" />
+                    ) : (
+                      <Flag className="w-5 h-5 text-[#E10600]" />
+                    )}
+                    {isDnfModal
+                      ? `DNF — ${modalSummary.dnfReason ?? 'Retired'}`
+                      : `Finished P${modalSummary.position}`}
+                  </h2>
                 </div>
-                <h2 className="font-display text-2xl font-bold text-white mt-0.5 flex items-center gap-2">
-                  {finishSummary.position === 1 ? (
-                    <Trophy className="w-5 h-5 text-amber-400" />
-                  ) : (
-                    <Flag className="w-5 h-5 text-[#E10600]" />
+                <div className="text-right font-mono tabular-nums text-xs">
+                  <div className="text-emerald-400 font-semibold">
+                    Best Lap: {formatClock(modalSummary.bestLapTime)}
+                  </div>
+                  {modalSummary.fastestLapDriverCode && (
+                    <div className="text-cyan-300">
+                      Fastest Lap: {modalSummary.fastestLapDriverCode} ({formatClock(modalSummary.fastestLapTime)})
+                    </div>
                   )}
-                  Finished P{finishSummary.position}
-                </h2>
-              </div>
-              <div className="text-right font-mono tabular-nums text-xs">
-                <div className="text-emerald-400 font-semibold">
-                  Best Lap: {formatClock(finishSummary.bestLapTime)}
-                </div>
-                <div className="text-slate-400">
-                  Penalties: +{finishSummary.penaltiesSec}s
-                  {finishSummary.pitPenaltySec > 0 ? ` (incl. +${finishSummary.pitPenaltySec}s No Pit)` : ''}
+                  <div className="text-slate-400">
+                    Penalties: +{modalSummary.penaltiesSec}s
+                    {modalSummary.pitPenaltySec > 0 ? ` (incl. +${modalSummary.pitPenaltySec}s No Pit)` : ''}
+                  </div>
                 </div>
               </div>
-            </div>
 
-            <div className="max-h-72 overflow-y-auto rounded-lg border border-white/10 bg-[#0B0D11]/70">
-              <table className="w-full text-xs">
-                <thead className="bg-[#1B202C] text-slate-400">
-                  <tr>
-                    <th className="py-2 px-3 text-left">Pos</th>
-                    <th className="py-2 px-3 text-left">Driver</th>
-                    <th className="py-2 px-3 text-right">Pits</th>
-                    <th className="py-2 px-3 text-right">Gap</th>
-                    <th className="py-2 px-3 text-right">Best Lap</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-white/5">
-                  {finishSummary.standings.map((s) => (
-                    <tr
-                      key={s.id}
-                      className={s.isPlayer ? 'bg-[#E10600]/20 text-white font-semibold' : 'text-slate-300'}
-                    >
-                      <td className="py-2 px-3 font-mono tabular-nums">{s.position}</td>
-                      <td className="py-2 px-3 flex items-center gap-2">
-                        <span
-                          className="inline-block w-2.5 h-2.5 rounded-sm"
-                          style={{ backgroundColor: s.teamColor }}
-                        />
-                        {s.name}
-                      </td>
-                      <td className="py-2 px-3 text-right font-mono tabular-nums text-slate-300">
-                        {s.pitStops}
-                      </td>
-                      <td className="py-2 px-3 text-right font-mono tabular-nums">
-                        {s.position === 1 ? 'LEADER' : `+${s.gapSec.toFixed(2)}s`}
-                      </td>
-                      <td className="py-2 px-3 text-right font-mono tabular-nums">
-                        {formatClock(s.bestLap)}
-                      </td>
+              <div className="max-h-72 overflow-y-auto rounded-lg border border-white/10 bg-[#0B0D11]/70">
+                <table className="w-full text-xs">
+                  <thead className="bg-[#1B202C] text-slate-400">
+                    <tr>
+                      <th className="py-2 px-3 text-left">Pos</th>
+                      <th className="py-2 px-3 text-left">Driver</th>
+                      <th className="py-2 px-3 text-right">Pits</th>
+                      <th className="py-2 px-3 text-right">Gap</th>
+                      <th className="py-2 px-3 text-right">Best Lap</th>
                     </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
+                  </thead>
+                  <tbody className="divide-y divide-white/5">
+                    {modalSummary.standings.map((s) => {
+                      const hasFl = modalSummary.fastestLapDriverId === s.id;
+                      return (
+                        <tr
+                          key={s.id}
+                          className={s.isPlayer ? 'bg-[#E10600]/20 text-white font-semibold' : 'text-slate-300'}
+                        >
+                          <td className="py-2 px-3 font-mono tabular-nums">{s.position}</td>
+                          <td className="py-2 px-3 flex items-center gap-2">
+                            <span
+                              className="inline-block w-2.5 h-2.5 rounded-sm"
+                              style={{ backgroundColor: s.teamColor }}
+                            />
+                            <span className="font-mono text-[11px] text-slate-400">{s.code}</span>
+                            <span>{s.name}</span>
+                            {s.retired && (
+                              <span className="text-[10px] font-mono text-red-400 font-semibold">
+                                (DNF)
+                              </span>
+                            )}
+                          </td>
+                          <td className="py-2 px-3 text-right font-mono tabular-nums text-slate-300">
+                            {s.pitStops}
+                          </td>
+                          <td className="py-2 px-3 text-right font-mono tabular-nums">
+                            {s.retired ? (
+                              <span className="text-red-400 font-bold">DNF</span>
+                            ) : s.position === 1 ? (
+                              'LEADER'
+                            ) : (
+                              `+${s.gapSec.toFixed(2)}s`
+                            )}
+                          </td>
+                          <td className="py-2 px-3 text-right font-mono tabular-nums">
+                            {hasFl && (
+                              <span className="text-cyan-300 font-semibold mr-1.5">+1 FL</span>
+                            )}
+                            {formatClock(s.bestLap)}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
 
-            <div className="flex items-center justify-end gap-3 pt-1">
-              {finishSummary.podiumCeremonyMode !== 'none' && (
+              <div className="flex items-center justify-end gap-3 pt-1">
+                {finishSummary && finishSummary.podiumCeremonyMode !== 'none' && (
+                  <button
+                    onClick={() => setShowPodiumStandings(false)}
+                    className="px-5 py-2.5 bg-[#1B202C] hover:bg-[#252c3b] border border-white/15 text-white text-xs font-semibold uppercase tracking-wide rounded-md cursor-pointer"
+                  >
+                    Watch Trophy Celebration
+                  </button>
+                )}
+                {isDnfModal && (
+                  <button
+                    onClick={onRestartRace}
+                    className="px-5 py-2.5 bg-[#1B202C] hover:bg-[#252c3b] border border-white/15 text-white text-xs font-semibold uppercase tracking-wide rounded-md cursor-pointer flex items-center gap-1.5"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" />
+                    Restart Race
+                  </button>
+                )}
                 <button
-                  onClick={() => setShowPodiumStandings(false)}
-                  className="px-5 py-2.5 bg-[#1B202C] hover:bg-[#252c3b] border border-white/15 text-white text-xs font-semibold uppercase tracking-wide rounded-md cursor-pointer"
+                  onClick={isDnfModal ? handleDnfExitToPaddock : onExitToPaddock}
+                  className="px-6 py-2.5 bg-[#E10600] hover:bg-[#c50500] text-white text-xs font-semibold uppercase tracking-wide rounded-md cursor-pointer"
                 >
-                  Watch Trophy Celebration
+                  Return to Paddock
                 </button>
-              )}
-              <button
-                onClick={onExitToPaddock}
-                className="px-6 py-2.5 bg-[#E10600] hover:bg-[#c50500] text-white text-xs font-semibold uppercase tracking-wide rounded-md cursor-pointer"
-              >
-                Return to Paddock
-              </button>
+              </div>
             </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
     </div>
   );
 }

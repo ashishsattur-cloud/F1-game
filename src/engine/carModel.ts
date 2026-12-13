@@ -33,11 +33,17 @@ export interface F1CarRig {
 export function buildF1CarModel(
   team: TeamSpecs,
   textures: TextureBundle,
-  initialCompound: TireCompound = 'medium'
+  initialCompound: TireCompound = 'medium',
+  driverNumber?: number
 ): F1CarRig {
   const root = new THREE.Group();
+  const extraTextures: THREE.Texture[] = [];
   const chassisGroup = new THREE.Group();
+  chassisGroup.position.y = 0.28;
   root.add(chassisGroup);
+  const chassisBodyAnchor = new THREE.Group();
+  chassisBodyAnchor.position.y = -0.28;
+  chassisGroup.add(chassisBodyAnchor);
 
   const geometries: THREE.BufferGeometry[] = [];
   const materials: THREE.Material[] = [];
@@ -171,13 +177,13 @@ export function buildF1CarModel(
     fin.rotation.x = -0.22;
     floorGroup.add(fin);
   }
-  chassisGroup.add(floorGroup);
+  chassisBodyAnchor.add(floorGroup);
 
   // 2. Monocoque Chassis & Nose Cone
   const tub = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.62, 0.36, 2.35)), paintPrimary);
   tub.position.set(0, 0.34, -0.05);
   tub.castShadow = true;
-  chassisGroup.add(tub);
+  chassisBodyAnchor.add(tub);
 
   // Tapered F1 Nose Cone
   const noseShape = new THREE.Shape();
@@ -200,13 +206,13 @@ export function buildF1CarModel(
   noseMesh.position.set(0, 0.34, -1.2);
   noseMesh.rotation.x = 0.07;
   noseMesh.castShadow = true;
-  chassisGroup.add(noseMesh);
+  chassisBodyAnchor.add(noseMesh);
 
   // Nose accent stripe
   const noseStripe = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.16, 0.03, 1.35)), paintAccent);
   noseStripe.position.set(0, 0.37, -1.78);
   noseStripe.rotation.x = 0.08;
-  chassisGroup.add(noseStripe);
+  chassisBodyAnchor.add(noseStripe);
 
   // 3. Sculpted Sidepods & Radiators
   [-1, 1].forEach((side) => {
@@ -214,17 +220,17 @@ export function buildF1CarModel(
     podMain.position.set(side * 0.48, 0.31, 0.36);
     podMain.rotation.y = side * -0.06;
     podMain.castShadow = true;
-    chassisGroup.add(podMain);
+    chassisBodyAnchor.add(podMain);
 
     // Sidepod intake lip
     const intake = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.42, 0.24, 0.14)), carbonMat);
     intake.position.set(side * 0.49, 0.34, -0.6);
-    chassisGroup.add(intake);
+    chassisBodyAnchor.add(intake);
 
     // Livery stripe along sidepod
     const podStripe = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.05, 0.1, 1.65)), paintSecondary);
     podStripe.position.set(side * 0.71, 0.33, 0.36);
-    chassisGroup.add(podStripe);
+    chassisBodyAnchor.add(podStripe);
   });
 
   // 4. Engine Cover, Airbox Roll Hoop & Shark Fin
@@ -232,20 +238,68 @@ export function buildF1CarModel(
   engineCover.position.set(0, 0.56, 0.92);
   engineCover.rotation.x = 0.09;
   engineCover.castShadow = true;
-  chassisGroup.add(engineCover);
+  chassisBodyAnchor.add(engineCover);
 
   const airbox = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.28, 0.22, 0.42)), paintPrimary);
   airbox.position.set(0, 0.78, 0.35);
-  chassisGroup.add(airbox);
+  chassisBodyAnchor.add(airbox);
 
   const sharkFin = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.03, 0.3, 1.1)), paintPrimary);
   sharkFin.position.set(0, 0.76, 1.15);
-  chassisGroup.add(sharkFin);
+  chassisBodyAnchor.add(sharkFin);
+
+  // Driver Racing Number Decals (Nose Cone + Both Sides of Shark Fin)
+  const displayNum =
+    driverNumber !== undefined && Number.isFinite(driverNumber)
+      ? Math.max(1, Math.min(99, Math.round(driverNumber)))
+      : team.drivers[0].number;
+  const numCanvas = document.createElement('canvas');
+  numCanvas.width = 128;
+  numCanvas.height = 128;
+  const nCtx = numCanvas.getContext('2d')!;
+  nCtx.clearRect(0, 0, 128, 128);
+  nCtx.fillStyle = team.accentColor;
+  nCtx.fillRect(10, 108, 108, 10);
+  nCtx.font = 'italic 900 78px sans-serif';
+  nCtx.textAlign = 'center';
+  nCtx.textBaseline = 'middle';
+  nCtx.lineWidth = 10;
+  nCtx.strokeStyle = '#090d14';
+  nCtx.strokeText(String(displayNum), 64, 58);
+  nCtx.fillStyle = '#ffffff';
+  nCtx.fillText(String(displayNum), 64, 58);
+
+  const numTex = new THREE.CanvasTexture(numCanvas);
+  numTex.colorSpace = THREE.SRGBColorSpace;
+  extraTextures.push(numTex);
+
+  const decalMat = trackMat(
+    new THREE.MeshBasicMaterial({
+      map: numTex,
+      transparent: true,
+      depthWrite: false,
+      polygonOffset: true,
+      polygonOffsetFactor: -2,
+      polygonOffsetUnits: -2,
+    })
+  );
+
+  const noseDecal = new THREE.Mesh(trackGeo(new THREE.PlaneGeometry(0.24, 0.24)), decalMat);
+  noseDecal.position.set(0, 0.445, -1.62);
+  noseDecal.rotation.x = -Math.PI / 2 + 0.08;
+  chassisBodyAnchor.add(noseDecal);
+
+  [-1, 1].forEach((side) => {
+    const finDecal = new THREE.Mesh(trackGeo(new THREE.PlaneGeometry(0.28, 0.24)), decalMat);
+    finDecal.position.set(side * 0.019, 0.77, 1.16);
+    finDecal.rotation.y = side > 0 ? Math.PI / 2 : -Math.PI / 2;
+    chassisBodyAnchor.add(finDecal);
+  });
 
   // T-Cam pod on top of airbox
   const tCamPod = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.24, 0.05, 0.1)), carbonMat);
   tCamPod.position.set(0, 0.92, 0.35);
-  chassisGroup.add(tCamPod);
+  chassisBodyAnchor.add(tCamPod);
 
   // 5. Halo Cockpit Safety Bar & Driver Helmet
   const haloCurve = new THREE.CatmullRomCurve3([
@@ -256,12 +310,12 @@ export function buildF1CarModel(
     new THREE.Vector3(0.24, 0.56, 0.06),
   ]);
   const haloBar = new THREE.Mesh(trackGeo(new THREE.TubeGeometry(haloCurve, 20, 0.028, 8, false)), carbonMat);
-  chassisGroup.add(haloBar);
+  chassisBodyAnchor.add(haloBar);
 
   const haloCenterPillar = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(0.022, 0.026, 0.22, 8)), carbonMat);
   haloCenterPillar.position.set(0, 0.58, -0.55);
   haloCenterPillar.rotation.x = -0.45;
-  chassisGroup.add(haloCenterPillar);
+  chassisBodyAnchor.add(haloCenterPillar);
 
   // Driver Helmet
   const helmetGroup = new THREE.Group();
@@ -272,7 +326,7 @@ export function buildF1CarModel(
   const visor = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.22, 0.07, 0.12)), visorMat);
   visor.position.set(0, 0.58, -0.15);
   helmetGroup.add(visor);
-  chassisGroup.add(helmetGroup);
+  chassisBodyAnchor.add(helmetGroup);
 
   // 6. Cockpit Steering Wheel with LED Shift Bar
   const steeringWheelMesh = new THREE.Group();
@@ -283,12 +337,12 @@ export function buildF1CarModel(
   const wheelDisplay = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.12, 0.06, 0.04)), steeringWheelLedMat);
   wheelDisplay.position.y = 0.01;
   steeringWheelMesh.add(wheelDisplay);
-  chassisGroup.add(steeringWheelMesh);
+  chassisBodyAnchor.add(steeringWheelMesh);
 
   // 7. Front Wing Assembly (Split Left / Right for physical damage)
   const frontWingCenter = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.42, 0.04, 0.42)), carbonMat);
   frontWingCenter.position.set(0, 0.13, -2.52);
-  chassisGroup.add(frontWingCenter);
+  chassisBodyAnchor.add(frontWingCenter);
 
   const buildWingHalf = (side: -1 | 1) => {
     const g = new THREE.Group();
@@ -312,7 +366,7 @@ export function buildF1CarModel(
 
   const frontWingLeft = buildWingHalf(-1);
   const frontWingRight = buildWingHalf(1);
-  chassisGroup.add(frontWingLeft, frontWingRight);
+  chassisBodyAnchor.add(frontWingLeft, frontWingRight);
 
   // 8. Rear Wing Assembly with animated DRS upper plane
   const rearWingGroup = new THREE.Group();
@@ -340,28 +394,28 @@ export function buildF1CarModel(
     rearWingGroup.add(rwEnd);
   });
 
-  chassisGroup.add(rearWingGroup);
+  chassisBodyAnchor.add(rearWingGroup);
 
   // 9. Rear Exhaust & Rain/ERS LED Light
   const exhaust = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(0.055, 0.06, 0.24, 12)), metalMat);
   exhaust.rotation.x = Math.PI / 2;
   exhaust.position.set(0, 0.33, 2.02);
-  chassisGroup.add(exhaust);
+  chassisBodyAnchor.add(exhaust);
 
   const rainLight = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.08, 0.12, 0.05)), rainLightMat);
   rainLight.position.set(0, 0.24, 2.15);
-  chassisGroup.add(rainLight);
+  chassisBodyAnchor.add(rainLight);
 
   // 10. Articulated Wheels, Suspension Arms & Pirelli Compound Sidewalls
   const tireSidewallMeshes: THREE.Mesh[] = [];
   const createWheel = (x: number, z: number, width: number, radius: number) => {
+    // Fixed suspension wishbone arm anchored between chassis tub and wheel hub (never rotates with steering)
+    const arm = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(Math.abs(x) * 0.62, 0.035, 0.08)), carbonMat);
+    arm.position.set(x - Math.sign(x) * Math.abs(x) * 0.35, radius, z);
+    root.add(arm);
+
     const pivot = new THREE.Group();
     pivot.position.set(x, radius, z);
-
-    // Suspension wishbone arm connecting to chassis
-    const arm = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(Math.abs(x) * 0.62, 0.035, 0.08)), carbonMat);
-    arm.position.set(-Math.sign(x) * Math.abs(x) * 0.35, 0, 0);
-    pivot.add(arm);
 
     const spin = new THREE.Group();
     pivot.add(spin);
@@ -495,10 +549,11 @@ export function buildF1CarModel(
       rl.spin.rotation.x -= spinDelta;
       rr.spin.rotation.x -= spinDelta;
 
-      chassisGroup.rotation.z = suspensionRoll;
-      chassisGroup.rotation.x = suspensionPitch;
+      chassisGroup.rotation.z = THREE.MathUtils.clamp(suspensionRoll, -0.045, 0.045);
+      chassisGroup.rotation.x = THREE.MathUtils.clamp(suspensionPitch, -0.04, 0.04);
     },
     dispose: () => {
+      extraTextures.forEach((t) => t.dispose());
       geometries.forEach((g) => g.dispose());
       materials.forEach((m) => m.dispose());
     },

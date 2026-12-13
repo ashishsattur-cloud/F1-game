@@ -10,9 +10,10 @@ import { detectSoftwareWebGL } from '../engine/RaceEngine';
 interface GarageViewportProps {
   teamId: string;
   compound: TireCompound;
+  driverNumber?: number;
 }
 
-export default function GarageViewport({ teamId, compound }: GarageViewportProps) {
+export default function GarageViewport({ teamId, compound, driverNumber }: GarageViewportProps) {
   const mountRef = useRef<HTMLDivElement>(null);
   const sceneRef = useRef<THREE.Scene | null>(null);
   const carRef = useRef<F1CarRig | null>(null);
@@ -108,7 +109,7 @@ export default function GarageViewport({ teamId, compound }: GarageViewportProps
     texturesRef.current = textures;
 
     const initialTeam = TEAMS.find((t) => t.id === teamId) ?? TEAMS[0];
-    const rig = buildF1CarModel(initialTeam, textures, compound);
+    const rig = buildF1CarModel(initialTeam, textures, compound, driverNumber);
     rig.root.position.y = 0.14;
     scene.add(rig.root);
     carRef.current = rig;
@@ -198,12 +199,12 @@ export default function GarageViewport({ teamId, compound }: GarageViewportProps
       carRef.current.dispose();
     }
     const nextTeam = TEAMS.find((t) => t.id === teamId) ?? TEAMS[0];
-    const nextRig = buildF1CarModel(nextTeam, textures, compound);
+    const nextRig = buildF1CarModel(nextTeam, textures, compound, driverNumber);
     nextRig.root.position.y = 0.14;
     nextRig.root.rotation.y = prevRot;
     scene.add(nextRig.root);
     carRef.current = nextRig;
-  }, [teamId]);
+  }, [teamId, driverNumber]);
 
   useEffect(() => {
     carRef.current?.setTireCompound(compound);

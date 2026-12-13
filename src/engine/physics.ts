@@ -39,6 +39,10 @@ export interface CarDynamicState {
   pitLimiter: boolean;
   onCurb: boolean;
   offTrack: boolean;
+  retired: boolean;
+  dnfReason: string | null;
+  severeImpactCount: number;
+  impactCooldown: number;
 }
 
 export interface PhysicsInputs {
@@ -49,6 +53,7 @@ export interface PhysicsInputs {
   shiftDown: boolean;
   drsToggle: boolean;
   ersHold: boolean;
+  slipstream?: number; // 0..1 aerodynamic tow strength
 }
 
 export interface PhysicsStepEvents {
@@ -58,6 +63,7 @@ export interface PhysicsStepEvents {
   impactWorldPos: THREE.Vector3 | null;
   bottomingSparks: boolean;
   lateralSlipRatio: number;
+  retiredNow: boolean;
 }
 
 export interface UpgradeMultipliers {
@@ -111,7 +117,91 @@ export function createInitialCarState(
     pitLimiter: false,
     onCurb: false,
     offTrack: false,
+    retired: false,
+    dnfReason: null,
+    severeImpactCount: 0,
+    impactCooldown: 0,
   };
+}
+
+export function applyCollisionDamage(
+  car: CarDynamicState,
+  impactMag: number,
+  localFront: number,
+  localSide: number
+): boolean {
+  if (car.retired || impactMag <= 4.5) return false;
+
+  if (impactMag > 6.5 && car.impactCooldown <= 0) {
+    car.severeImpactCount += 1;
+    car.impactCooldown = 1.0;
+  }
+
+  const dmgAmount = THREE.MathUtils.clamp((impactMag - 4.0) * 2.45, 2, 42);
+
+  if (localFront < -0.25) {
+    if (localSide <= 0.1) {
+      car.damage.frontWingRight = Math.max(0, car.damage.frontWingRight - dmgAmount);
+    }
+    if (localSide >= -0.1) {
+      car.damage.frontWingLeft = Math.max(0, car.damage.frontWingLeft - dmgAmount);
+    }
+    car.damage.suspension = Math.max(0, car.damage.suspension - dmgAmount * 0.48);
+    car.damage.floor = Math.max(0, car.damage.floor - dmgAmount * 0.22);
+  } else if (localFront > 0.35) {
+    car.damage.rearWing = Math.max(0, car.damage.rearWing - dmgAmount * 0.85);
+    car.damage.powerUnit = Math.max(0, car.damage.powerUnit - dmgAmount * 0.45);
+    car.damage.suspension = Math.max(0, car.damage.suspension - dmgAmount * 0.25);
+  } else {
+    car.damage.floor = Math.max(0, car.damage.floor - dmgAmount * 0.58);
+    car.damage.suspension = Math.max(0, car.damage.suspension - dmgAmount * 0.5);
+    car.damage.powerUnit = Math.max(0, car.damage.powerUnit - dmgAmount * 0.28);
+    if (localSide > 0) {
+      car.damage.frontWingLeft = Math.max(0, car.damage.frontWingLeft - dmgAmount * 0.35);
+    } else {
+      car.damage.frontWingRight = Math.max(0, car.damage.frontWingRight - dmgAmount * 0.35);
+    }
+  }
+
+  // First serious crash protection: car enters limp-mode rather than instant DNF
+  if (car.severeImpactCount <= 1) {
+    car.damage.powerUnit = Math.max(24, car.damage.powerUnit);
+    car.damage.suspension = Math.max(22, car.damage.suspension);
+    car.damage.floor = Math.max(25, car.damage.floor);
+    return false;
+  }
+
+  const avgHealth =
+    (car.damage.frontWingLeft +
+      car.damage.frontWingRight +
+      car.damage.rearWing +
+      car.damage.floor +
+      car.damage.suspension +
+      car.damage.powerUnit) /
+    6;
+
+  if (car.damage.powerUnit <= 8) {
+    car.retired = true;
+    car.dnfReason = 'Power Unit Failure';
+  } else if (car.damage.suspension <= 8) {
+    car.retired = true;
+    car.dnfReason = 'Suspension Collapse';
+  } else if (
+    (avgHealth < 36 && car.severeImpactCount >= 2) ||
+    (car.severeImpactCount >= 3 && impactMag > 10.5)
+  ) {
+    car.retired = true;
+    car.dnfReason = 'Terminal Crash Damage';
+  }
+
+  if (car.retired) {
+    car.ersActive = false;
+    car.drsActive = false;
+    car.drsAvailable = false;
+    return true;
+  }
+
+  return false;
 }
 
 const _fwd = new THREE.Vector3();
@@ -137,7 +227,12 @@ export function stepVehiclePhysics(
     impactWorldPos: null,
     bottomingSparks: false,
     lateralSlipRatio: 0,
+    retiredNow: false,
   };
+
+  if (car.impactCooldown > 0) {
+    car.impactCooldown = Math.max(0, car.impactCooldown - dt);
+  }
 
   // Forward (-Z when heading = 0) and Right (+X when heading = 0)
   const sinH = Math.sin(car.heading);
@@ -159,13 +254,14 @@ export function stepVehiclePhysics(
   );
   car.lastSampleIdx = sample.index;
 
-  // Check pit lane vs main track bounds
+  // Check pit lane vs main track bounds (strictly require being laterally off main asphalt onto separated pit apron)
   const inPitBypass =
     pitModeActive &&
     sample.inPitZone &&
-    Math.abs(sample.pitOffset) > 1.2 &&
+    Math.abs(sample.pitOffset) >= 2.8 &&
     Math.sign(lateralOffset) === Math.sign(sample.pitOffset) &&
-    Math.abs(lateralOffset - sample.pitOffset) < 4.5;
+    Math.abs(lateralOffset - sample.pitOffset) < 3.6 &&
+    Math.abs(lateralOffset) > track.halfWidth + 0.6;
 
   car.inPitLane = inPitBypass;
   car.pitLimiter = inPitBypass;
@@ -177,6 +273,60 @@ export function stepVehiclePhysics(
   // Snap Y smoothly to track elevation
   const targetY = sample.point.y + (car.onCurb ? 0.025 : 0);
   car.position.y = THREE.MathUtils.damp(car.position.y, targetY, 24, dt);
+
+  // Retired / DNF car lockout: engine dead, no propulsion or steering, coast smoothly to a halt
+  if (car.retired) {
+    car.ersActive = false;
+    car.drsActive = false;
+    car.drsAvailable = false;
+    car.gear = 0;
+    car.rpm = THREE.MathUtils.damp(car.rpm, 0, 5, dt);
+    car.steerAngle = THREE.MathUtils.damp(car.steerAngle, 0, 5, dt);
+    car.angularVel = THREE.MathUtils.damp(car.angularVel, 0, 4, dt);
+    car.heading += car.angularVel * dt;
+
+    const coastFwd = THREE.MathUtils.damp(forwardSpeed, 0, 1.5, dt);
+    const coastLat = THREE.MathUtils.damp(lateralSpeed, 0, 8.0, dt);
+    const rSin = Math.sin(car.heading);
+    const rCos = Math.cos(car.heading);
+    _fwd.set(-rSin, 0, -rCos);
+    _right.set(rCos, 0, -rSin);
+    car.velocity
+      .copy(_fwd)
+      .multiplyScalar(coastFwd)
+      .addScaledVector(_right, coastLat);
+    car.position.addScaledVector(car.velocity, dt);
+    car.gForceLong = THREE.MathUtils.damp(car.gForceLong, 0, 8, dt);
+    car.gForceLat = THREE.MathUtils.damp(car.gForceLat, 0, 8, dt);
+    car.suspensionPitch = THREE.MathUtils.damp(car.suspensionPitch, 0, 8, dt);
+    car.suspensionRoll = THREE.MathUtils.damp(car.suspensionRoll, 0, 8, dt);
+    car.wheelSpinAccum = (coastFwd / 0.34) * dt;
+
+    // Keep coasting DNF car safely inside circuit barriers
+    const postRetiredSample = track.findClosestSample(
+      car.position.x,
+      car.position.y,
+      car.position.z,
+      car.lastSampleIdx
+    );
+    const rSign = Math.sign(postRetiredSample.lateralOffset) || 1;
+    const rMaxLat = track.wallDist - 0.92;
+    if (Math.abs(postRetiredSample.lateralOffset) > rMaxLat) {
+      const pen = Math.abs(postRetiredSample.lateralOffset) - rMaxLat;
+      car.position.addScaledVector(postRetiredSample.sample.right, -rSign * (pen + 0.08));
+      const nX = postRetiredSample.sample.right.x * -rSign;
+      const nZ = postRetiredSample.sample.right.z * -rSign;
+      const tX = postRetiredSample.sample.tangent.x;
+      const tZ = postRetiredSample.sample.tangent.z;
+      const vn = car.velocity.x * nX + car.velocity.z * nZ;
+      const vt = car.velocity.x * tX + car.velocity.z * tZ;
+      if (vn < 0) {
+        car.velocity.x = tX * vt * 0.85 + nX * 0.5;
+        car.velocity.z = tZ * vt * 0.85 + nZ * 0.5;
+      }
+    }
+    return events;
+  }
 
   // Damage multipliers
   const fwAvg = (car.damage.frontWingLeft + car.damage.frontWingRight) * 0.5;
@@ -303,6 +453,11 @@ export function stepVehiclePhysics(
   const totalGrip =
     baseCompoundGrip * wearPenalty * tempPenalty * surfaceFactor * downforceFactor * team.baseChassis * upgrades.chassis;
 
+  // Dynamic Longitudinal Weight Transfer (brake pitch forward -> front bite, throttle squat -> rear grip)
+  const longLoad = THREE.MathUtils.clamp(-car.gForceLong * 0.14, -0.2, 0.22);
+  const frontAxleLoad = THREE.MathUtils.clamp(1 + longLoad * 0.72, 0.86, 1.18);
+  const rearAxleLoad = THREE.MathUtils.clamp(1 - longLoad * 0.45, 0.88, 1.14);
+
   // Powertrain Propulsion Force
   const powerRating = team.basePower * upgrades.power * puHealthFactor;
   const ersMult = car.ersActive ? 1.15 : 1.0;
@@ -316,7 +471,7 @@ export function stepVehiclePhysics(
   } else if (car.gear >= 1) {
     // Low gears deliver high torque; higher gears deliver top-end pull
     const gearAccelScale = 19.5 * (gearRatio / 2.2) * torqueBand * revLimiterCut;
-    driveAccel = inputs.throttle * gearAccelScale * powerRating * ersMult;
+    driveAccel = inputs.throttle * gearAccelScale * powerRating * ersMult * (0.96 + 0.04 * rearAxleLoad);
 
     // Traction Control assist limits wheelspin on wet/damaged rear
     if (!assists.tractionControl && inputs.throttle > 0.78 && totalGrip < 1.1 && speedKmh < 160) {
@@ -337,17 +492,24 @@ export function stepVehiclePhysics(
     if (car.gear === -1 && forwardSpeed < 0.5) {
       brakeDecel = inputs.brake * 18;
     } else if (forwardSpeed > 0.3) {
-      const maxBrake = 38 * Math.min(1.85, totalGrip);
+      const maxBrake = 36 * Math.min(1.85, totalGrip);
       const lockupRisk = !assists.abs && inputs.brake > 0.88 && trackWetness > 0.35;
       brakeDecel = -inputs.brake * maxBrake * (lockupRisk ? 0.72 : 1.0);
     }
   }
 
-  // Aerodynamic Drag + Rolling Resistance + Aquaplaning Drag
+  // Aerodynamic Drag + Slipstream Tow + Rolling Resistance + Aquaplaning Drag
   const drsDragMult = car.drsActive ? 0.74 : 1.0;
+  const slipstreamDragMult = 1 - THREE.MathUtils.clamp(inputs.slipstream ?? 0, 0, 1) * 0.19;
   const wingDamageDrag = 1 + (1 - floorAeroFactor) * 0.32 + (1 - frontAeroFactor) * 0.14;
   const aeroDrag =
-    0.00295 * speedMs * Math.abs(forwardSpeed) * drsDragMult * wingDamageDrag * (2 - team.baseAero * 0.5);
+    0.00295 *
+    speedMs *
+    Math.abs(forwardSpeed) *
+    drsDragMult *
+    slipstreamDragMult *
+    wingDamageDrag *
+    (2 - team.baseAero * 0.5);
   const rollingDrag = (car.offTrack ? 4.8 : 0.45) + trackWetness * (car.tires.compound === 'wet' ? 0.3 : 1.1);
   const engineBraking = inputs.throttle < 0.05 && forwardSpeed > 2 ? 1.8 : 0;
 
@@ -356,8 +518,8 @@ export function stepVehiclePhysics(
 
   const nextForwardSpeed = forwardSpeed + netLongAccel * dt;
 
-  // Steering & Lateral Slip Dynamics
-  // Speed-sensitive steering lock so keyboard/gamepad stays silky at 300 km/h
+  // Steering & Weighted Lateral Slip Dynamics
+  // Speed-sensitive steering lock & weighted rack slew rate
   const speedSteeringDamp = 1 / (1 + speedMs * 0.036);
   const maxSteerAngle = 0.44 * speedSteeringDamp;
   const damagePull =
@@ -367,18 +529,21 @@ export function stepVehiclePhysics(
 
   const targetSteerAngle =
     -inputs.steer * maxSteerAngle * assists.steeringSensitivity + damagePull;
-  car.steerAngle = THREE.MathUtils.damp(car.steerAngle, targetSteerAngle, 16, dt);
+  const steerSlewRate = THREE.MathUtils.lerp(11.0, 6.2, THREE.MathUtils.clamp(speedKmh / 310, 0, 1));
+  car.steerAngle = THREE.MathUtils.damp(car.steerAngle, targetSteerAngle, steerSlewRate, dt);
 
-  // Desired yaw rate from bicycle kinematics
+  // Desired yaw rate from bicycle kinematics modulated by front axle load transfer
   const wheelbase = 3.24;
   const speedFactor = THREE.MathUtils.clamp(Math.abs(forwardSpeed) / 6, 0, 1);
-  const understeerPenalty = frontAeroFactor * (car.offTrack ? 0.72 : 1.0);
+  const understeerPenalty = frontAeroFactor * frontAxleLoad * (car.offTrack ? 0.72 : 1.0);
   const desiredAngularVel =
     (forwardSpeed / wheelbase) * Math.tan(car.steerAngle) * understeerPenalty * speedFactor;
 
-  // Lateral grip vs slip angle
-  const gripLateral = 11.5 * totalGrip * (car.damage.rearWing < 55 ? 0.88 : 1.0);
-  const yawResponse = THREE.MathUtils.clamp(gripLateral * 1.15, 4.5, 19);
+  // Lateral grip saturation & rotational yaw inertia so the chassis carries believable weight
+  const latLoadSat = 1 / (1 + Math.abs(car.gForceLat) * 0.042);
+  const gripLateral =
+    9.6 * totalGrip * latLoadSat * rearAxleLoad * (car.damage.rearWing < 55 ? 0.88 : 1.0);
+  const yawResponse = THREE.MathUtils.clamp(gripLateral * 0.82, 3.8, 13.5);
   car.angularVel = THREE.MathUtils.damp(car.angularVel, desiredAngularVel, yawResponse, dt);
 
   // Oversteer snap if rear wing heavily damaged under fast cornering
@@ -386,9 +551,11 @@ export function stepVehiclePhysics(
     car.angularVel += Math.sign(car.steerAngle) * 0.45 * dt;
   }
 
+  const prevFwdX = -Math.sin(car.heading);
+  const prevFwdZ = -Math.cos(car.heading);
   car.heading += car.angularVel * dt;
 
-  // Lateral friction dampens sideways drift velocity
+  // Lateral friction dampens sideways drift velocity progressively
   const nextLateralSpeed = THREE.MathUtils.damp(lateralSpeed, 0, gripLateral, dt);
   events.lateralSlipRatio = THREE.MathUtils.clamp(
     Math.abs(lateralSpeed) / Math.max(8, speedMs),
@@ -401,6 +568,11 @@ export function stepVehiclePhysics(
   const nCos = Math.cos(car.heading);
   _fwd.set(-nSin, 0, -nCos);
   _right.set(nCos, 0, -nSin);
+
+  // Pivot cornering rotation around rear-axle bias so the front nose carves the turn naturally
+  const rearPivotBias = 0.95;
+  car.position.x += (_fwd.x - prevFwdX) * rearPivotBias;
+  car.position.z += (_fwd.z - prevFwdZ) * rearPivotBias;
 
   car.velocity
     .copy(_fwd)
@@ -424,11 +596,16 @@ export function stepVehiclePhysics(
     lateralLoad * 0.35;
   car.tires.temp = THREE.MathUtils.damp(car.tires.temp, targetTireTemp, 0.35, dt);
 
-  // Visual Suspension Pitch/Roll & G-Forces
-  car.gForceLong = THREE.MathUtils.damp(car.gForceLong, netLongAccel / 9.81, 10, dt);
-  car.gForceLat = THREE.MathUtils.damp(car.gForceLat, (car.angularVel * forwardSpeed) / 9.81, 10, dt);
-  car.suspensionPitch = THREE.MathUtils.damp(car.suspensionPitch, car.gForceLong * 0.018, 12, dt);
-  car.suspensionRoll = THREE.MathUtils.damp(car.suspensionRoll, -car.gForceLat * 0.022, 12, dt);
+  // Visual Suspension Pitch/Roll & G-Forces (stiff F1 suspension without excessive center-axis roll)
+  car.gForceLong = THREE.MathUtils.damp(car.gForceLong, netLongAccel / 9.81, 9, dt);
+  car.gForceLat = THREE.MathUtils.damp(car.gForceLat, (car.angularVel * forwardSpeed) / 9.81, 9, dt);
+  car.suspensionPitch = THREE.MathUtils.damp(
+    car.suspensionPitch,
+    car.gForceLong * 0.011 + (car.onCurb ? 0.004 : 0),
+    12,
+    dt
+  );
+  car.suspensionRoll = THREE.MathUtils.damp(car.suspensionRoll, -car.gForceLat * 0.013, 12, dt);
   car.wheelSpinAccum = (forwardSpeed / 0.34) * dt;
 
   // High-speed bottoming sparks on Spa/Suzuka compressions or curbs
@@ -473,32 +650,11 @@ export function stepVehiclePhysics(
       _impactPos.set(car.position.x - nX * 0.9, car.position.y + 0.35, car.position.z - nZ * 0.9);
       events.impactWorldPos = _impactPos;
 
-      // Component damage proportional to inward normal impact velocity
+      // Component damage proportional to inward normal impact velocity (multi-hit DNF protection)
       if (impactMag > 4.5) {
-        const dmgAmount = THREE.MathUtils.clamp((impactMag - 4.0) * 2.4, 2, 38);
         const localSide = nX * _right.x + nZ * _right.z;
         const localFront = nX * _fwd.x + nZ * _fwd.z;
-
-        if (localFront < -0.25) {
-          if (localSide <= 0.1) {
-            car.damage.frontWingRight = Math.max(0, car.damage.frontWingRight - dmgAmount);
-          }
-          if (localSide >= -0.1) {
-            car.damage.frontWingLeft = Math.max(0, car.damage.frontWingLeft - dmgAmount);
-          }
-          car.damage.suspension = Math.max(15, car.damage.suspension - dmgAmount * 0.42);
-        } else if (localFront > 0.35) {
-          car.damage.rearWing = Math.max(0, car.damage.rearWing - dmgAmount * 0.85);
-          car.damage.powerUnit = Math.max(25, car.damage.powerUnit - dmgAmount * 0.35);
-        } else {
-          car.damage.floor = Math.max(20, car.damage.floor - dmgAmount * 0.55);
-          car.damage.suspension = Math.max(15, car.damage.suspension - dmgAmount * 0.45);
-          if (localSide > 0) {
-            car.damage.frontWingLeft = Math.max(10, car.damage.frontWingLeft - dmgAmount * 0.32);
-          } else {
-            car.damage.frontWingRight = Math.max(10, car.damage.frontWingRight - dmgAmount * 0.32);
-          }
-        }
+        events.retiredNow = applyCollisionDamage(car, impactMag, localFront, localSide);
       }
     }
 

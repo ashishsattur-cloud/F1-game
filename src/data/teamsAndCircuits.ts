@@ -78,8 +78,8 @@ export const TEAMS: TeamSpecs[] = [
     contractTargetPosition: 2,
     signingBonus: 1800,
     drivers: [
-      { name: 'Max Vermeer', code: 'VER', number: 1, skill: 0.99 },
-      { name: 'Liam Navarro', code: 'NAV', number: 30, skill: 0.93 },
+      { name: 'Max Vermeer', code: 'VER', number: 1, skill: 1.03 },
+      { name: 'Liam Navarro', code: 'NAV', number: 30, skill: 0.99 },
     ],
   },
   {
@@ -98,8 +98,8 @@ export const TEAMS: TeamSpecs[] = [
     contractTargetPosition: 3,
     signingBonus: 2200,
     drivers: [
-      { name: 'Charles Laurent', code: 'LAU', number: 16, skill: 0.98 },
-      { name: 'Lewis Sterling', code: 'STE', number: 44, skill: 0.97 },
+      { name: 'Charles Laurent', code: 'LAU', number: 16, skill: 1.02 },
+      { name: 'Lewis Sterling', code: 'STE', number: 44, skill: 1.01 },
     ],
   },
   {
@@ -118,8 +118,8 @@ export const TEAMS: TeamSpecs[] = [
     contractTargetPosition: 4,
     signingBonus: 2800,
     drivers: [
-      { name: 'Lando Mercer', code: 'MER', number: 4, skill: 0.97 },
-      { name: 'Oscar Vance', code: 'VAN', number: 81, skill: 0.95 },
+      { name: 'Lando Mercer', code: 'MER', number: 4, skill: 1.01 },
+      { name: 'Oscar Vance', code: 'VAN', number: 81, skill: 0.99 },
     ],
   },
   {
@@ -138,8 +138,8 @@ export const TEAMS: TeamSpecs[] = [
     contractTargetPosition: 5,
     signingBonus: 3200,
     drivers: [
-      { name: 'George Kent', code: 'KEN', number: 63, skill: 0.95 },
-      { name: 'Andrea Bellini', code: 'BEL', number: 12, skill: 0.91 },
+      { name: 'George Kent', code: 'KEN', number: 63, skill: 0.99 },
+      { name: 'Andrea Bellini', code: 'BEL', number: 12, skill: 0.96 },
     ],
   },
   {
@@ -158,8 +158,8 @@ export const TEAMS: TeamSpecs[] = [
     contractTargetPosition: 7,
     signingBonus: 4200,
     drivers: [
-      { name: 'Fernando Vega', code: 'VEG', number: 14, skill: 0.94 },
-      { name: 'Lance Thorne', code: 'THO', number: 18, skill: 0.88 },
+      { name: 'Fernando Vega', code: 'VEG', number: 14, skill: 0.98 },
+      { name: 'Lance Thorne', code: 'THO', number: 18, skill: 0.94 },
     ],
   },
 ];
@@ -351,6 +351,198 @@ export const CIRCUITS: Record<CircuitId, CircuitDefinition> = {
       { x: -18, y: 0.5, z: 100 }, // Onto main straight
     ],
   },
+
+  monza: {
+    id: 'monza',
+    name: 'Monza Temple of Speed',
+    country: 'Italy',
+    inspiration: 'Inspired by Autodromo Nazionale Monza',
+    description:
+      'Ultra-high-speed Italian parkland circuit featuring heavy slipstream straights, the Rettifilo & Roggia chicanes, Lesmo sweepers, and flat-out Parabolica.',
+    lengthKm: 5.79,
+    defaultLaps: 3,
+    trackWidth: 16.5,
+    skyColorClear: '#58A2E8',
+    skyColorRain: '#344254',
+    groundColor: '#233622',
+    barrierStyle: 'forest_armco',
+    targetLapTimeSec: 59.8,
+    drsZones: [
+      { startT: 0.87, endT: 0.06 },
+      { startT: 0.56, endT: 0.72 },
+    ],
+    pitLaneRange: { entryT: 0.88, boxT: 0.96, exitT: 0.06, side: 1 },
+    curbRanges: [
+      { startT: 0.08, endT: 0.16, side: 'both' },
+      { startT: 0.34, endT: 0.43, side: 'both' },
+      { startT: 0.48, endT: 0.56, side: 'right' },
+      { startT: 0.74, endT: 0.85, side: 'both' },
+    ],
+    points: [
+      { x: 0, y: 0.3, z: 40 }, // Main straight
+      { x: 0, y: 0.3, z: -185 }, // Rettifilo entry
+      { x: 38, y: 0.4, z: -225 }, // Rettifilo chicane 1
+      { x: 68, y: 0.5, z: -202 }, // Rettifilo exit
+      { x: 155, y: 0.8, z: -225 }, // Curva Grande
+      { x: 255, y: 1.0, z: -170 }, // Approach to Roggia
+      { x: 292, y: 1.0, z: -92 }, // Variante della Roggia entry
+      { x: 255, y: 1.0, z: -55 }, // Roggia exit
+      { x: 312, y: 1.5, z: 28 }, // Lesmo 1
+      { x: 295, y: 1.5, z: 125 }, // Lesmo 2
+      { x: 205, y: 1.0, z: 210 }, // Curva del Serraglio
+      { x: 115, y: 0.8, z: 255 }, // Variante Ascari entry
+      { x: 65, y: 0.6, z: 222 }, // Ascari exit
+      { x: 15, y: 0.5, z: 295 }, // Back straight
+      { x: -75, y: 0.4, z: 245 }, // Parabolica entry
+      { x: -65, y: 0.3, z: 145 }, // Parabolica apex
+      { x: -16, y: 0.3, z: 95 }, // Onto main straight
+    ],
+  },
+
+  interlagos: {
+    id: 'interlagos',
+    name: 'Interlagos Autodromo',
+    country: 'Brazil',
+    inspiration: 'Inspired by Autodromo Jose Carlos Pace',
+    description:
+      'Relentless elevation-packed Brazilian bowl featuring the downhill Senna S, sweeping Curva do Sol, technical infield hairpins, and steep Juncao climb.',
+    lengthKm: 4.31,
+    defaultLaps: 4,
+    trackWidth: 16.0,
+    skyColorClear: '#5BA5EA',
+    skyColorRain: '#384658',
+    groundColor: '#293926',
+    barrierStyle: 'suzuka_tecpro',
+    targetLapTimeSec: 58.2,
+    drsZones: [
+      { startT: 0.88, endT: 0.06 },
+      { startT: 0.24, endT: 0.37 },
+    ],
+    pitLaneRange: { entryT: 0.89, boxT: 0.96, exitT: 0.05, side: -1 },
+    curbRanges: [
+      { startT: 0.07, endT: 0.17, side: 'both' },
+      { startT: 0.38, endT: 0.46, side: 'right' },
+      { startT: 0.56, endT: 0.68, side: 'both' },
+      { startT: 0.78, endT: 0.86, side: 'left' },
+    ],
+    points: [
+      { x: 0, y: 12.0, z: 30 }, // Main straight crest
+      { x: 0, y: 11.5, z: -155 }, // Senna S braking
+      { x: 48, y: 8.0, z: -195 }, // Senna S drop
+      { x: 115, y: 4.5, z: -175 }, // Curva do Sol
+      { x: 245, y: 2.5, z: -105 }, // Reta Oposta
+      { x: 315, y: 1.5, z: -10 }, // Descida do Lago
+      { x: 265, y: 1.0, z: 95 }, // Ferradura
+      { x: 175, y: 1.5, z: 65 }, // Laranjinha
+      { x: 135, y: 3.0, z: 145 }, // Pinheirinho
+      { x: 205, y: 3.5, z: 225 }, // Bico de Pato
+      { x: 120, y: 2.5, z: 265 }, // Mergulho
+      { x: 15, y: 6.5, z: 240 }, // Juncao uphill
+      { x: -45, y: 11.0, z: 155 }, // Subida dos Boxes
+      { x: -18, y: 12.0, z: 95 }, // Final kink
+    ],
+  },
+
+  marina_bay: {
+    id: 'marina_bay',
+    name: 'Marina Bay Night Street',
+    country: 'Singapore',
+    inspiration: 'Inspired by Marina Bay Street Circuit',
+    description:
+      'Floodlit midnight street spectacle lined with illuminated city towers, tight 90-degree braking zones, Anderson Bridge sprint, and Singapore Sling chicane.',
+    lengthKm: 4.94,
+    defaultLaps: 3,
+    trackWidth: 15.0,
+    skyColorClear: '#070C1A',
+    skyColorRain: '#050811',
+    groundColor: '#121824',
+    isNightRace: true,
+    barrierStyle: 'street_wall',
+    targetLapTimeSec: 64.5,
+    drsZones: [
+      { startT: 0.9, endT: 0.06 },
+      { startT: 0.42, endT: 0.58 },
+    ],
+    pitLaneRange: { entryT: 0.89, boxT: 0.96, exitT: 0.05, side: 1 },
+    curbRanges: [
+      { startT: 0.07, endT: 0.16, side: 'both' },
+      { startT: 0.28, endT: 0.38, side: 'both' },
+      { startT: 0.62, endT: 0.72, side: 'both' },
+      { startT: 0.8, endT: 0.88, side: 'right' },
+    ],
+    points: [
+      { x: 0, y: 0.3, z: 30 }, // Pit straight under floodlights
+      { x: 0, y: 0.3, z: -175 }, // Sheares Turn 1
+      { x: 65, y: 0.3, z: -225 }, // Turn 2
+      { x: 125, y: 0.3, z: -175 }, // Turn 3
+      { x: 210, y: 0.3, z: -195 }, // Raffles Blvd
+      { x: 315, y: 0.3, z: -165 }, // Turn 7 braking
+      { x: 345, y: 0.3, z: -65 }, // War Memorial
+      { x: 275, y: 0.3, z: -25 }, // Nicoll Highway
+      { x: 295, y: 0.3, z: 75 }, // Esplanade Drive
+      { x: 195, y: 0.3, z: 145 }, // Fullerton
+      { x: 115, y: 0.3, z: 130 }, // Anderson Bridge
+      { x: 65, y: 0.3, z: 225 }, // Singapore Sling chicane
+      { x: -45, y: 0.3, z: 215 }, // Bayfront
+      { x: -85, y: 0.3, z: 135 }, // Final corner complex
+      { x: -25, y: 0.3, z: 95 }, // Main straight entry
+    ],
+  },
+
+  austin: {
+    id: 'austin',
+    name: 'Circuit of the Americas',
+    country: 'United States',
+    inspiration: 'Inspired by Circuit of the Americas (Austin)',
+    description:
+      'Dramatic Texas circuit boasting a steep uphill charge into blind Turn 1, high-G Maggotts-style Esses, a massive back straight, and technical stadium bends.',
+    lengthKm: 5.51,
+    defaultLaps: 3,
+    trackWidth: 16.5,
+    skyColorClear: '#5D9EE2',
+    skyColorRain: '#384659',
+    groundColor: '#363327',
+    barrierStyle: 'airfield_runoff',
+    targetLapTimeSec: 69.0,
+    drsZones: [
+      { startT: 0.89, endT: 0.05 },
+      { startT: 0.44, endT: 0.62 },
+    ],
+    pitLaneRange: { entryT: 0.88, boxT: 0.96, exitT: 0.05, side: -1 },
+    curbRanges: [
+      { startT: 0.08, endT: 0.32, side: 'both' },
+      { startT: 0.62, endT: 0.72, side: 'both' },
+      { startT: 0.76, endT: 0.86, side: 'right' },
+    ],
+    points: [
+      { x: 0, y: 2.0, z: 40 }, // Start straight
+      { x: 0, y: 14.5, z: -165 }, // Steep uphill Turn 1 summit
+      { x: 55, y: 11.5, z: -195 }, // Turn 1 crest exit
+      { x: 105, y: 7.5, z: -135 }, // Esses 1
+      { x: 165, y: 5.5, z: -175 }, // Esses 2
+      { x: 225, y: 4.0, z: -125 }, // Esses 3
+      { x: 285, y: 3.0, z: -175 }, // Esses 4
+      { x: 345, y: 2.5, z: -105 }, // Turn 11 hairpin
+      { x: 335, y: 2.5, z: 95 }, // Back straight middle
+      { x: 305, y: 2.2, z: 275 }, // Turn 12 heavy braking
+      { x: 225, y: 2.0, z: 295 }, // Stadium entry
+      { x: 165, y: 2.2, z: 205 }, // Stadium hairpin
+      { x: 105, y: 2.5, z: 255 }, // Carousel Turn 16-18
+      { x: 35, y: 2.2, z: 225 }, // Triple apex exit
+      { x: -55, y: 2.0, z: 255 }, // Turn 19
+      { x: -75, y: 2.0, z: 155 }, // Turn 20
+      { x: -20, y: 2.0, z: 95 }, // Onto main straight
+    ],
+  },
 };
 
-export const CIRCUIT_ORDER: CircuitId[] = ['monaco', 'spa', 'silverstone', 'suzuka'];
+export const CIRCUIT_ORDER: CircuitId[] = [
+  'monaco',
+  'spa',
+  'silverstone',
+  'suzuka',
+  'monza',
+  'interlagos',
+  'marina_bay',
+  'austin',
+];

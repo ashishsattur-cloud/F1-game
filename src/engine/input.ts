@@ -13,6 +13,7 @@ export interface PolledInputState {
   pitToggle: boolean;
   pauseToggle: boolean;
   radioTrigger: boolean;
+  leaderboardToggle: boolean;
   selectTireCompound: TireCompound | null;
   cycleTireOffset: -1 | 0 | 1;
   gamepadConnected: boolean;
@@ -73,6 +74,7 @@ export class InputManager {
   private smoothKeySteer = 0;
   private smoothKeyThrottle = 0;
   private smoothKeyBrake = 0;
+  private lastRumbleMs = 0;
   private active = false;
 
   constructor() {
@@ -146,6 +148,7 @@ export class InputManager {
     let pitToggle = this.justPressedKey(['KeyP']);
     let pauseToggle = this.justPressedKey(['Escape']);
     let radioTrigger = this.justPressedKey(['KeyR']);
+    let leaderboardToggle = this.justPressedKey(['KeyX']);
 
     let selectTireCompound: TireCompound | null = null;
     if (this.justPressedKey(['Digit1'])) selectTireCompound = 'soft';
@@ -209,12 +212,13 @@ export class InputManager {
         return cur && !prev;
       };
 
-      // Action buttons (support both primary mapping and standard A/X fallback for gear shifts)
-      if (justBtn(map.shiftUpButton) || justBtn(0)) shiftUp = true;
-      if (justBtn(map.shiftDownButton) || justBtn(2)) shiftDown = true;
+      // Action buttons: A (0) = Camera, X (2) = Leaderboard, RB/LB = Manual Shifts
+      if (justBtn(map.shiftUpButton)) shiftUp = true;
+      if (justBtn(map.shiftDownButton)) shiftDown = true;
       if (justBtn(map.drsButton)) drsToggle = true;
       if (pad.buttons[map.ersButton]?.pressed) ersHold = true;
       if (justBtn(map.cameraButton)) cameraCycle = true;
+      if (justBtn(2)) leaderboardToggle = true;
       if (justBtn(map.pauseButton)) pauseToggle = true;
       if (justBtn(map.pitButton)) pitToggle = true;
       // D-pad Down (button 13) cycles pit tire compound cleanly without colliding with D-pad L/R steering
@@ -239,10 +243,59 @@ export class InputManager {
       pitToggle,
       pauseToggle,
       radioTrigger,
+      leaderboardToggle,
       selectTireCompound,
       cycleTireOffset,
       gamepadConnected,
       gamepadName,
     };
+  }
+
+  public triggerHaptics(
+    assists: AssistSettings,
+    strongMagnitude: number,
+    weakMagnitude: number,
+    durationMs = 70,
+    priority = false
+  ) {
+    const pad = selectActiveGamepad(assists.gamepadMapping);
+    if (!pad) return;
+    const actuator = (
+      pad as Gamepad & {
+        vibrationActuator?: {
+          playEffect?: (
+            type: string,
+            params: {
+              startDelay: number;
+              duration: number;
+              weakMagnitude: number;
+              strongMagnitude: number;
+            }
+          ) => Promise<string>;
+        };
+      }
+    ).vibrationActuator;
+    if (!actuator?.playEffect) return;
+
+    const now = performance.now();
+    if (!priority && now - this.lastRumbleMs < 55) return;
+    this.lastRumbleMs = now;
+
+    const strong = THREE.MathUtils.clamp(strongMagnitude, 0, 1);
+    const weak = THREE.MathUtils.clamp(weakMagnitude, 0, 1);
+    if (strong < 0.02 && weak < 0.02) return;
+
+    try {
+      void actuator
+        .playEffect('dual-rumble', {
+          startDelay: 0,
+          duration: Math.max(25, Math.min(350, durationMs)),
+          weakMagnitude: weak,
+          strongMagnitude: strong,
+        })
+        .catch(() => {});
+    } catch {
+      // Ignore unsupported actuator calls
+    }
   }
 }

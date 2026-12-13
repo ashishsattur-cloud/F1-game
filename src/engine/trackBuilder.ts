@@ -12,6 +12,8 @@ export interface TrackSample {
   right: THREE.Vector3;
   normal: THREE.Vector3;
   curvature: number;
+  signedCurvature: number;
+  racingLineOffset: number;
   inDrs: boolean;
   hasLeftCurb: boolean;
   hasRightCurb: boolean;
@@ -46,6 +48,9 @@ export interface BuiltTrack {
   pitEntrySampleIndex: number;
   pitExitSampleIndex: number;
   minimapPath: Array<{ x: number; z: number }>;
+  pitMinimapPath: Array<{ x: number; z: number }>;
+  pitEntryPoint: { x: number; z: number };
+  pitExitPoint: { x: number; z: number };
   bounds: { minX: number; maxX: number; minZ: number; maxZ: number };
   findClosestSample: (x: number, y: number, z: number, hintIdx?: number) => {
     sample: TrackSample;
@@ -115,7 +120,13 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
     const tNext = new THREE.Vector3()
       .subVectors(spacedPoints[(i + 5) % sampleCount], p)
       .normalize();
-    const angle = Math.acos(THREE.MathUtils.clamp(tPrev.dot(tNext), -1, 1));
+    const tPrevH = new THREE.Vector2(tPrev.x, tPrev.z);
+    if (tPrevH.lengthSq() > 1e-6) tPrevH.normalize();
+    const tNextH = new THREE.Vector2(tNext.x, tNext.z);
+    if (tNextH.lengthSq() > 1e-6) tNextH.normalize();
+    const angle = Math.acos(THREE.MathUtils.clamp(tPrevH.dot(tNextH), -1, 1));
+    const turnDot = tNextH.x * right.x + tNextH.y * right.z;
+    const signedCurvature = angle * (Math.abs(turnDot) < 0.004 ? 0 : Math.sign(turnDot));
 
     const inDrs = circuit.drsZones.some((z) => isTInWrappedRange(t, z.startT, z.endT));
 
@@ -151,12 +162,82 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
       right,
       normal,
       curvature: angle,
+      signedCurvature,
+      racingLineOffset: 0,
       inDrs,
       hasLeftCurb,
       hasRightCurb,
       inPitZone,
       pitOffset,
     });
+  }
+
+  // Precompute smoothed outside -> apex -> outside racing line offset for AI & visual racing line
+  const maxLineOffset = Math.max(1.2, halfWidth - 1.55);
+  let rawLine = new Float32Array(sampleCount);
+  for (let i = 0; i < sampleCount; i++) {
+    const sCur = samples[i];
+    const absCur = Math.abs(sCur.signedCurvature);
+    let target = 0;
+
+    if (absCur > 0.028) {
+      // Inside apex of current corner
+      const apexWeight = THREE.MathUtils.clamp((absCur - 0.025) / 0.11, 0, 1);
+      target = Math.sign(sCur.signedCurvature) * maxLineOffset * apexWeight;
+    } else {
+      // Outside entry setup for upcoming corner or outside exit track-out
+      let bestAhead = 0;
+      let aheadSign = 0;
+      for (let step = 5; step <= 18; step++) {
+        const sA = samples[(i + step) % sampleCount];
+        const aCur = Math.abs(sA.signedCurvature);
+        if (aCur > bestAhead) {
+          bestAhead = aCur;
+          aheadSign = Math.sign(sA.signedCurvature);
+        }
+      }
+      if (bestAhead > 0.05) {
+        const entryWeight = THREE.MathUtils.clamp((bestAhead - 0.045) / 0.14, 0, 0.85);
+        target = -aheadSign * maxLineOffset * entryWeight;
+      } else {
+        let bestBehind = 0;
+        let behindSign = 0;
+        for (let step = 4; step <= 14; step++) {
+          const sB = samples[(i - step + sampleCount) % sampleCount];
+          const bCur = Math.abs(sB.signedCurvature);
+          if (bCur > bestBehind) {
+            bestBehind = bCur;
+            behindSign = Math.sign(sB.signedCurvature);
+          }
+        }
+        if (bestBehind > 0.06) {
+          const exitWeight = THREE.MathUtils.clamp((bestBehind - 0.055) / 0.16, 0, 0.72);
+          target = -behindSign * maxLineOffset * exitWeight;
+        }
+      }
+    }
+    rawLine[i] = target;
+  }
+
+  for (let pass = 0; pass < 6; pass++) {
+    const nextLine = new Float32Array(sampleCount);
+    for (let i = 0; i < sampleCount; i++) {
+      const m2 = rawLine[(i - 2 + sampleCount) % sampleCount];
+      const m1 = rawLine[(i - 1 + sampleCount) % sampleCount];
+      const c0 = rawLine[i];
+      const p1 = rawLine[(i + 1) % sampleCount];
+      const p2 = rawLine[(i + 2) % sampleCount];
+      nextLine[i] = (m2 + 2 * m1 + 4 * c0 + 2 * p1 + p2) / 10;
+    }
+    rawLine = nextLine;
+  }
+
+  for (let i = 0; i < sampleCount; i++) {
+    samples[i].racingLineOffset = THREE.MathUtils.clamp(
+      rawLine[i],
+      -maxLineOffset,
+      maxLineOffset
+    );
   }
 
   // Smooth pit barrier extra offset helper so pit entry/exit walls never spike
@@ -390,6 +471,31 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
   );
   group.add(pitDeckMesh);
 
+  // Bright emerald pit-entry edge guide lines along divergence apron
+  const pitGuideMat = trackMat(
+    new THREE.MeshBasicMaterial({
+      color: 0x10b981,
+      side: THREE.DoubleSide,
+      polygonOffset: true,
+      polygonOffsetFactor: -2,
+      polygonOffsetUnits: -2,
+    })
+  );
+  const pitGuideFilter = (s: TrackSample) =>
+    s.inPitZone &&
+    Math.abs(s.pitOffset) > 0.35 &&
+    wrappedProgress(s.t, circuit.pitLaneRange.entryT, circuit.pitLaneRange.exitT) < 0.34;
+  group.add(
+    new THREE.Mesh(
+      buildRibbon((s) => s.pitOffset - 3.9, (s) => s.pitOffset - 3.45, 0.036, 0.1, pitGuideFilter),
+      pitGuideMat
+    ),
+    new THREE.Mesh(
+      buildRibbon((s) => s.pitOffset + 3.45, (s) => s.pitOffset + 3.9, 0.036, 0.1, pitGuideFilter),
+      pitGuideMat
+    )
+  );
+
   // Pit Box Indices & Bright Pit-Entry Arches
   const pitBoxSampleIndex = Math.floor(circuit.pitLaneRange.boxT * sampleCount) % sampleCount;
   const pitEntrySampleIndex = Math.floor(circuit.pitLaneRange.entryT * sampleCount) % sampleCount;
@@ -409,10 +515,20 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
     })
   );
 
-  // 2 Bright Glowing Pit Entry Arches + 4 Pulsing Chevron Bollards along Pit Entry
-  for (let a = 0; a < 4; a++) {
-    const sIdx = (pitEntrySampleIndex + 4 + a * 4) % sampleCount;
+  // 2 Bright Glowing Pit Entry Arches + 4 Pulsing Chevron Bollards placed ONLY after pit lane clears the main track
+  const pitSeparatedSamples: TrackSample[] = [];
+  for (let offset = 1; offset < 65; offset++) {
+    const sIdx = (pitEntrySampleIndex + offset) % sampleCount;
     const sp = samples[sIdx];
+    if (!sp.inPitZone) break;
+    if (Math.abs(sp.pitOffset) >= halfWidth + 4.2) {
+      pitSeparatedSamples.push(sp);
+    }
+  }
+
+  for (let a = 0; a < 4; a++) {
+    const sp = pitSeparatedSamples[a * 3];
+    if (!sp) break;
     const center = sp.point.clone().addScaledVector(sp.right, sp.pitOffset);
     const yaw = Math.atan2(-sp.tangent.x, -sp.tangent.z);
 
@@ -426,8 +542,9 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
     );
     pitChevronMats.push(chevMat);
 
-    // Side glowing bollards
+    // Side glowing bollards (verify each bollard stays strictly outside main road edge)
     [-3.6, 3.6].forEach((sideX) => {
+      if (Math.abs(sp.pitOffset + sideX) < halfWidth + 0.55) return;
       const bollard = new THREE.Mesh(
         trackGeo(new THREE.CylinderGeometry(0.18, 0.22, 1.9, 10)),
         chevMat
@@ -437,13 +554,14 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
       group.add(bollard);
     });
 
-    // Overhead Pit-Entry Illuminated Arches on first two gates
+    // Overhead Pit-Entry Illuminated Arches on first two separated gates
     if (a < 2) {
       const arch = new THREE.Group();
       arch.position.copy(center);
       arch.rotation.y = yaw;
 
       [-3.7, 3.7].forEach((px) => {
+        if (Math.abs(sp.pitOffset + px) < halfWidth + 0.55) return;
         const leg = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.45, 4.6, 0.45)), archSteelMat);
         leg.position.set(px, 2.3, 0);
         arch.add(leg);
@@ -683,10 +801,10 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
       cTmp.copy(cGreen);
     }
 
-    const l0 = s0.point.clone().addScaledVector(s0.right, -0.55);
-    const r0 = s0.point.clone().addScaledVector(s0.right, 0.55);
-    const l1 = s1.point.clone().addScaledVector(s1.right, -0.55);
-    const r1 = s1.point.clone().addScaledVector(s1.right, 0.55);
+    const l0 = s0.point.clone().addScaledVector(s0.right, s0.racingLineOffset - 0.5);
+    const r0 = s0.point.clone().addScaledVector(s0.right, s0.racingLineOffset + 0.5);
+    const l1 = s1.point.clone().addScaledVector(s1.right, s1.racingLineOffset - 0.5);
+    const r1 = s1.point.clone().addScaledVector(s1.right, s1.racingLineOffset + 0.5);
     l0.y += 0.05;
     r0.y += 0.05;
     l1.y += 0.05;
@@ -981,14 +1099,110 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
   // 11. Multi-Grandstand Architecture + Instanced Spectators
   const isNearTrack = (x: number, z: number, minDist: number) => {
     const minDistSq = minDist * minDist;
-    for (let i = 0; i < sampleCount; i += 4) {
-      const p = samples[i].point;
+    const minPitSq = (minDist - halfWidth + 4.6) * (minDist - halfWidth + 4.6);
+    for (let i = 0; i < sampleCount; i += 2) {
+      const s = samples[i];
+      const p = s.point;
       const dx = p.x - x;
       const dz = p.z - z;
       if (dx * dx + dz * dz < minDistSq) return true;
+      if (s.inPitZone && Math.abs(s.pitOffset) > 0.5) {
+        const px = p.x + s.right.x * s.pitOffset;
+        const pz = p.z + s.right.z * s.pitOffset;
+        const pdx = px - x;
+        const pdz = pz - z;
+        if (pdx * pdx + pdz * pdz < minPitSq) return true;
+      }
     }
     return false;
   };
+
+  // 10b. Illuminated Pit-Entry Approach Distance Boards & Tall Beacon Pylon (outside barriers)
+  const makePitBoardTexture = (topText: string, bottomText: string, accentHex: string) => {
+    const canvas = document.createElement('canvas');
+    canvas.width = 256;
+    canvas.height = 160;
+    const ctx = canvas.getContext('2d')!;
+    ctx.fillStyle = '#090d14';
+    ctx.fillRect(0, 0, 256, 160);
+    ctx.strokeStyle = accentHex;
+    ctx.lineWidth = 10;
+    ctx.strokeRect(8, 8, 240, 144);
+    ctx.fillStyle = accentHex;
+    ctx.fillRect(14, 14, 228, 48);
+    ctx.fillStyle = '#05080d';
+    ctx.font = 'bold 34px sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(topText, 128, 39);
+    ctx.fillStyle = '#ffffff';
+    ctx.font = 'bold 58px monospace';
+    ctx.fillText(bottomText, 128, 110);
+    const tex = new THREE.CanvasTexture(canvas);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    signTextures.push(tex);
+    return tex;
+  };
+
+  const pitBoardSpecs = [
+    { offsetBack: 20, top: 'PIT LANE', bottom: '100m', accent: '#f59e0b' },
+    { offsetBack: 11, top: 'PIT LANE', bottom: '50m', accent: '#34d399' },
+    { offsetBack: 3, top: 'PIT ENTRY', bottom: 'BOX IN', accent: '#10b981' },
+  ];
+
+  const pitSide = circuit.pitLaneRange.side;
+  const boardLateralDist = Math.max(halfWidth + 2.35, wallDist + 0.55);
+
+  pitBoardSpecs.forEach((spec) => {
+    const sIdx = (pitEntrySampleIndex - spec.offsetBack + sampleCount * 2) % sampleCount;
+    const sp = samples[sIdx];
+    const bPos = sp.point.clone().addScaledVector(sp.right, pitSide * boardLateralDist);
+    if (isNearTrack(bPos.x, bPos.z, halfWidth + 1.55)) return;
+
+    const yaw = Math.atan2(-sp.tangent.x, -sp.tangent.z);
+    const post = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(0.18, 2.8, 0.18)),
+      gantrySteelMat
+    );
+    post.position.set(bPos.x, bPos.y + 1.4, bPos.z);
+    group.add(post);
+
+    const bTex = makePitBoardTexture(spec.top, spec.bottom, spec.accent);
+    const bMat = trackMat(new THREE.MeshBasicMaterial({ map: bTex, side: THREE.DoubleSide }));
+    const board = new THREE.Mesh(trackGeo(new THREE.PlaneGeometry(2.3, 1.45)), bMat);
+    board.position.set(bPos.x, bPos.y + 2.6, bPos.z);
+    board.rotation.y = yaw;
+    group.add(board);
+  });
+
+  if (pitSeparatedSamples.length > 0) {
+    const entryGateSample = pitSeparatedSamples[0];
+    const beaconPos = entryGateSample.point
+      .clone()
+      .addScaledVector(entryGateSample.right, entryGateSample.pitOffset + pitSide * 4.4);
+    if (!isNearTrack(beaconPos.x, beaconPos.z, halfWidth + 1.55)) {
+      const mast = new THREE.Mesh(
+        trackGeo(new THREE.CylinderGeometry(0.16, 0.22, 7.2, 10)),
+        archSteelMat
+      );
+      mast.position.set(beaconPos.x, beaconPos.y + 3.6, beaconPos.z);
+      group.add(mast);
+
+      const beaconOrbMat = trackMat(
+        new THREE.MeshStandardMaterial({
+          color: 0x10b981,
+          emissive: new THREE.Color(0x10b981),
+          emissiveIntensity: 2.5,
+          roughness: 0.15,
+        })
+      );
+      pitChevronMats.push(beaconOrbMat);
+
+      const beaconOrb = new THREE.Mesh(trackGeo(new THREE.SphereGeometry(0.62, 14, 14)), beaconOrbMat);
+      beaconOrb.position.set(beaconPos.x, beaconPos.y + 7.45, beaconPos.z);
+      group.add(beaconOrb);
+    }
+  }
 
   const standMat = trackMat(
     new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.72, metalness: 0.28 })
@@ -1040,13 +1254,30 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
 
   grandstandSpecs.forEach((gs) => {
     const sp = samples[Math.floor(gs.t * sampleCount) % sampleCount];
-    const dist = halfWidth + 15.5;
+    // Anchor front edge strictly outside barriers and step all tiers outward away from track
+    const dist = wallDist + 4.5;
     const pos = sp.point.clone().addScaledVector(sp.right, gs.side * dist);
-    if (isNearTrack(pos.x, pos.z, halfWidth + 9.5) && gs.t !== 0.96 && gs.t !== 0.04) return;
+    const yaw = Math.atan2(-sp.tangent.x, -sp.tangent.z);
+
+    // Check full grandstand footprint perimeter against ALL track & pit lane segments
+    let encroachesTrack = false;
+    const outerDepth = gs.side * (gs.tiers - 1) * 2.15;
+    for (const zFrac of [-0.48, -0.24, 0, 0.24, 0.48]) {
+      for (const localX of [0, outerDepth * 0.5, outerDepth]) {
+        const testPt = new THREE.Vector3(localX, 0, zFrac * gs.length)
+          .applyAxisAngle(worldUp, yaw)
+          .add(pos);
+        if (isNearTrack(testPt.x, testPt.z, wallDist + 1.8)) {
+          encroachesTrack = true;
+          break;
+        }
+      }
+      if (encroachesTrack) break;
+    }
+    if (encroachesTrack) return;
 
     const standGroup = new THREE.Group();
     standGroup.position.copy(pos);
-    const yaw = Math.atan2(-sp.tangent.x, -sp.tangent.z);
     standGroup.rotation.y = yaw;
 
     for (let tier = 0; tier < gs.tiers; tier++) {
@@ -1054,7 +1285,7 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
         trackGeo(new THREE.BoxGeometry(2.2, 1.2 + tier * 1.05, gs.length)),
         standMat
       );
-      const stepX = gs.side * (tier * 1.95 - (gs.tiers - 1) * 0.9);
+      const stepX = gs.side * (tier * 2.15);
       step.position.set(stepX, (1.2 + tier * 1.05) * 0.5, 0);
       step.castShadow = true;
       standGroup.add(step);
@@ -1098,12 +1329,12 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
       }
     }
 
-    // Overhanging Canopy Roof
+    // Overhanging Canopy Roof centered above the stepped tiers
     const roof = new THREE.Mesh(
-      trackGeo(new THREE.BoxGeometry(gs.tiers * 2.2 + 2.0, 0.35, gs.length + 1.5)),
+      trackGeo(new THREE.BoxGeometry(gs.tiers * 2.2 + 1.8, 0.35, gs.length + 1.5)),
       roofMat
     );
-    roof.position.set(0, 1.8 + gs.tiers * 1.05 + 1.4, 0);
+    roof.position.set(gs.side * ((gs.tiers - 1) * 1.075), 1.8 + gs.tiers * 1.05 + 1.4, 0);
     roof.rotation.z = gs.side * 0.12;
     standGroup.add(roof);
 
@@ -1140,11 +1371,48 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
     specHeads.instanceMatrix.needsUpdate = true;
   };
 
-  // 12. Instanced Trackside Scenery (City Towers / Pine Trees)
+  // 12. Instanced Trackside Scenery (City Towers / Pine Trees with strict bounding-radius clearance)
+  const extraTextures: THREE.Texture[] = [];
   if (circuit.barrierStyle === 'street_wall') {
+    let nightFacadeTex: THREE.CanvasTexture | null = null;
+    if (circuit.isNightRace) {
+      const fCanvas = document.createElement('canvas');
+      fCanvas.width = 128;
+      fCanvas.height = 256;
+      const fCtx = fCanvas.getContext('2d')!;
+      fCtx.fillStyle = '#0f172a';
+      fCtx.fillRect(0, 0, 128, 256);
+      for (let row = 8; row < 248; row += 14) {
+        for (let col = 8; col < 120; col += 16) {
+          if (Math.random() > 0.38) {
+            fCtx.fillStyle =
+              Math.random() > 0.25 ? '#fde68a' : Math.random() > 0.5 ? '#bae6fd' : '#f8fafc';
+            fCtx.fillRect(col, row, 9, 7);
+          } else {
+            fCtx.fillStyle = '#1e293b';
+            fCtx.fillRect(col, row, 9, 7);
+          }
+        }
+      }
+      nightFacadeTex = new THREE.CanvasTexture(fCanvas);
+      nightFacadeTex.wrapS = THREE.RepeatWrapping;
+      nightFacadeTex.wrapT = THREE.RepeatWrapping;
+      nightFacadeTex.colorSpace = THREE.SRGBColorSpace;
+      extraTextures.push(nightFacadeTex);
+    }
+
     const buildingGeo = trackGeo(new THREE.BoxGeometry(1, 1, 1));
     const buildingMat = trackMat(
-      new THREE.MeshStandardMaterial({ color: 0xd1d5db, roughness: 0.72, metalness: 0.12 })
+      nightFacadeTex
+        ? new THREE.MeshStandardMaterial({
+            map: nightFacadeTex,
+            emissiveMap: nightFacadeTex,
+            emissive: new THREE.Color(0xfef3c7),
+            emissiveIntensity: 0.9,
+            roughness: 0.48,
+            metalness: 0.25,
+          })
+        : new THREE.MeshStandardMaterial({ color: 0xd1d5db, roughness: 0.72, metalness: 0.12 })
     );
     const count = 90;
     const buildings = new THREE.InstancedMesh(buildingGeo, buildingMat, count);
@@ -1152,30 +1420,81 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
     const bColor = new THREE.Color();
     let placed = 0;
     let attempts = 0;
-    while (placed < count && attempts < 1200) {
+    while (placed < count && attempts < 1800) {
       attempts++;
       const s = samples[Math.floor(Math.random() * sampleCount)];
       const side = Math.random() > 0.5 ? 1 : -1;
-      const dist = halfWidth + 22 + Math.random() * 55;
-      const px = s.point.x + s.right.x * side * dist;
-      const pz = s.point.z + s.right.z * side * dist;
-      if (isNearTrack(px, pz, halfWidth + 16)) continue;
-
       const w = 10 + Math.random() * 14;
       const h = 14 + Math.random() * 34;
       const d = 10 + Math.random() * 14;
+      const halfDiag = 0.5 * Math.hypot(w, d);
+
+      const dist = wallDist + halfDiag + 10 + Math.random() * 55;
+      const px = s.point.x + s.right.x * side * dist;
+      const pz = s.point.z + s.right.z * side * dist;
+      if (isNearTrack(px, pz, wallDist + halfDiag + 5.5)) continue;
+
       dummy.position.set(px, h * 0.5 - 0.6, pz);
       dummy.rotation.set(0, Math.random() * Math.PI, 0);
       dummy.scale.set(w, h, d);
       dummy.updateMatrix();
       buildings.setMatrixAt(placed, dummy.matrix);
-      bColor.setHSL(0.58, 0.12, 0.38 + Math.random() * 0.25);
+      bColor.setHSL(0.58, 0.12, circuit.isNightRace ? 0.85 : 0.38 + Math.random() * 0.25);
       buildings.setColorAt(placed, bColor);
       placed++;
     }
     buildings.count = placed;
     buildings.computeBoundingSphere();
     group.add(buildings);
+
+    // Night race floodlight gantries + illumination around Marina Bay
+    if (circuit.isNightRace) {
+      const poleMat = trackMat(
+        new THREE.MeshStandardMaterial({ color: 0x334155, metalness: 0.75, roughness: 0.3 })
+      );
+      const lampPanelMat = trackMat(
+        new THREE.MeshStandardMaterial({
+          color: 0xffffff,
+          emissive: new THREE.Color(0xe0f2fe),
+          emissiveIntensity: 3.0,
+          roughness: 0.15,
+        })
+      );
+      const poleGeo = trackGeo(new THREE.CylinderGeometry(0.16, 0.22, 11.5, 8));
+      const panelGeo = trackGeo(new THREE.BoxGeometry(0.45, 1.35, 3.4));
+      let lightPlaced = 0;
+
+      for (let i = 0; i < sampleCount; i += 24) {
+        const sp = samples[i];
+        const yaw = Math.atan2(-sp.tangent.x, -sp.tangent.z);
+        const side: -1 | 1 = i % 48 === 0 ? 1 : -1;
+        const pitExtra = getPitBarrierExtra(sp, side);
+        const fPos = sp.point.clone().addScaledVector(sp.right, side * (wallDist + pitExtra + 2.8));
+        if (isNearTrack(fPos.x, fPos.z, wallDist + 1.2)) continue;
+
+        const tower = new THREE.Group();
+        tower.position.set(fPos.x, fPos.y, fPos.z);
+        tower.rotation.y = yaw;
+
+        const pole = new THREE.Mesh(poleGeo, poleMat);
+        pole.position.y = 5.75;
+        tower.add(pole);
+
+        const panel = new THREE.Mesh(panelGeo, lampPanelMat);
+        panel.position.set(-side * 0.6, 11.3, 0);
+        panel.rotation.z = side * 0.38;
+        tower.add(panel);
+        group.add(tower);
+
+        // Place 6 high-efficiency circuit floodlights evenly around the track
+        if (lightPlaced < 6 && i % 120 === 0) {
+          const flood = new THREE.PointLight(0xdbeafe, 85, 130, 1.35);
+          flood.position.set(fPos.x, fPos.y + 11.0, fPos.z);
+          group.add(flood);
+          lightPlaced++;
+        }
+      }
+    }
   } else {
     const trunkGeo = trackGeo(new THREE.CylinderGeometry(0.4, 0.7, 4, 6));
     const canopyGeo = trackGeo(new THREE.ConeGeometry(3.8, 10, 7));
@@ -1189,16 +1508,18 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
     const tColor = new THREE.Color();
     let placed = 0;
     let attempts = 0;
-    while (placed < treeCount && attempts < 2000) {
+    while (placed < treeCount && attempts < 2400) {
       attempts++;
       const s = samples[Math.floor(Math.random() * sampleCount)];
       const side = Math.random() > 0.5 ? 1 : -1;
-      const dist = halfWidth + 22 + Math.random() * 110;
+      const scale = 0.75 + Math.random() * 0.85;
+      const canopyR = 3.8 * scale;
+
+      const dist = wallDist + canopyR + 8 + Math.random() * 110;
       const px = s.point.x + s.right.x * side * dist;
       const pz = s.point.z + s.right.z * side * dist;
-      if (isNearTrack(px, pz, halfWidth + 18)) continue;
+      if (isNearTrack(px, pz, wallDist + canopyR + 5.0)) continue;
 
-      const scale = 0.75 + Math.random() * 0.85;
       dummy.position.set(px, 2 * scale - 0.6, pz);
       dummy.rotation.set(0, Math.random() * Math.PI * 2, 0);
       dummy.scale.set(scale, scale, scale);
@@ -1220,29 +1541,29 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
     group.add(trunks, canopies);
   }
 
-  // 13. Suzuka Crossover Bridge Support Piers (grounded to terrain, avoiding underpass road)
+  // 13. Suzuka Crossover Bridge Support Piers (grounded to terrain, strictly clear of lower roads)
   if (circuit.id === 'suzuka') {
     const pierMat = trackMat(
       new THREE.MeshStandardMaterial({ color: 0x475569, roughness: 0.85, metalness: 0.15 })
     );
-    const isNearLowTrack = (px: number, pz: number) => {
+    const isNearLowTrack = (px: number, pz: number, overY: number) => {
       for (let j = 0; j < sampleCount; j += 2) {
         const sj = samples[j];
-        if (sj.point.y >= 4.0) continue;
+        if (overY - sj.point.y < 2.2) continue;
         const dx = sj.point.x - px;
         const dz = sj.point.z - pz;
-        if (dx * dx + dz * dz < (halfWidth + 2.4) * (halfWidth + 2.4)) return true;
+        if (dx * dx + dz * dz < (wallDist + 1.5) * (wallDist + 1.5)) return true;
       }
       return false;
     };
     for (let i = 0; i < sampleCount; i += 6) {
       const sp = samples[i];
-      if (sp.point.y < 4.2) continue;
-      const pierH = sp.point.y + 0.25;
+      if (sp.point.y < 4.5) continue;
+      const pierH = sp.point.y + 0.2;
       const yaw = Math.atan2(-sp.tangent.x, -sp.tangent.z);
       for (const side of [-1, 1] as const) {
-        const pPos = sp.point.clone().addScaledVector(sp.right, side * (halfWidth + 1.0));
-        if (isNearLowTrack(pPos.x, pPos.z)) continue;
+        const pPos = sp.point.clone().addScaledVector(sp.right, side * (halfWidth + 1.1));
+        if (isNearLowTrack(pPos.x, pPos.z, sp.point.y)) continue;
         const pier = new THREE.Mesh(
           trackGeo(new THREE.CylinderGeometry(0.65, 0.85, pierH, 10)),
           pierMat
@@ -1251,9 +1572,9 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
         pier.castShadow = true;
         group.add(pier);
       }
-      if (!isNearLowTrack(sp.point.x, sp.point.z)) {
+      if (!isNearLowTrack(sp.point.x, sp.point.z, sp.point.y)) {
         const beam = new THREE.Mesh(
-          trackGeo(new THREE.BoxGeometry(circuit.trackWidth + 2.4, 0.65, 1.1)),
+          trackGeo(new THREE.BoxGeometry(circuit.trackWidth + 2.4, 0.55, 1.0)),
           pierMat
         );
         beam.position.set(sp.point.x, sp.point.y - 0.72, sp.point.z);
@@ -1299,6 +1620,33 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
   const minimapPath: Array<{ x: number; z: number }> = [];
   for (let i = 0; i < sampleCount; i += 4) {
     minimapPath.push({ x: samples[i].point.x, z: samples[i].point.z });
+  }
+
+  const pitMinimapPath: Array<{ x: number; z: number }> = [];
+  let pitEntryPoint = {
+    x: samples[pitEntrySampleIndex].point.x,
+    z: samples[pitEntrySampleIndex].point.z,
+  };
+  let pitExitPoint = {
+    x: samples[pitExitSampleIndex].point.x,
+    z: samples[pitExitSampleIndex].point.z,
+  };
+  let foundPitEntry = false;
+  for (let offset = 0; offset < sampleCount; offset++) {
+    const sp = samples[(pitEntrySampleIndex + offset) % sampleCount];
+    if (!sp.inPitZone && offset > 4) break;
+    if (Math.abs(sp.pitOffset) > 0.15) {
+      const px = sp.point.x + sp.right.x * sp.pitOffset;
+      const pz = sp.point.z + sp.right.z * sp.pitOffset;
+      if (!foundPitEntry && Math.abs(sp.pitOffset) >= 1.5) {
+        pitEntryPoint = { x: px, z: pz };
+        foundPitEntry = true;
+      }
+      if (offset % 2 === 0) {
+        pitMinimapPath.push({ x: px, z: pz });
+      }
+      pitExitPoint = { x: px, z: pz };
+    }
   }
 
   const _deltaVec = new THREE.Vector3();
@@ -1375,6 +1723,9 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
     pitEntrySampleIndex,
     pitExitSampleIndex,
     minimapPath,
+    pitMinimapPath,
+    pitEntryPoint,
+    pitExitPoint,
     bounds: { minX, maxX, minZ, maxZ },
     findClosestSample,
     getPitLaneCenter,
@@ -1382,6 +1733,7 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
     dispose: () => {
       asphaltTex.dispose();
       signTextures.forEach((t) => t.dispose());
+      extraTextures.forEach((t) => t.dispose());
       Object.values(pitBoxes).forEach((b) => b.crew.dispose());
       geometries.forEach((g) => g.dispose());
       materials.forEach((m) => m.dispose());

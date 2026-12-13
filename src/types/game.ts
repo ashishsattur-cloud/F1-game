@@ -6,7 +6,15 @@ export type WeatherPreset = 'dynamic' | 'clear' | 'overcast' | 'light_rain' | 'h
 
 export type TireCompound = 'soft' | 'medium' | 'hard' | 'inter' | 'wet';
 
-export type CircuitId = 'monaco' | 'spa' | 'silverstone' | 'suzuka';
+export type CircuitId =
+  | 'monaco'
+  | 'spa'
+  | 'silverstone'
+  | 'suzuka'
+  | 'monza'
+  | 'interlagos'
+  | 'marina_bay'
+  | 'austin';
 
 export type SessionType = 'quick_race' | 'qualifying' | 'career_race';
 
@@ -85,6 +93,7 @@ export interface CircuitDefinition {
   skyColorClear: string;
   skyColorRain: string;
   groundColor: string;
+  isNightRace?: boolean;
   barrierStyle: 'street_wall' | 'forest_armco' | 'airfield_runoff' | 'suzuka_tecpro';
   points: CircuitPoint[];
   drsZones: Array<{ startT: number; endT: number }>;
@@ -145,6 +154,9 @@ export interface TelemetrySnapshot {
   currentLapTime: number;
   lastLapTime: number | null;
   bestLapTime: number | null;
+  fastestLapDriverId: string | null;
+  fastestLapDriverCode: string | null;
+  fastestLapTime: number | null;
   sectorProgress: number; // 0 - 1
   gapToLeader: number;
   weatherPhase: WeatherPhase;
@@ -156,7 +168,9 @@ export interface TelemetrySnapshot {
   tires: TireState;
   gForceLat: number;
   gForceLong: number;
-  racePhase: 'countdown' | 'racing' | 'pitting' | 'finished';
+  racePhase: 'countdown' | 'racing' | 'pitting' | 'finished' | 'dnf';
+  playerRetired: boolean;
+  dnfReason: string | null;
   podiumCeremonyMode: 'none' | 'victory' | 'podium';
   countdownLights: number; // 0..5 red lights, -1 = lights out!
   cameraMode: CameraMode;
@@ -176,6 +190,7 @@ export interface TelemetrySnapshot {
     pitting: boolean;
     pitStops: number;
     retired: boolean;
+    dnfReason?: string | null;
   }>;
   minimapCars: Array<{
     id: string;
@@ -207,7 +222,19 @@ export interface DriverStandingEntry {
   points: number;
   wins: number;
   podiums: number;
+  fastestLaps: number;
   isPlayer: boolean;
+}
+
+export interface ConstructorStandingEntry {
+  teamId: string;
+  teamName: string;
+  shortName: string;
+  teamColor: string;
+  points: number;
+  wins: number;
+  podiums: number;
+  fastestLaps: number;
 }
 
 export interface CareerRaceRecord {
@@ -217,23 +244,40 @@ export interface CareerRaceRecord {
   circuitName: string;
   finishPosition: number;
   fastestLapSec: number | null;
+  fastestLapBonus: boolean;
   creditsEarned: number;
   pointsEarned: number;
   weather: WeatherPhase;
 }
 
+export interface SeasonChampionSummary {
+  season: number;
+  driverChampionName: string;
+  driverChampionCode: string;
+  driverChampionPoints: number;
+  driverChampionIsPlayer: boolean;
+  constructorChampionName: string;
+  constructorChampionColor: string;
+  constructorChampionPoints: number;
+  playerFinalRank: number;
+  playerFinalPoints: number;
+}
+
 export interface CareerState {
   driverName: string;
+  driverCode: string;
   driverNumber: number;
   teamId: string;
   season: number;
-  roundIndex: number; // 0..3 across the 4 circuits
+  roundIndex: number; // 0..7 across the 8 circuits
   credits: number;
   reputation: number; // 0..100
   rnd: RnDLevels;
   driverStandings: DriverStandingEntry[];
+  constructorStandings: ConstructorStandingEntry[];
   raceHistory: CareerRaceRecord[];
   bestLapsByCircuit: Partial<Record<CircuitId, number>>;
+  lastSeasonSummary: SeasonChampionSummary | null;
 }
 
 export interface RaceLaunchConfig {
@@ -244,4 +288,7 @@ export interface RaceLaunchConfig {
   weatherPreset: WeatherPreset;
   startingCompound: TireCompound;
   gridStartPosition: number;
+  driverName: string;
+  driverCode: string;
+  driverNumber: number;
 }

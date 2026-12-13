@@ -21,10 +21,12 @@ export default function App() {
   const [career, setCareer] = useState<CareerState>(() => loadCareer());
   const [assists, setAssists] = useState<AssistSettings>(() => loadAssists());
   const [activeRace, setActiveRace] = useState<RaceLaunchConfig | null>(null);
+  const [raceSessionKey, setRaceSessionKey] = useState(0);
   const [lastCareerPayout, setLastCareerPayout] = useState<{
     creditsEarned: number;
     pointsEarned: number;
     targetMet: boolean;
+    fastestLapBonus: boolean;
   } | null>(null);
 
   const handleUpdateCareer = (next: CareerState) => {
@@ -51,13 +53,15 @@ export default function App() {
         activeRace.circuitId,
         snap.standings,
         snap.bestLapTime,
-        snap.weatherPhase
+        snap.weatherPhase,
+        snap.fastestLapDriverId
       );
       setCareer(res.updated);
       setLastCareerPayout({
         creditsEarned: res.creditsEarned,
         pointsEarned: res.pointsEarned,
         targetMet: res.targetMet,
+        fastestLapBonus: res.fastestLapBonus,
       });
     } else if (snap.bestLapTime !== null) {
       const prev = career.bestLapsByCircuit[activeRace.circuitId];
@@ -83,11 +87,13 @@ export default function App() {
     const upgrades = getUpgradeMultipliers(career, activeRace.mode === 'career_race');
     return (
       <RaceHUD
+        key={raceSessionKey}
         config={activeRace}
         upgrades={upgrades}
         assists={assists}
         onUpdateAssists={handleUpdateAssists}
         onRaceFinished={handleRaceFinished}
+        onRestartRace={() => setRaceSessionKey((k) => k + 1)}
         onExitToPaddock={handleExitRace}
       />
     );
@@ -111,12 +117,12 @@ export default function App() {
         <div className="fixed bottom-6 right-6 z-40 bg-[#131720] border border-emerald-500/40 rounded-lg px-4 py-3 shadow-xl flex items-center gap-4 text-xs">
           <div>
             <div className="font-display font-bold text-white">
-              Career Payout · +{lastCareerPayout.pointsEarned} PTS · +{lastCareerPayout.creditsEarned.toLocaleString()} CR
+              Championship Payout · +{lastCareerPayout.pointsEarned} PTS{lastCareerPayout.fastestLapBonus ? ' (incl. +1 FL)' : ''} · +{lastCareerPayout.creditsEarned.toLocaleString()} CR
             </div>
             <div className="text-slate-400">
               {lastCareerPayout.targetMet
                 ? 'Contract target met (+1,200 CR bonus)'
-                : 'Race completed · Standings updated'}
+                : 'Race completed · Championship standings updated'}
             </div>
           </div>
           <button

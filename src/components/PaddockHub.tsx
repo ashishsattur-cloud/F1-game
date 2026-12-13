@@ -28,6 +28,9 @@ import {
   DEFAULT_GAMEPAD_MAPPING,
   getRnDUpgradeCost,
   getUpgradeMultipliers,
+  sanitizeDriverCode,
+  sanitizeDriverNumber,
+  updateDriverProfile,
 } from '../store/careerStore';
 import {
   listPhysicalGamepads,
@@ -105,6 +108,26 @@ export default function PaddockHub({
   // Career race prep state
   const [careerCompound, setCareerCompound] = useState<TireCompound>('medium');
   const [careerWeather, setCareerWeather] = useState<WeatherPreset>('dynamic');
+  const [standingsView, setStandingsView] = useState<'drivers' | 'constructors'>('drivers');
+
+  // Editable driver identity drafts synced with career
+  const [nameDraft, setNameDraft] = useState(career.driverName);
+  const [codeDraft, setCodeDraft] = useState(career.driverCode);
+  const [numDraft, setNumDraft] = useState(String(career.driverNumber));
+
+  useEffect(() => {
+    setNameDraft(career.driverName);
+    setCodeDraft(career.driverCode);
+    setNumDraft(String(career.driverNumber));
+  }, [career.driverName, career.driverCode, career.driverNumber]);
+
+  const commitDriverIdentity = (nextName: string, nextCode: string, nextNumRaw: string) => {
+    const parsedNum = Number.parseInt(nextNumRaw, 10);
+    const cleanNum = Number.isFinite(parsedNum) ? sanitizeDriverNumber(parsedNum) : career.driverNumber;
+    const cleanCode = sanitizeDriverCode(nextCode);
+    const cleanName = nextName.trim() || 'Alex Mercer';
+    onUpdateCareer(updateDriverProfile(career, cleanName, cleanCode, cleanNum));
+  };
 
   // Live Gamepad Monitor & Calibration Wizard in Controls Tab
   const [detectedPads, setDetectedPads] = useState<Array<{ index: number; id: string }>>([]);
@@ -280,12 +303,10 @@ export default function PaddockHub({
   const upgrades = getUpgradeMultipliers(career, true);
 
   const circuitPaths = useMemo(() => {
-    const map: Record<CircuitId, string> = {
-      monaco: buildCircuitSvgPath('monaco'),
-      spa: buildCircuitSvgPath('spa'),
-      silverstone: buildCircuitSvgPath('silverstone'),
-      suzuka: buildCircuitSvgPath('suzuka'),
-    };
+    const map = {} as Record<CircuitId, string>;
+    CIRCUIT_ORDER.forEach((cid) => {
+      map[cid] = buildCircuitSvgPath(cid);
+    });
     return map;
   }, []);
 
@@ -299,6 +320,9 @@ export default function PaddockHub({
         weatherPreset: careerWeather,
         startingCompound: careerCompound,
         gridStartPosition: 5,
+        driverName: career.driverName,
+        driverCode: career.driverCode,
+        driverNumber: career.driverNumber,
       });
     } else {
       onLaunchRace({
@@ -309,6 +333,9 @@ export default function PaddockHub({
         weatherPreset: quickWeather,
         startingCompound: quickCompound,
         gridStartPosition: 6,
+        driverName: career.driverName,
+        driverCode: career.driverCode,
+        driverNumber: career.driverNumber,
       });
     }
   };
@@ -349,7 +376,11 @@ export default function PaddockHub({
     <div className="relative w-full h-full overflow-hidden bg-[#0B0D11]">
       {/* Live 3D Showroom Background */}
       <div className="absolute inset-0 z-0">
-        <GarageViewport teamId={showcaseTeamId} compound={showcaseCompound} />
+        <GarageViewport
+          teamId={showcaseTeamId}
+          compound={showcaseCompound}
+          driverNumber={career.driverNumber}
+        />
       </div>
 
       {/* Subtle Bottom Gradient Scrim for Legibility */}
@@ -368,7 +399,7 @@ export default function PaddockHub({
         <nav className="flex items-center gap-6 text-sm font-medium">
           {[
             { id: 'quick_gp', label: 'Quick Grand Prix' },
-            { id: 'career', label: 'Career Mode' },
+            { id: 'career', label: 'Championship' },
             { id: 'standings', label: 'Standings' },
             { id: 'controls', label: 'Controls & Assists' },
           ].map((tab) => (
@@ -395,7 +426,9 @@ export default function PaddockHub({
             onClick={handlePrimaryLaunch}
             className="px-5 py-2 text-xs font-semibold tracking-wide uppercase bg-[#E10600] hover:bg-[#c50500] text-white rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
           >
-            {activeTab === 'career' || activeTab === 'standings' ? 'Start Career Race' : 'Launch Grand Prix'}
+            {activeTab === 'career' || activeTab === 'standings'
+              ? `Start Round ${career.roundIndex + 1}`
+              : 'Launch Grand Prix'}
           </button>
         </div>
       </header>
@@ -421,14 +454,14 @@ export default function PaddockHub({
                 <div className="lg:col-span-7 space-y-3">
                   <div className="flex items-center justify-between">
                     <h2 className="font-display text-lg font-bold text-white tracking-wide">
-                      Select Real-World-Inspired Circuit
+                      Select Circuit ({CIRCUIT_ORDER.length} Maps)
                     </h2>
                     <span className="text-xs text-slate-400">
-                      4 Iconic Layouts · Dynamic Elevation & Pit Lane
+                      Independent Quick Race · Does Not Affect Championship Points
                     </span>
                   </div>
 
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 max-h-[268px] overflow-y-auto pr-1">
                     {CIRCUIT_ORDER.map((cid) => {
                       const c = CIRCUITS[cid];
                       const active = quickCircuit === cid;
@@ -440,7 +473,7 @@ export default function PaddockHub({
                             setQuickCircuit(cid);
                             setQuickLaps(c.defaultLaps);
                           }}
-                          className={`text-left p-3.5 rounded-lg border transition-colors cursor-pointer flex items-center gap-3 ${
+                          className={`text-left p-3 rounded-lg border transition-colors cursor-pointer flex items-center gap-3 ${
                             active
                               ? 'bg-[#1B202C] border-[#E10600]'
                               : 'bg-[#0B0D11]/70 border-white/10 hover:border-white/25'
@@ -448,7 +481,7 @@ export default function PaddockHub({
                         >
                           <svg
                             viewBox="0 0 180 120"
-                            className="w-20 h-14 shrink-0"
+                            className="w-16 h-12 shrink-0"
                             aria-hidden="true"
                           >
                             <path
@@ -464,9 +497,9 @@ export default function PaddockHub({
                               {c.name}
                             </div>
                             <div className="text-xs text-slate-400 mt-0.5 truncate">
-                              {c.country} · {c.lengthKm.toFixed(2)} km
+                              {c.country} · {c.lengthKm.toFixed(2)} km{c.isNightRace ? ' · Night' : ''}
                             </div>
-                            <div className="text-[11px] font-mono tabular-nums text-slate-400 mt-1">
+                            <div className="text-[11px] font-mono tabular-nums text-slate-400 mt-0.5">
                               Best: {formatLapTime(best)}
                             </div>
                           </div>
@@ -480,10 +513,73 @@ export default function PaddockHub({
                   </p>
                 </div>
 
-                {/* Race Setup & Livery */}
-                <div className="lg:col-span-5 space-y-4 border-t lg:border-t-0 lg:border-l border-white/10 pt-4 lg:pt-0 lg:pl-6">
+                {/* Driver Identity, Race Setup & Livery */}
+                <div className="lg:col-span-5 space-y-3.5 border-t lg:border-t-0 lg:border-l border-white/10 pt-4 lg:pt-0 lg:pl-6">
+                  {/* Custom Driver Identity */}
+                  <div className="grid grid-cols-12 gap-2">
+                    <div className="col-span-6">
+                      <label className="block text-[11px] font-medium text-slate-400 mb-1">
+                        Driver Name
+                      </label>
+                      <input
+                        type="text"
+                        maxLength={22}
+                        value={nameDraft}
+                        onChange={(e) => {
+                          setNameDraft(e.target.value);
+                          if (e.target.value.trim()) {
+                            commitDriverIdentity(e.target.value, codeDraft, numDraft);
+                          }
+                        }}
+                        onBlur={() => commitDriverIdentity(nameDraft, codeDraft, numDraft)}
+                        placeholder="Alex Mercer"
+                        className="w-full bg-[#0B0D11] border border-white/15 rounded-md px-2.5 py-1.5 text-xs text-white focus:outline-none focus:border-[#E10600]"
+                      />
+                    </div>
+                    <div className="col-span-3">
+                      <label className="block text-[11px] font-medium text-slate-400 mb-1">
+                        Code
+                      </label>
+                      <input
+                        type="text"
+                        maxLength={3}
+                        value={codeDraft}
+                        onChange={(e) => {
+                          const v = e.target.value.replace(/[^a-zA-Z0-9]/g, '').toUpperCase().slice(0, 3);
+                          setCodeDraft(v);
+                          if (v.length > 0) {
+                            commitDriverIdentity(nameDraft, v, numDraft);
+                          }
+                        }}
+                        onBlur={() => commitDriverIdentity(nameDraft, codeDraft, numDraft)}
+                        placeholder="MER"
+                        className="w-full bg-[#0B0D11] border border-white/15 rounded-md px-2 py-1.5 text-xs font-mono uppercase text-white text-center focus:outline-none focus:border-[#E10600]"
+                      />
+                    </div>
+                    <div className="col-span-3">
+                      <label className="block text-[11px] font-medium text-slate-400 mb-1">
+                        Car #
+                      </label>
+                      <input
+                        type="number"
+                        min={1}
+                        max={99}
+                        value={numDraft}
+                        onChange={(e) => {
+                          setNumDraft(e.target.value);
+                          const n = Number.parseInt(e.target.value, 10);
+                          if (Number.isFinite(n) && n >= 1 && n <= 99) {
+                            commitDriverIdentity(nameDraft, codeDraft, e.target.value);
+                          }
+                        }}
+                        onBlur={() => commitDriverIdentity(nameDraft, codeDraft, numDraft)}
+                        className="w-full bg-[#0B0D11] border border-white/15 rounded-md px-2 py-1.5 text-xs font-mono tabular-nums text-white text-center focus:outline-none focus:border-[#E10600]"
+                      />
+                    </div>
+                  </div>
+
                   <div>
-                    <div className="text-xs font-medium text-slate-400 mb-2">
+                    <div className="text-xs font-medium text-slate-400 mb-1.5">
                       Constructor Livery
                     </div>
                     <div className="grid grid-cols-5 gap-2">
@@ -512,13 +608,13 @@ export default function PaddockHub({
 
                   <div className="grid grid-cols-2 gap-3">
                     <div>
-                      <label className="block text-xs font-medium text-slate-400 mb-1.5">
+                      <label className="block text-xs font-medium text-slate-400 mb-1">
                         Weather Mode
                       </label>
                       <select
                         value={quickWeather}
                         onChange={(e) => setQuickWeather(e.target.value as WeatherPreset)}
-                        className="w-full bg-[#0B0D11] border border-white/15 rounded-md px-3 py-2 text-xs text-white focus:outline-none focus:border-[#E10600]"
+                        className="w-full bg-[#0B0D11] border border-white/15 rounded-md px-3 py-1.5 text-xs text-white focus:outline-none focus:border-[#E10600]"
                       >
                         <option value="dynamic">Dynamic Shifting</option>
                         <option value="clear">Clear & Dry</option>
@@ -529,13 +625,13 @@ export default function PaddockHub({
                     </div>
 
                     <div>
-                      <label className="block text-xs font-medium text-slate-400 mb-1.5">
+                      <label className="block text-xs font-medium text-slate-400 mb-1">
                         Starting Tire
                       </label>
                       <select
                         value={quickCompound}
                         onChange={(e) => setQuickCompound(e.target.value as TireCompound)}
-                        className="w-full bg-[#0B0D11] border border-white/15 rounded-md px-3 py-2 text-xs text-white focus:outline-none focus:border-[#E10600]"
+                        className="w-full bg-[#0B0D11] border border-white/15 rounded-md px-3 py-1.5 text-xs text-white focus:outline-none focus:border-[#E10600]"
                       >
                         {(Object.keys(TIRE_COMPOUND_SPECS) as TireCompound[]).map((comp) => (
                           <option key={comp} value={comp}>
@@ -574,6 +670,9 @@ export default function PaddockHub({
                           weatherPreset: quickWeather,
                           startingCompound: quickCompound,
                           gridStartPosition: 6,
+                          driverName: career.driverName,
+                          driverCode: career.driverCode,
+                          driverNumber: career.driverNumber,
                         })
                       }
                       className="flex-1 py-2.5 px-4 bg-[#E10600] hover:bg-[#c50500] text-white text-xs font-semibold uppercase tracking-wide rounded-md transition-colors cursor-pointer flex items-center justify-center gap-2"
@@ -591,6 +690,9 @@ export default function PaddockHub({
                           weatherPreset: quickWeather,
                           startingCompound: quickCompound,
                           gridStartPosition: 1,
+                          driverName: career.driverName,
+                          driverCode: career.driverCode,
+                          driverNumber: career.driverNumber,
                         })
                       }
                       className="py-2.5 px-4 bg-[#1B202C] hover:bg-[#252c3b] border border-white/15 text-slate-100 text-xs font-semibold uppercase tracking-wide rounded-md transition-colors cursor-pointer"
@@ -602,206 +704,313 @@ export default function PaddockHub({
               </div>
             )}
 
-            {/* TAB 2: CAREER MODE */}
+            {/* TAB 2: CHAMPIONSHIP MODE */}
             {activeTab === 'career' && (
-              <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-                {/* Left: Active Contract & Next Grand Prix */}
-                <div className="lg:col-span-5 space-y-4">
-                  <div className="flex items-center justify-between">
-                    <div>
-                      <div className="text-xs text-slate-400">
-                        Season {career.season} · Round {career.roundIndex + 1} of{' '}
-                        {CIRCUIT_ORDER.length}
-                      </div>
-                      <h2 className="font-display text-xl font-bold text-white mt-0.5">
-                        {careerCircuit.name}
-                      </h2>
-                    </div>
-                    <div className="text-right">
-                      <div className="text-xs text-slate-400">Team Budget</div>
-                      <div className="font-mono text-lg font-bold text-emerald-400 tabular-nums">
-                        {career.credits.toLocaleString()} CR
+              <div className="space-y-4">
+                {career.lastSeasonSummary && (
+                  <div className="p-3.5 rounded-lg bg-[#0B0D11]/90 border border-amber-400/40 flex flex-wrap items-center justify-between gap-4 text-xs">
+                    <div className="flex items-center gap-3">
+                      <Trophy className="w-5 h-5 text-amber-400 shrink-0" />
+                      <div>
+                        <div className="font-display font-bold text-white text-sm">
+                          Season {career.lastSeasonSummary.season} Final Champions ·{' '}
+                          {career.lastSeasonSummary.driverChampionIsPlayer
+                            ? `${career.lastSeasonSummary.driverChampionName} (YOU) Won the Title!`
+                            : `${career.lastSeasonSummary.driverChampionName} (${career.lastSeasonSummary.driverChampionPoints} PTS)`}
+                        </div>
+                        <div className="text-slate-300 font-mono tabular-nums mt-0.5">
+                          Constructors Champion: {career.lastSeasonSummary.constructorChampionName} ({career.lastSeasonSummary.constructorChampionPoints} PTS) · Your Rank: P{career.lastSeasonSummary.playerFinalRank} ({career.lastSeasonSummary.playerFinalPoints} PTS)
+                        </div>
                       </div>
                     </div>
-                  </div>
-
-                  <div className="p-3.5 rounded-lg bg-[#0B0D11]/80 border border-white/10 space-y-2">
-                    <div className="flex items-center justify-between text-xs">
-                      <span className="text-slate-400">Active Constructor</span>
-                      <span className="font-semibold text-white">{careerTeam.name}</span>
-                    </div>
-                    <div className="flex items-center justify-between text-xs">
-                      <span className="text-slate-400">Contract Race Target</span>
-                      <span className="font-mono text-amber-400 font-semibold">
-                        Finish P{careerTeam.contractTargetPosition} or better (+1,200 CR)
-                      </span>
-                    </div>
-                    <div className="flex items-center justify-between text-xs">
-                      <span className="text-slate-400">Driver Reputation</span>
-                      <span className="font-mono text-cyan-400 font-semibold tabular-nums">
-                        {career.reputation} / 100
-                      </span>
-                    </div>
-                  </div>
-
-                  <div className="grid grid-cols-2 gap-3">
-                    <div>
-                      <label className="block text-xs text-slate-400 mb-1">
-                        Race Forecast
-                      </label>
-                      <select
-                        value={careerWeather}
-                        onChange={(e) => setCareerWeather(e.target.value as WeatherPreset)}
-                        className="w-full bg-[#0B0D11] border border-white/15 rounded-md px-3 py-2 text-xs text-white"
-                      >
-                        <option value="dynamic">Dynamic Forecast</option>
-                        <option value="clear">Clear</option>
-                        <option value="light_rain">Light Rain</option>
-                        <option value="heavy_rain">Heavy Storm</option>
-                      </select>
-                    </div>
-                    <div>
-                      <label className="block text-xs text-slate-400 mb-1">
-                        Starting Tire
-                      </label>
-                      <select
-                        value={careerCompound}
-                        onChange={(e) => setCareerCompound(e.target.value as TireCompound)}
-                        className="w-full bg-[#0B0D11] border border-white/15 rounded-md px-3 py-2 text-xs text-white"
-                      >
-                        {(Object.keys(TIRE_COMPOUND_SPECS) as TireCompound[]).map((c) => (
-                          <option key={c} value={c}>
-                            {TIRE_COMPOUND_SPECS[c].label}
-                          </option>
-                        ))}
-                      </select>
-                    </div>
-                  </div>
-
-                  <div className="flex items-center gap-3">
                     <button
-                      onClick={handlePrimaryLaunch}
-                      className="flex-1 py-2.5 px-4 bg-[#E10600] hover:bg-[#c50500] text-white text-xs font-semibold uppercase tracking-wide rounded-md transition-colors cursor-pointer"
+                      onClick={() => onUpdateCareer({ ...career, lastSeasonSummary: null })}
+                      className="text-slate-400 hover:text-white underline cursor-pointer"
                     >
-                      Race Round {career.roundIndex + 1} · {careerCircuit.defaultLaps} Laps
-                    </button>
-                    <button
-                      onClick={onResetCareer}
-                      title="Start New Career"
-                      className="p-2.5 bg-[#1B202C] hover:bg-[#252c3b] border border-white/15 rounded-md text-slate-300 hover:text-white cursor-pointer"
-                    >
-                      <RotateCcw className="w-4 h-4" />
+                      Dismiss
                     </button>
                   </div>
+                )}
+
+                {/* 8-Round Championship Calendar Strip */}
+                <div className="grid grid-cols-4 sm:grid-cols-8 gap-1.5">
+                  {CIRCUIT_ORDER.map((cid, idx) => {
+                    const c = CIRCUITS[cid];
+                    const isDone = idx < career.roundIndex;
+                    const isCurrent = idx === career.roundIndex;
+                    return (
+                      <div
+                        key={cid}
+                        className={`px-2 py-1.5 rounded border text-center ${
+                          isCurrent
+                            ? 'bg-[#1B202C] border-[#E10600] text-white'
+                            : isDone
+                              ? 'bg-[#0B0D11]/80 border-emerald-500/40 text-emerald-300'
+                              : 'bg-[#0B0D11]/50 border-white/10 text-slate-400'
+                        }`}
+                      >
+                        <div className="font-mono text-[10px] font-bold">
+                          R{idx + 1} {isDone ? '✓' : isCurrent ? 'NOW' : ''}
+                        </div>
+                        <div className="text-[11px] font-medium truncate">{c.country}</div>
+                      </div>
+                    );
+                  })}
                 </div>
 
-                {/* Right: R&D Engineering Tree & Constructor Contracts */}
-                <div className="lg:col-span-7 space-y-4 border-t lg:border-t-0 lg:border-l border-white/10 pt-4 lg:pt-0 lg:pl-6">
-                  <div className="flex items-center justify-between">
-                    <h3 className="font-display text-base font-bold text-white flex items-center gap-2">
-                      <Wrench className="w-4 h-4 text-[#E10600]" />
-                      R&D Engineering Department
-                    </h3>
-                    <span className="font-mono text-xs text-slate-400 tabular-nums">
-                      Aero {Math.round(upgrades.aero * 100)}% · Power {Math.round(upgrades.power * 100)}%
-                    </span>
-                  </div>
-
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                    {(
-                      [
-                        {
-                          key: 'aero',
-                          label: 'Aerodynamics & Floor',
-                          desc: '+3.2% cornering downforce per level',
-                        },
-                        {
-                          key: 'powertrain',
-                          label: 'Power Unit & ERS',
-                          desc: '+3.0% acceleration & top speed',
-                        },
-                        {
-                          key: 'chassis',
-                          label: 'Chassis Weight & Suspension',
-                          desc: '+2.8% mechanical grip & stability',
-                        },
-                        {
-                          key: 'tirePreservation',
-                          label: 'Tire Thermal Management',
-                          desc: '-6.0% tire degradation rate',
-                        },
-                      ] as const
-                    ).map((item) => {
-                      const lvl = career.rnd[item.key];
-                      const cost = getRnDUpgradeCost(lvl);
-                      const maxed = lvl >= 5;
-                      const canBuy = !maxed && career.credits >= cost;
-                      return (
-                        <div
-                          key={item.key}
-                          className="p-3 rounded-lg bg-[#0B0D11]/70 border border-white/10 flex flex-col justify-between gap-2"
-                        >
-                          <div>
-                            <div className="flex items-center justify-between">
-                              <span className="text-xs font-semibold text-white">{item.label}</span>
-                              <span className="font-mono text-xs text-cyan-400 tabular-nums">
-                                LVL {lvl}/5
-                              </span>
-                            </div>
-                            <p className="text-[11px] text-slate-400 mt-0.5">{item.desc}</p>
-                          </div>
-                          <button
-                            disabled={!canBuy}
-                            onClick={() => handleUpgradeRnD(item.key)}
-                            className={`w-full py-1.5 rounded text-xs font-semibold transition-colors ${
-                              maxed
-                                ? 'bg-emerald-950/50 text-emerald-400 border border-emerald-500/30 cursor-default'
-                                : canBuy
-                                  ? 'bg-[#1B202C] hover:bg-[#E10600] text-white border border-white/15 cursor-pointer'
-                                  : 'bg-[#131720] text-slate-500 border border-white/5 cursor-not-allowed'
-                            }`}
-                          >
-                            {maxed ? 'Max Development' : `Upgrade · ${cost.toLocaleString()} CR`}
-                          </button>
+                <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+                  {/* Left: Active Contract & Next Championship Round */}
+                  <div className="lg:col-span-5 space-y-3.5">
+                    <div className="flex items-center justify-between">
+                      <div>
+                        <div className="text-xs text-slate-400">
+                          Season {career.season} · Round {career.roundIndex + 1} of{' '}
+                          {CIRCUIT_ORDER.length}
                         </div>
-                      );
-                    })}
+                        <h2 className="font-display text-xl font-bold text-white mt-0.5">
+                          {careerCircuit.name}
+                        </h2>
+                      </div>
+                      <div className="text-right">
+                        <div className="text-xs text-slate-400">Team Budget</div>
+                        <div className="font-mono text-lg font-bold text-emerald-400 tabular-nums">
+                          {career.credits.toLocaleString()} CR
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-12 gap-2">
+                      <div className="col-span-6">
+                        <label className="block text-[11px] text-slate-400 mb-1">Driver Name</label>
+                        <input
+                          type="text"
+                          maxLength={22}
+                          value={nameDraft}
+                          onChange={(e) => {
+                            setNameDraft(e.target.value);
+                            if (e.target.value.trim()) {
+                              commitDriverIdentity(e.target.value, codeDraft, numDraft);
+                            }
+                          }}
+                          onBlur={() => commitDriverIdentity(nameDraft, codeDraft, numDraft)}
+                          className="w-full bg-[#0B0D11] border border-white/15 rounded-md px-2.5 py-1.5 text-xs text-white focus:outline-none focus:border-[#E10600]"
+                        />
+                      </div>
+                      <div className="col-span-3">
+                        <label className="block text-[11px] text-slate-400 mb-1">Code</label>
+                        <input
+                          type="text"
+                          maxLength={3}
+                          value={codeDraft}
+                          onChange={(e) => {
+                            const v = e.target.value.replace(/[^a-zA-Z0-9]/g, '').toUpperCase().slice(0, 3);
+                            setCodeDraft(v);
+                            if (v.length > 0) {
+                              commitDriverIdentity(nameDraft, v, numDraft);
+                            }
+                          }}
+                          onBlur={() => commitDriverIdentity(nameDraft, codeDraft, numDraft)}
+                          className="w-full bg-[#0B0D11] border border-white/15 rounded-md px-2 py-1.5 text-xs font-mono uppercase text-white text-center focus:outline-none focus:border-[#E10600]"
+                        />
+                      </div>
+                      <div className="col-span-3">
+                        <label className="block text-[11px] text-slate-400 mb-1">Car #</label>
+                        <input
+                          type="number"
+                          min={1}
+                          max={99}
+                          value={numDraft}
+                          onChange={(e) => {
+                            setNumDraft(e.target.value);
+                            const n = Number.parseInt(e.target.value, 10);
+                            if (Number.isFinite(n) && n >= 1 && n <= 99) {
+                              commitDriverIdentity(nameDraft, codeDraft, e.target.value);
+                            }
+                          }}
+                          onBlur={() => commitDriverIdentity(nameDraft, codeDraft, numDraft)}
+                          className="w-full bg-[#0B0D11] border border-white/15 rounded-md px-2 py-1.5 text-xs font-mono tabular-nums text-white text-center focus:outline-none focus:border-[#E10600]"
+                        />
+                      </div>
+                    </div>
+
+                    <div className="p-3 rounded-lg bg-[#0B0D11]/80 border border-white/10 space-y-1.5">
+                      <div className="flex items-center justify-between text-xs">
+                        <span className="text-slate-400">Active Constructor</span>
+                        <span className="font-semibold text-white">{careerTeam.name}</span>
+                      </div>
+                      <div className="flex items-center justify-between text-xs">
+                        <span className="text-slate-400">Contract Race Target</span>
+                        <span className="font-mono text-amber-400 font-semibold">
+                          P{careerTeam.contractTargetPosition} or better (+1,200 CR)
+                        </span>
+                      </div>
+                      <div className="flex items-center justify-between text-xs">
+                        <span className="text-slate-400">Driver Reputation</span>
+                        <span className="font-mono text-cyan-400 font-semibold tabular-nums">
+                          {career.reputation} / 100
+                        </span>
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-3">
+                      <div>
+                        <label className="block text-xs text-slate-400 mb-1">
+                          Race Forecast
+                        </label>
+                        <select
+                          value={careerWeather}
+                          onChange={(e) => setCareerWeather(e.target.value as WeatherPreset)}
+                          className="w-full bg-[#0B0D11] border border-white/15 rounded-md px-3 py-1.5 text-xs text-white"
+                        >
+                          <option value="dynamic">Dynamic Forecast</option>
+                          <option value="clear">Clear</option>
+                          <option value="light_rain">Light Rain</option>
+                          <option value="heavy_rain">Heavy Storm</option>
+                        </select>
+                      </div>
+                      <div>
+                        <label className="block text-xs text-slate-400 mb-1">
+                          Starting Tire
+                        </label>
+                        <select
+                          value={careerCompound}
+                          onChange={(e) => setCareerCompound(e.target.value as TireCompound)}
+                          className="w-full bg-[#0B0D11] border border-white/15 rounded-md px-3 py-1.5 text-xs text-white"
+                        >
+                          {(Object.keys(TIRE_COMPOUND_SPECS) as TireCompound[]).map((c) => (
+                            <option key={c} value={c}>
+                              {TIRE_COMPOUND_SPECS[c].label}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-3">
+                      <button
+                        onClick={handlePrimaryLaunch}
+                        className="flex-1 py-2.5 px-4 bg-[#E10600] hover:bg-[#c50500] text-white text-xs font-semibold uppercase tracking-wide rounded-md transition-colors cursor-pointer"
+                      >
+                        Race Round {career.roundIndex + 1} · {careerCircuit.defaultLaps} Laps
+                      </button>
+                      <button
+                        onClick={onResetCareer}
+                        title="Start New Championship"
+                        className="p-2.5 bg-[#1B202C] hover:bg-[#252c3b] border border-white/15 rounded-md text-slate-300 hover:text-white cursor-pointer"
+                      >
+                        <RotateCcw className="w-4 h-4" />
+                      </button>
+                    </div>
                   </div>
 
-                  {/* Team Contracts Switcher */}
-                  <div>
-                    <div className="text-xs font-medium text-slate-400 mb-2">
-                      Constructor Contract Offers (Unlocked by Reputation)
+                  {/* Right: R&D Engineering Tree & Constructor Contracts */}
+                  <div className="lg:col-span-7 space-y-4 border-t lg:border-t-0 lg:border-l border-white/10 pt-4 lg:pt-0 lg:pl-6">
+                    <div className="flex items-center justify-between">
+                      <h3 className="font-display text-base font-bold text-white flex items-center gap-2">
+                        <Wrench className="w-4 h-4 text-[#E10600]" />
+                        R&D Engineering Department
+                      </h3>
+                      <span className="font-mono text-xs text-slate-400 tabular-nums">
+                        Aero {Math.round(upgrades.aero * 100)}% · Power {Math.round(upgrades.power * 100)}%
+                      </span>
                     </div>
-                    <div className="grid grid-cols-5 gap-2">
-                      {TEAMS.map((t) => {
-                        const reqRep = t.tier === 1 ? 60 : t.tier === 2 ? 35 : 0;
-                        const unlocked = career.reputation >= reqRep;
-                        const active = career.teamId === t.id;
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                      {(
+                        [
+                          {
+                            key: 'aero',
+                            label: 'Aerodynamics & Floor',
+                            desc: '+3.2% cornering downforce per level',
+                          },
+                          {
+                            key: 'powertrain',
+                            label: 'Power Unit & ERS',
+                            desc: '+3.0% acceleration & top speed',
+                          },
+                          {
+                            key: 'chassis',
+                            label: 'Chassis Weight & Suspension',
+                            desc: '+2.8% mechanical grip & stability',
+                          },
+                          {
+                            key: 'tirePreservation',
+                            label: 'Tire Thermal Management',
+                            desc: '-6.0% tire degradation rate',
+                          },
+                        ] as const
+                      ).map((item) => {
+                        const lvl = career.rnd[item.key];
+                        const cost = getRnDUpgradeCost(lvl);
+                        const maxed = lvl >= 5;
+                        const canBuy = !maxed && career.credits >= cost;
                         return (
-                          <button
-                            key={t.id}
-                            disabled={!unlocked}
-                            onClick={() => handleSignTeam(t.id)}
-                            className={`p-2 rounded-md border text-left transition-colors ${
-                              active
-                                ? 'border-[#E10600] bg-[#1B202C]'
-                                : unlocked
-                                  ? 'border-white/10 bg-[#0B0D11]/70 hover:border-white/30 cursor-pointer'
-                                  : 'border-white/5 bg-[#0B0D11]/30 opacity-45 cursor-not-allowed'
-                            }`}
+                          <div
+                            key={item.key}
+                            className="p-3 rounded-lg bg-[#0B0D11]/70 border border-white/10 flex flex-col justify-between gap-2"
                           >
-                            <div
-                              className="h-1.5 w-full rounded-sm mb-1.5"
-                              style={{ backgroundColor: t.primaryColor }}
-                            />
-                            <div className="font-mono text-xs font-bold text-white">{t.shortName}</div>
-                            <div className="text-[10px] text-slate-400">
-                              {active ? 'Signed' : unlocked ? `Target P${t.contractTargetPosition}` : `Rep ${reqRep}`}
+                            <div>
+                              <div className="flex items-center justify-between">
+                                <span className="text-xs font-semibold text-white">{item.label}</span>
+                                <span className="font-mono text-xs text-cyan-400 tabular-nums">
+                                  LVL {lvl}/5
+                                </span>
+                              </div>
+                              <p className="text-[11px] text-slate-400 mt-0.5">{item.desc}</p>
                             </div>
-                          </button>
+                            <button
+                              disabled={!canBuy}
+                              onClick={() => handleUpgradeRnD(item.key)}
+                              className={`w-full py-1.5 rounded text-xs font-semibold transition-colors ${
+                                maxed
+                                  ? 'bg-emerald-950/50 text-emerald-400 border border-emerald-500/30 cursor-default'
+                                  : canBuy
+                                    ? 'bg-[#1B202C] hover:bg-[#E10600] text-white border border-white/15 cursor-pointer'
+                                    : 'bg-[#131720] text-slate-500 border border-white/5 cursor-not-allowed'
+                              }`}
+                            >
+                              {maxed ? 'Max Development' : `Upgrade · ${cost.toLocaleString()} CR`}
+                            </button>
+                          </div>
                         );
                       })}
+                    </div>
+
+                    {/* Team Contracts Switcher */}
+                    <div>
+                      <div className="text-xs font-medium text-slate-400 mb-2">
+                        Constructor Contract Offers (Unlocked by Reputation)
+                      </div>
+                      <div className="grid grid-cols-5 gap-2">
+                        {TEAMS.map((t) => {
+                          const reqRep = t.tier === 1 ? 60 : t.tier === 2 ? 35 : 0;
+                          const unlocked = career.reputation >= reqRep;
+                          const active = career.teamId === t.id;
+                          return (
+                            <button
+                              key={t.id}
+                              disabled={!unlocked}
+                              onClick={() => handleSignTeam(t.id)}
+                              className={`p-2 rounded-md border text-left transition-colors ${
+                                active
+                                  ? 'border-[#E10600] bg-[#1B202C]'
+                                  : unlocked
+                                    ? 'border-white/10 bg-[#0B0D11]/70 hover:border-white/30 cursor-pointer'
+                                    : 'border-white/5 bg-[#0B0D11]/30 opacity-45 cursor-not-allowed'
+                              }`}
+                            >
+                              <div
+                                className="h-1.5 w-full rounded-sm mb-1.5"
+                                style={{ backgroundColor: t.primaryColor }}
+                              />
+                              <div className="font-mono text-xs font-bold text-white">{t.shortName}</div>
+                              <div className="text-[10px] text-slate-400">
+                                {active ? 'Signed' : unlocked ? `Target P${t.contractTargetPosition}` : `Rep ${reqRep}`}
+                              </div>
+                            </button>
+                          );
+                        })}
+                      </div>
                     </div>
                   </div>
                 </div>
@@ -812,59 +1021,144 @@ export default function PaddockHub({
             {activeTab === 'standings' && (
               <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
                 <div className="lg:col-span-7">
-                  <div className="flex items-center justify-between mb-3">
-                    <h2 className="font-display text-lg font-bold text-white flex items-center gap-2">
-                      <Trophy className="w-4 h-4 text-amber-400" />
-                      Season {career.season} Drivers Championship
-                    </h2>
-                    <span className="text-xs text-slate-400">
-                      Points System: 25 · 18 · 15 · 12 · 10 · 8 · 6 · 4 · 2 · 1
+                  <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+                    <div className="flex items-center gap-3">
+                      <h2 className="font-display text-lg font-bold text-white flex items-center gap-2">
+                        <Trophy className="w-4 h-4 text-amber-400" />
+                        Season {career.season} Championship
+                      </h2>
+                      <div className="flex items-center rounded-md border border-white/15 bg-[#0B0D11] p-0.5 text-xs">
+                        <button
+                          onClick={() => setStandingsView('drivers')}
+                          className={`px-2.5 py-1 rounded cursor-pointer transition-colors ${
+                            standingsView === 'drivers'
+                              ? 'bg-[#E10600] text-white font-semibold'
+                              : 'text-slate-400 hover:text-white'
+                          }`}
+                        >
+                          Drivers
+                        </button>
+                        <button
+                          onClick={() => setStandingsView('constructors')}
+                          className={`px-2.5 py-1 rounded cursor-pointer transition-colors ${
+                            standingsView === 'constructors'
+                              ? 'bg-[#E10600] text-white font-semibold'
+                              : 'text-slate-400 hover:text-white'
+                          }`}
+                        >
+                          Constructors
+                        </button>
+                      </div>
+                    </div>
+                    <span className="text-[11px] font-mono text-slate-400">
+                      25·18·15·12·10·8·6·4·2·1 +1 FL
                     </span>
                   </div>
+
                   <div className="overflow-hidden rounded-lg border border-white/10 bg-[#0B0D11]/70">
-                    <table className="w-full text-xs">
-                      <thead className="bg-[#1B202C] text-slate-400">
-                        <tr>
-                          <th className="py-2 px-3 text-left font-medium">Pos</th>
-                          <th className="py-2 px-3 text-left font-medium">Driver</th>
-                          <th className="py-2 px-3 text-left font-medium">Constructor</th>
-                          <th className="py-2 px-3 text-right font-medium">Wins</th>
-                          <th className="py-2 px-3 text-right font-medium">Pts</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-white/5">
-                        {career.driverStandings.map((d, idx) => (
-                          <tr
-                            key={d.driverCode}
-                            className={d.isPlayer ? 'bg-[#E10600]/15 text-white font-semibold' : 'text-slate-300'}
-                          >
-                            <td className="py-2 px-3 font-mono tabular-nums">{idx + 1}</td>
-                            <td className="py-2 px-3">{d.driverName}</td>
-                            <td className="py-2 px-3 flex items-center gap-2">
-                              <span
-                                className="inline-block w-2.5 h-2.5 rounded-sm"
-                                style={{ backgroundColor: d.teamColor }}
-                              />
-                              {d.teamName}
-                            </td>
-                            <td className="py-2 px-3 text-right font-mono tabular-nums">{d.wins}</td>
-                            <td className="py-2 px-3 text-right font-mono tabular-nums font-bold">
-                              {d.points}
-                            </td>
+                    {standingsView === 'drivers' ? (
+                      <table className="w-full text-xs">
+                        <thead className="bg-[#1B202C] text-slate-400">
+                          <tr>
+                            <th className="py-2 px-3 text-left font-medium">Pos</th>
+                            <th className="py-2 px-3 text-left font-medium">Driver</th>
+                            <th className="py-2 px-3 text-left font-medium">Constructor</th>
+                            <th className="py-2 px-2 text-right font-medium">Wins</th>
+                            <th className="py-2 px-2 text-right font-medium">Pod</th>
+                            <th className="py-2 px-2 text-right font-medium">FL</th>
+                            <th className="py-2 px-3 text-right font-medium">Pts</th>
                           </tr>
-                        ))}
-                      </tbody>
-                    </table>
+                        </thead>
+                        <tbody className="divide-y divide-white/5">
+                          {career.driverStandings.map((d, idx) => (
+                            <tr
+                              key={`${d.teamId}_${d.driverCode}`}
+                              className={d.isPlayer ? 'bg-[#E10600]/15 text-white font-semibold' : 'text-slate-300'}
+                            >
+                              <td className="py-2 px-3 font-mono tabular-nums">{idx + 1}</td>
+                              <td className="py-2 px-3">
+                                <span className="font-mono text-[11px] text-slate-400 mr-1.5">
+                                  {d.driverCode}
+                                </span>
+                                {d.driverName}
+                              </td>
+                              <td className="py-2 px-3 flex items-center gap-2">
+                                <span
+                                  className="inline-block w-2.5 h-2.5 rounded-sm"
+                                  style={{ backgroundColor: d.teamColor }}
+                                />
+                                {d.teamName}
+                              </td>
+                              <td className="py-2 px-2 text-right font-mono tabular-nums">{d.wins}</td>
+                              <td className="py-2 px-2 text-right font-mono tabular-nums">{d.podiums}</td>
+                              <td className="py-2 px-2 text-right font-mono tabular-nums text-cyan-300">
+                                {d.fastestLaps ?? 0}
+                              </td>
+                              <td className="py-2 px-3 text-right font-mono tabular-nums font-bold">
+                                {d.points}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    ) : (
+                      <table className="w-full text-xs">
+                        <thead className="bg-[#1B202C] text-slate-400">
+                          <tr>
+                            <th className="py-2 px-3 text-left font-medium">Pos</th>
+                            <th className="py-2 px-3 text-left font-medium">Constructor</th>
+                            <th className="py-2 px-2 text-right font-medium">Wins</th>
+                            <th className="py-2 px-2 text-right font-medium">Pod</th>
+                            <th className="py-2 px-2 text-right font-medium">FL</th>
+                            <th className="py-2 px-3 text-right font-medium">Pts</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-white/5">
+                          {career.constructorStandings.map((c, idx) => (
+                            <tr
+                              key={c.teamId}
+                              className={
+                                c.teamId === career.teamId
+                                  ? 'bg-[#E10600]/15 text-white font-semibold'
+                                  : 'text-slate-300'
+                              }
+                            >
+                              <td className="py-2.5 px-3 font-mono tabular-nums">{idx + 1}</td>
+                              <td className="py-2.5 px-3 flex items-center gap-2">
+                                <span
+                                  className="inline-block w-3 h-3 rounded-sm"
+                                  style={{ backgroundColor: c.teamColor }}
+                                />
+                                <span>{c.teamName}</span>
+                              </td>
+                              <td className="py-2.5 px-2 text-right font-mono tabular-nums">{c.wins}</td>
+                              <td className="py-2.5 px-2 text-right font-mono tabular-nums">{c.podiums}</td>
+                              <td className="py-2.5 px-2 text-right font-mono tabular-nums text-cyan-300">
+                                {c.fastestLaps}
+                              </td>
+                              <td className="py-2.5 px-3 text-right font-mono tabular-nums font-bold">
+                                {c.points}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    )}
                   </div>
                 </div>
 
                 <div className="lg:col-span-5 space-y-3 border-t lg:border-t-0 lg:border-l border-white/10 pt-4 lg:pt-0 lg:pl-6">
-                  <h3 className="font-display text-base font-bold text-white">
-                    Recent Race Results
-                  </h3>
+                  <div className="flex items-center justify-between">
+                    <h3 className="font-display text-base font-bold text-white">
+                      Recent Championship Results
+                    </h3>
+                    <span className="font-mono text-[11px] text-slate-400">
+                      Round {career.roundIndex + 1}/{CIRCUIT_ORDER.length}
+                    </span>
+                  </div>
                   {career.raceHistory.length === 0 ? (
                     <div className="p-6 rounded-lg border border-white/10 bg-[#0B0D11]/60 text-xs text-slate-400 text-center">
-                      No Career Grand Prix races completed yet. Launch Round 1 to earn championship points and R&D credits.
+                      No Championship rounds completed yet. Quick Race does not affect Championship points — launch Round 1 to start your season!
                     </div>
                   ) : (
                     <div className="space-y-2 max-h-72 overflow-y-auto pr-1">
@@ -878,7 +1172,8 @@ export default function PaddockHub({
                               S{rec.season} R{rec.round} · {rec.circuitName}
                             </div>
                             <div className="text-slate-400 mt-0.5 font-mono tabular-nums">
-                              Best: {formatLapTime(rec.fastestLapSec)} · Weather: {rec.weather.replace('_', ' ')}
+                              Best: {formatLapTime(rec.fastestLapSec)}
+                              {rec.fastestLapBonus ? ' (+1 FL)' : ''} · {rec.weather.replace('_', ' ')}
                             </div>
                           </div>
                           <div className="text-right font-mono tabular-nums">
@@ -1278,19 +1573,19 @@ export default function PaddockHub({
                   <div className="grid grid-cols-2 gap-x-4 gap-y-1.5 text-xs text-slate-300 bg-[#0B0D11]/60 border border-white/10 rounded-lg p-3">
                     <div className="flex justify-between">
                       <span className="text-slate-400">Steer / Pedals</span>
-                      <span className="font-mono">A,D / W,S · Pad</span>
+                      <span className="font-mono">A,D / W,S · Stick, Triggers</span>
                     </div>
                     <div className="flex justify-between">
                       <span className="text-slate-400">Manual Gear Up/Dn</span>
                       <span className="font-mono">G / Q, E · RB / LB</span>
                     </div>
                     <div className="flex justify-between">
-                      <span className="text-slate-400">DRS / ERS Boost</span>
-                      <span className="font-mono">F / Space · Y / B</span>
+                      <span className="text-slate-400">Camera / Tower</span>
+                      <span className="font-mono">C / X · Pad A / X</span>
                     </div>
                     <div className="flex justify-between">
-                      <span className="text-slate-400">Radio / Pit / Tire</span>
-                      <span className="font-mono">R / P / 1–5</span>
+                      <span className="text-slate-400">DRS / ERS / Pit</span>
+                      <span className="font-mono">F / Spc / P · Y / B / D-Up</span>
                     </div>
                   </div>
                 </div>
