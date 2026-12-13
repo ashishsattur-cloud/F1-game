@@ -292,3 +292,30 @@ export interface RaceLaunchConfig {
   driverCode: string;
   driverNumber: number;
 }
+
+export interface CloudAccountMeta {
+  uid: string;
+  email: string;
+  displayName: string;
+  friendCode: string;
+  providerId: string;
+}
+
+export interface PublicDriverProfile {
+  uid: string;
+  driverName: string;
+  driverCode: string;
+  driverNumber: number;
+  friendCode: string;
+  teamId: string;
+  season: number;
+  careerPoints: number;
+  wins: number;
+  podiums: number;
+  fastestLaps: number;
+  racesCompleted: number;
+  bestLapsByCircuit: Partial<Record<CircuitId, number>>;
+  isPublicProfile: boolean;
+  onlineStatus: 'idle' | 'in_paddock' | 'in_race';
+}
+

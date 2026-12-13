@@ -19,6 +19,7 @@ export interface CarDynamicState {
   velocity: THREE.Vector3;
   heading: number; // radians, 0 = -Z forward
   angularVel: number;
+  massKg: number;
   gear: number; // -1..8
   rpm: number;
   shiftCooldown: number;
@@ -78,7 +79,8 @@ export function createInitialCarState(
   pos: THREE.Vector3,
   heading: number,
   compound: TireCompound,
-  sampleIdx: number
+  sampleIdx: number,
+  massKg = 798
 ): CarDynamicState {
   return {
     id,
@@ -86,6 +88,7 @@ export function createInitialCarState(
     velocity: new THREE.Vector3(),
     heading,
     angularVel: 0,
+    massKg,
     gear: 1,
     rpm: IDLE_RPM,
     shiftCooldown: 0,
@@ -539,11 +542,13 @@ export function stepVehiclePhysics(
   const desiredAngularVel =
     (forwardSpeed / wheelbase) * Math.tan(car.steerAngle) * understeerPenalty * speedFactor;
 
-  // Lateral grip saturation & rotational yaw inertia so the chassis carries believable weight
-  const latLoadSat = 1 / (1 + Math.abs(car.gForceLat) * 0.042);
+  // Lateral grip saturation & rotational yaw inertia scaled by chassis mass (798 kg F1 baseline)
+  const massRatio = THREE.MathUtils.clamp(car.massKg / 798, 0.85, 1.25);
+  const latLoadSat = 1 / (1 + Math.abs(car.gForceLat) * 0.042 * massRatio);
   const gripLateral =
-    9.6 * totalGrip * latLoadSat * rearAxleLoad * (car.damage.rearWing < 55 ? 0.88 : 1.0);
-  const yawResponse = THREE.MathUtils.clamp(gripLateral * 0.82, 3.8, 13.5);
+    (9.6 * totalGrip * latLoadSat * rearAxleLoad * (car.damage.rearWing < 55 ? 0.88 : 1.0)) /
+    Math.sqrt(massRatio);
+  const yawResponse = THREE.MathUtils.clamp((gripLateral * 0.82) / massRatio, 3.8, 13.5);
   car.angularVel = THREE.MathUtils.damp(car.angularVel, desiredAngularVel, yawResponse, dt);
 
   // Oversteer snap if rear wing heavily damaged under fast cornering

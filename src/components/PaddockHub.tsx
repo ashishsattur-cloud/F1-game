@@ -1,10 +1,16 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Check,
+  Cloud,
+  Copy,
   Flag,
   Gamepad2,
   Gauge,
+  LogOut,
   RotateCcw,
+  Search,
   Trophy,
+  UserCheck,
   Volume2,
   VolumeX,
   Wrench,
@@ -13,7 +19,9 @@ import {
   AssistSettings,
   CareerState,
   CircuitId,
+  CloudAccountMeta,
   GamepadInputSource,
+  PublicDriverProfile,
   RaceLaunchConfig,
   TireCompound,
   WeatherPreset,
@@ -32,6 +40,7 @@ import {
   sanitizeDriverNumber,
   updateDriverProfile,
 } from '../store/careerStore';
+import { lookupDriverByFriendCode } from '../store/cloudCareer';
 import {
   listPhysicalGamepads,
   readGamepadSource,
@@ -39,14 +48,18 @@ import {
 } from '../engine/input';
 import GarageViewport from './GarageViewport';
 
-type HubTab = 'quick_gp' | 'career' | 'standings' | 'controls';
+type HubTab = 'quick_gp' | 'career' | 'standings' | 'controls' | 'profile';
 
 interface PaddockHubProps {
   career: CareerState;
   assists: AssistSettings;
+  accountMeta: CloudAccountMeta;
+  cloudSyncStatus: 'synced' | 'saving' | 'error';
   onUpdateAssists: (next: AssistSettings) => void;
   onUpdateCareer: (next: CareerState) => void;
   onResetCareer: () => void;
+  onSignOut: () => void;
+  onSyncNow: () => void;
   onLaunchRace: (config: RaceLaunchConfig) => void;
 }
 
@@ -90,13 +103,28 @@ function buildCircuitSvgPath(circuitId: CircuitId): string {
 export default function PaddockHub({
   career,
   assists,
+  accountMeta,
+  cloudSyncStatus,
   onUpdateAssists,
   onUpdateCareer,
   onResetCareer,
+  onSignOut,
+  onSyncNow,
   onLaunchRace,
 }: PaddockHubProps) {
   const [activeTab, setActiveTab] = useState<HubTab>('quick_gp');
   const [inspectCarOnly, setInspectCarOnly] = useState(false);
+
+  // Friend ID Copy & Multiplayer Lookup Preview
+  const [copiedFriendCode, setCopiedFriendCode] = useState(false);
+  const [friendSearchInput, setFriendSearchInput] = useState('');
+  const [friendSearchLoading, setFriendSearchLoading] = useState(false);
+  const [friendSearchResult, setFriendSearchResult] = useState<
+    | { status: 'idle' }
+    | { status: 'not_found' }
+    | { status: 'error'; message: string }
+    | { status: 'found'; profile: PublicDriverProfile }
+  >({ status: 'idle' });
 
   // Quick GP state
   const [quickCircuit, setQuickCircuit] = useState<CircuitId>('spa');
@@ -402,6 +430,7 @@ export default function PaddockHub({
             { id: 'career', label: 'Championship' },
             { id: 'standings', label: 'Standings' },
             { id: 'controls', label: 'Controls & Assists' },
+            { id: 'profile', label: 'Driver Profile' },
           ].map((tab) => (
             <button
               key={tab.id}
@@ -1588,6 +1617,227 @@ export default function PaddockHub({
                       <span className="font-mono">F / Spc / P · Y / B / D-Up</span>
                     </div>
                   </div>
+                </div>
+              </div>
+            )}
+
+            {/* TAB 5: DRIVER PROFILE, CLOUD ACCOUNT & MULTIPLAYER FRIEND CARD */}
+            {activeTab === 'profile' && (
+              <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+                {/* Account & Cloud Sync Panel */}
+                <div className="lg:col-span-6 space-y-4">
+                  <div className="flex items-center justify-between">
+                    <h2 className="font-display text-lg font-bold text-white">
+                      Driver Account &amp; Cloud Sync
+                    </h2>
+                    <span
+                      className={`text-xs font-mono ${
+                        cloudSyncStatus === 'synced'
+                          ? 'text-emerald-400'
+                          : cloudSyncStatus === 'saving'
+                            ? 'text-cyan-300'
+                            : 'text-amber-400'
+                      }`}
+                    >
+                      {cloudSyncStatus === 'synced'
+                        ? 'Cloud Synced'
+                        : cloudSyncStatus === 'saving'
+                          ? 'Saving...'
+                          : 'Sync Retry Needed'}
+                    </span>
+                  </div>
+
+                  <div className="bg-[#0B0D11]/75 border border-white/10 rounded-lg p-4 space-y-3">
+                    <div className="flex items-center justify-between gap-4">
+                      <div className="min-w-0">
+                        <div className="font-display text-base font-bold text-white truncate">
+                          {career.driverName} · #{career.driverNumber} ({career.driverCode})
+                        </div>
+                        <div className="text-xs text-slate-400 truncate mt-0.5">
+                          {accountMeta.email} ·{' '}
+                          {accountMeta.providerId === 'google.com' ? 'Google Account' : 'Password Account'}
+                        </div>
+                      </div>
+                      <button
+                        onClick={onSignOut}
+                        className="px-3.5 py-2 text-xs font-semibold bg-[#1B202C] hover:bg-[#242b3b] border border-white/15 rounded-md text-white flex items-center gap-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                      >
+                        <LogOut className="w-3.5 h-3.5" />
+                        Sign Out
+                      </button>
+                    </div>
+
+                    <div className="pt-3 border-t border-white/10 flex items-center justify-between gap-3">
+                      <div>
+                        <div className="text-[11px] text-slate-400">
+                          Multiplayer Friend ID
+                        </div>
+                        <div className="font-mono text-sm font-semibold text-cyan-300 tabular-nums mt-0.5">
+                          {accountMeta.friendCode}
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <button
+                          onClick={() => {
+                            void navigator.clipboard?.writeText(accountMeta.friendCode);
+                            setCopiedFriendCode(true);
+                            window.setTimeout(() => setCopiedFriendCode(false), 1800);
+                          }}
+                          className="px-3 py-1.5 text-xs font-medium bg-[#1B202C] hover:bg-[#232938] border border-white/15 rounded-md text-slate-200 flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+                        >
+                          {copiedFriendCode ? (
+                            <Check className="w-3.5 h-3.5 text-emerald-400" />
+                          ) : (
+                            <Copy className="w-3.5 h-3.5" />
+                          )}
+                          {copiedFriendCode ? 'Copied' : 'Copy ID'}
+                        </button>
+                        <button
+                          onClick={onSyncNow}
+                          className="px-3 py-1.5 text-xs font-medium bg-[#1B202C] hover:bg-[#232938] border border-white/15 rounded-md text-slate-200 flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+                        >
+                          <Cloud className="w-3.5 h-3.5" />
+                          Sync Now
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Career Telemetry Summary */}
+                  <div className="grid grid-cols-4 gap-2.5 text-center">
+                    {[
+                      { label: 'Season', value: `S${career.season}` },
+                      {
+                        label: 'Points',
+                        value: String(
+                          career.driverStandings.find((d) => d.isPlayer)?.points ?? 0
+                        ),
+                      },
+                      {
+                        label: 'Wins',
+                        value: String(
+                          career.driverStandings.find((d) => d.isPlayer)?.wins ?? 0
+                        ),
+                      },
+                      { label: 'Races', value: String(career.raceHistory.length) },
+                    ].map((stat) => (
+                      <div
+                        key={stat.label}
+                        className="bg-[#0B0D11]/75 border border-white/10 rounded-lg py-2.5 px-2"
+                      >
+                        <div className="text-[11px] text-slate-400">{stat.label}</div>
+                        <div className="font-mono text-base font-bold text-white tabular-nums mt-0.5">
+                          {stat.value}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+
+                {/* Friend Lookup (Multiplayer-Ready Registry) */}
+                <div className="lg:col-span-6 space-y-4 border-t lg:border-t-0 lg:border-l border-white/10 pt-4 lg:pt-0 lg:pl-6">
+                  <div>
+                    <h2 className="font-display text-lg font-bold text-white">
+                      Friend Lookup (Multiplayer Ready)
+                    </h2>
+                    <p className="text-xs text-slate-400 mt-1">
+                      Enter a friend&apos;s Friend ID (such as {accountMeta.friendCode}) to inspect their cloud-synced driver card and fastest records.
+                    </p>
+                  </div>
+
+                  <form
+                    onSubmit={async (e) => {
+                      e.preventDefault();
+                      if (!friendSearchInput.trim()) return;
+                      setFriendSearchLoading(true);
+                      try {
+                        const res = await lookupDriverByFriendCode(friendSearchInput);
+                        setFriendSearchResult(res);
+                      } catch (err) {
+                        setFriendSearchResult({
+                          status: 'error',
+                          message:
+                            err instanceof Error ? err.message : 'Unable to look up Friend ID.',
+                        });
+                      } finally {
+                        setFriendSearchLoading(false);
+                      }
+                    }}
+                    className="flex items-center gap-2"
+                  >
+                    <div className="relative flex-1">
+                      <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                      <input
+                        type="text"
+                        maxLength={16}
+                        value={friendSearchInput}
+                        onChange={(e) => setFriendSearchInput(e.target.value.toUpperCase())}
+                        placeholder="APEX-XXXXXX"
+                        className="w-full h-10 bg-[#0B0D11] border border-white/15 rounded-md pl-9 pr-3 text-xs font-mono uppercase text-white placeholder:text-slate-500 focus:outline-none focus:border-[#E10600]"
+                      />
+                    </div>
+                    <button
+                      type="submit"
+                      disabled={friendSearchLoading}
+                      className="h-10 px-4 text-xs font-semibold bg-[#E10600] hover:bg-[#c50500] disabled:opacity-60 text-white rounded-md cursor-pointer whitespace-nowrap"
+                    >
+                      {friendSearchLoading ? 'Searching...' : 'Find Driver'}
+                    </button>
+                  </form>
+
+                  {friendSearchResult.status === 'found' && (
+                    <div className="bg-[#0B0D11]/75 border border-cyan-500/35 rounded-lg p-4 space-y-2.5">
+                      <div className="flex items-center justify-between">
+                        <div className="flex items-center gap-2">
+                          <UserCheck className="w-4 h-4 text-cyan-300" />
+                          <span className="font-display font-bold text-sm text-white">
+                            {friendSearchResult.profile.driverName} · #{friendSearchResult.profile.driverNumber} ({friendSearchResult.profile.driverCode})
+                          </span>
+                        </div>
+                        <span className="font-mono text-xs text-cyan-300">
+                          {friendSearchResult.profile.friendCode}
+                        </span>
+                      </div>
+                      <div className="text-xs text-slate-400">
+                        Constructor:{' '}
+                        <span className="text-slate-200">
+                          {TEAMS.find((t) => t.id === friendSearchResult.profile.teamId)?.name ??
+                            friendSearchResult.profile.teamId}
+                        </span>{' '}
+                        · Season {friendSearchResult.profile.season}
+                      </div>
+                      <div className="grid grid-cols-4 gap-2 pt-2 border-t border-white/10 text-xs font-mono tabular-nums">
+                        <div>
+                          <span className="text-slate-400 block text-[10px]">PTS</span>
+                          <span className="text-white">{friendSearchResult.profile.careerPoints}</span>
+                        </div>
+                        <div>
+                          <span className="text-slate-400 block text-[10px]">WINS</span>
+                          <span className="text-white">{friendSearchResult.profile.wins}</span>
+                        </div>
+                        <div>
+                          <span className="text-slate-400 block text-[10px]">PODIUMS</span>
+                          <span className="text-white">{friendSearchResult.profile.podiums}</span>
+                        </div>
+                        <div>
+                          <span className="text-slate-400 block text-[10px]">RACES</span>
+                          <span className="text-white">{friendSearchResult.profile.racesCompleted}</span>
+                        </div>
+                      </div>
+                    </div>
+                  )}
+
+                  {friendSearchResult.status === 'not_found' && (
+                    <div className="bg-[#0B0D11]/75 border border-white/10 rounded-lg px-4 py-3 text-xs text-slate-400">
+                      No driver profile found for that Friend ID. Ask your friend to sign in first, then enter their code.
+                    </div>
+                  )}
+
+                  {friendSearchResult.status === 'error' && (
+                    <div className="bg-red-500/12 border border-red-500/35 rounded-lg px-4 py-3 text-xs text-red-200">
+                      {friendSearchResult.message}
+                    </div>
+                  )}
                 </div>
               </div>
             )}

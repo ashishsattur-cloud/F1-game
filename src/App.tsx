@@ -1,7 +1,10 @@
-import { useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { onAuthStateChanged, signOut, User } from 'firebase/auth';
+import { auth } from './firebase';
 import {
   AssistSettings,
   CareerState,
+  CloudAccountMeta,
   RaceLaunchConfig,
   TelemetrySnapshot,
 } from './types/game';
@@ -11,13 +14,23 @@ import {
   getUpgradeMultipliers,
   loadAssists,
   loadCareer,
+  sanitizeDriverCode,
   saveAssists,
   saveCareer,
 } from './store/careerStore';
+import { hydrateUserAccountAndCareer, syncCareerToCloud } from './store/cloudCareer';
+import LoginScreen from './components/LoginScreen';
 import PaddockHub from './components/PaddockHub';
 import RaceHUD from './components/RaceHUD';
 
 export default function App() {
+  const [authReady, setAuthReady] = useState(false);
+  const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
+  const [hydratingAccount, setHydratingAccount] = useState(false);
+  const [hydrationError, setHydrationError] = useState<string | null>(null);
+  const [accountMeta, setAccountMeta] = useState<CloudAccountMeta | null>(null);
+  const [cloudSyncStatus, setCloudSyncStatus] = useState<'synced' | 'saving' | 'error'>('synced');
+
   const [career, setCareer] = useState<CareerState>(() => loadCareer());
   const [assists, setAssists] = useState<AssistSettings>(() => loadAssists());
   const [activeRace, setActiveRace] = useState<RaceLaunchConfig | null>(null);
@@ -29,27 +42,114 @@ export default function App() {
     fastestLapBonus: boolean;
   } | null>(null);
 
+  const pendingSignupNameRef = useRef<string | undefined>(undefined);
+  const assistsDebounceRef = useRef<number | null>(null);
+  const careerRef = useRef(career);
+  careerRef.current = career;
+  const assistsRef = useRef(assists);
+  assistsRef.current = assists;
+  const accountMetaRef = useRef(accountMeta);
+  accountMetaRef.current = accountMeta;
+
+  useEffect(() => {
+    let active = true;
+    const unsubscribe = onAuthStateChanged(auth, async (user) => {
+      if (!active) return;
+      setFirebaseUser(user);
+      setAuthReady(true);
+
+      if (!user) {
+        setAccountMeta(null);
+        setActiveRace(null);
+        setLastCareerPayout(null);
+        setHydratingAccount(false);
+        setHydrationError(null);
+        return;
+      }
+
+      setHydratingAccount(true);
+      setHydrationError(null);
+      try {
+        const preferredName = pendingSignupNameRef.current;
+        pendingSignupNameRef.current = undefined;
+        const hydrated = await hydrateUserAccountAndCareer(user, preferredName);
+        if (!active) return;
+        setAccountMeta(hydrated.accountMeta);
+        setCareer(hydrated.career);
+        setAssists(hydrated.assists);
+        saveCareer(hydrated.career);
+        saveAssists(hydrated.assists);
+        setCloudSyncStatus('synced');
+      } catch (err) {
+        if (!active) return;
+        setHydrationError(
+          err instanceof Error ? err.message : 'Unable to load your driver cloud profile.'
+        );
+      } finally {
+        if (active) setHydratingAccount(false);
+      }
+    });
+
+    return () => {
+      active = false;
+      unsubscribe();
+      if (assistsDebounceRef.current !== null) {
+        window.clearTimeout(assistsDebounceRef.current);
+      }
+    };
+  }, []);
+
+  const persistCloudSnapshot = useCallback(
+    async (
+      nextCareer: CareerState,
+      nextAssists: AssistSettings,
+      onlineStatus: 'idle' | 'in_paddock' | 'in_race' = 'in_paddock'
+    ) => {
+      const meta = accountMetaRef.current;
+      if (!meta) return;
+      setCloudSyncStatus('saving');
+      try {
+        await syncCareerToCloud(meta.uid, meta.friendCode, nextCareer, nextAssists, onlineStatus);
+        setCloudSyncStatus('synced');
+      } catch (err) {
+        console.error('Cloud career sync failed:', err);
+        setCloudSyncStatus('error');
+      }
+    },
+    []
+  );
+
   const handleUpdateCareer = (next: CareerState) => {
     setCareer(next);
     saveCareer(next);
+    void persistCloudSnapshot(next, assistsRef.current, 'in_paddock');
   };
 
   const handleResetCareer = () => {
-    const fresh = createNewCareer();
+    const cleanName = careerRef.current.driverName || accountMeta?.displayName || 'Alex Mercer';
+    const cleanCode = sanitizeDriverCode(careerRef.current.driverCode || cleanName.slice(0, 3));
+    const fresh = createNewCareer(cleanName, cleanCode, careerRef.current.driverNumber);
     setCareer(fresh);
     saveCareer(fresh);
+    void persistCloudSnapshot(fresh, assistsRef.current, 'in_paddock');
   };
 
   const handleUpdateAssists = (next: AssistSettings) => {
     setAssists(next);
     saveAssists(next);
+    if (assistsDebounceRef.current !== null) {
+      window.clearTimeout(assistsDebounceRef.current);
+    }
+    assistsDebounceRef.current = window.setTimeout(() => {
+      void persistCloudSnapshot(careerRef.current, next, activeRace ? 'in_race' : 'in_paddock');
+    }, 1200);
   };
 
   const handleRaceFinished = (snap: TelemetrySnapshot) => {
     if (!activeRace) return;
     if (activeRace.mode === 'career_race') {
       const res = applyRaceResultToCareer(
-        career,
+        careerRef.current,
         activeRace.circuitId,
         snap.standings,
         snap.bestLapTime,
@@ -63,18 +163,20 @@ export default function App() {
         targetMet: res.targetMet,
         fastestLapBonus: res.fastestLapBonus,
       });
+      void persistCloudSnapshot(res.updated, assistsRef.current, 'in_paddock');
     } else if (snap.bestLapTime !== null) {
-      const prev = career.bestLapsByCircuit[activeRace.circuitId];
+      const prev = careerRef.current.bestLapsByCircuit[activeRace.circuitId];
       if (prev === undefined || snap.bestLapTime < prev) {
         const updated: CareerState = {
-          ...career,
+          ...careerRef.current,
           bestLapsByCircuit: {
-            ...career.bestLapsByCircuit,
+            ...careerRef.current.bestLapsByCircuit,
             [activeRace.circuitId]: snap.bestLapTime,
           },
         };
         setCareer(updated);
         saveCareer(updated);
+        void persistCloudSnapshot(updated, assistsRef.current, 'in_paddock');
       }
     }
   };
@@ -82,6 +184,70 @@ export default function App() {
   const handleExitRace = () => {
     setActiveRace(null);
   };
+
+  const handleSignOut = async () => {
+    if (assistsDebounceRef.current !== null) {
+      window.clearTimeout(assistsDebounceRef.current);
+      assistsDebounceRef.current = null;
+    }
+    setActiveRace(null);
+    setLastCareerPayout(null);
+    await signOut(auth);
+  };
+
+  if (!authReady || hydratingAccount) {
+    return (
+      <div className="w-full h-full bg-[#0B0D11] text-slate-100 flex items-center justify-center p-6">
+        <div className="bg-[#131720] border border-white/10 rounded-xl px-8 py-6 text-center space-y-2 shadow-2xl">
+          <div className="font-display text-xl font-bold tracking-wider uppercase text-white">
+            Apex Grid GP
+          </div>
+          <div className="text-sm text-slate-400">
+            {authReady ? 'Syncing your driver profile and career...' : 'Connecting to paddock...'}
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  if (!firebaseUser) {
+    return (
+      <LoginScreen
+        onPreferredNameOnSignup={(name) => {
+          pendingSignupNameRef.current = name;
+        }}
+      />
+    );
+  }
+
+  if (hydrationError || !accountMeta) {
+    return (
+      <div className="w-full h-full bg-[#0B0D11] text-slate-100 flex items-center justify-center p-6">
+        <div className="max-w-md w-full bg-[#131720] border border-white/10 rounded-xl p-6 space-y-4 shadow-2xl">
+          <h1 className="font-display text-lg font-bold text-white">
+            Cloud Profile Sync Unavailable
+          </h1>
+          <p className="text-xs text-slate-300 leading-relaxed break-words">
+            {hydrationError || 'Could not load your account record from Firestore.'}
+          </p>
+          <div className="flex items-center gap-3">
+            <button
+              onClick={() => window.location.reload()}
+              className="px-4 py-2 text-xs font-semibold bg-[#E10600] hover:bg-[#c50500] text-white rounded-md cursor-pointer"
+            >
+              Retry
+            </button>
+            <button
+              onClick={() => void handleSignOut()}
+              className="px-4 py-2 text-xs font-medium bg-[#1B202C] hover:bg-[#232938] border border-white/15 text-slate-200 rounded-md cursor-pointer"
+            >
+              Sign Out
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
 
   if (activeRace) {
     const upgrades = getUpgradeMultipliers(career, activeRace.mode === 'career_race');
@@ -104,9 +270,13 @@ export default function App() {
       <PaddockHub
         career={career}
         assists={assists}
+        accountMeta={accountMeta}
+        cloudSyncStatus={cloudSyncStatus}
         onUpdateAssists={handleUpdateAssists}
         onUpdateCareer={handleUpdateCareer}
         onResetCareer={handleResetCareer}
+        onSignOut={() => void handleSignOut()}
+        onSyncNow={() => void persistCloudSnapshot(career, assists, 'in_paddock')}
         onLaunchRace={(cfg) => {
           setLastCareerPayout(null);
           setActiveRace(cfg);

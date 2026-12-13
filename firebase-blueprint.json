@@ -1,0 +1,252 @@
+{
+  "entities": {
+    "UserAccount": {
+      "title": "UserAccount",
+      "description": "Private authenticated racer account containing PII (email), display name, and friend lookup code.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "maxLength": 254
+        },
+        "displayName": {
+          "type": "string",
+          "maxLength": 60
+        },
+        "friendCode": {
+          "type": "string",
+          "maxLength": 16,
+          "pattern": "^APEX-[A-Z0-9]{4,8}$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "email", "displayName", "friendCode", "createdAt", "updatedAt"]
+    },
+    "CareerSave": {
+      "title": "CareerSave",
+      "description": "Owner-only cloud save storing full Championship progression, R&D levels, standings, race history, and assist preferences.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "driverName": {
+          "type": "string",
+          "maxLength": 32
+        },
+        "driverCode": {
+          "type": "string",
+          "maxLength": 3,
+          "pattern": "^[A-Z0-9]{1,3}$"
+        },
+        "driverNumber": {
+          "type": "integer"
+        },
+        "teamId": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "season": {
+          "type": "integer"
+        },
+        "roundIndex": {
+          "type": "integer"
+        },
+        "credits": {
+          "type": "number"
+        },
+        "reputation": {
+          "type": "number"
+        },
+        "rnd": {
+          "type": "object"
+        },
+        "driverStandings": {
+          "type": "array"
+        },
+        "constructorStandings": {
+          "type": "array"
+        },
+        "raceHistory": {
+          "type": "array"
+        },
+        "bestLapsByCircuit": {
+          "type": "object"
+        },
+        "lastSeasonSummary": {
+          "type": "object"
+        },
+        "assists": {
+          "type": "object"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "uid",
+        "driverName",
+        "driverCode",
+        "driverNumber",
+        "teamId",
+        "season",
+        "roundIndex",
+        "credits",
+        "reputation",
+        "rnd",
+        "driverStandings",
+        "constructorStandings",
+        "raceHistory",
+        "bestLapsByCircuit",
+        "updatedAt"
+      ]
+    },
+    "DriverProfile": {
+      "title": "DriverProfile",
+      "description": "PII-free public racing license and lifetime telemetry summary ready for friend discovery and future multiplayer lobbies.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "driverName": {
+          "type": "string",
+          "maxLength": 32
+        },
+        "driverCode": {
+          "type": "string",
+          "maxLength": 3,
+          "pattern": "^[A-Z0-9]{1,3}$"
+        },
+        "driverNumber": {
+          "type": "integer"
+        },
+        "friendCode": {
+          "type": "string",
+          "maxLength": 16,
+          "pattern": "^APEX-[A-Z0-9]{4,8}$"
+        },
+        "teamId": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "season": {
+          "type": "integer"
+        },
+        "careerPoints": {
+          "type": "number"
+        },
+        "wins": {
+          "type": "integer"
+        },
+        "podiums": {
+          "type": "integer"
+        },
+        "fastestLaps": {
+          "type": "integer"
+        },
+        "racesCompleted": {
+          "type": "integer"
+        },
+        "bestLapsByCircuit": {
+          "type": "object"
+        },
+        "isPublicProfile": {
+          "type": "boolean"
+        },
+        "onlineStatus": {
+          "type": "string",
+          "enum": ["idle", "in_paddock", "in_race"],
+          "maxLength": 20
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "uid",
+        "driverName",
+        "driverCode",
+        "driverNumber",
+        "friendCode",
+        "teamId",
+        "season",
+        "careerPoints",
+        "wins",
+        "podiums",
+        "fastestLaps",
+        "racesCompleted",
+        "bestLapsByCircuit",
+        "isPublicProfile",
+        "onlineStatus",
+        "updatedAt"
+      ]
+    },
+    "FriendCodeMap": {
+      "title": "FriendCodeMap",
+      "description": "Direct friend-code to driver UID pointer for instant multiplayer friend lookups without collection scans.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "friendCode": {
+          "type": "string",
+          "maxLength": 16,
+          "pattern": "^APEX-[A-Z0-9]{4,8}$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "friendCode", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": {
+        "$ref": "#/entities/UserAccount"
+      },
+      "description": "Private user account root containing email PII and friend lookup code, accessible strictly by the owning user."
+    },
+    "/users/{userId}/saveData/{saveId}": {
+      "schema": {
+        "$ref": "#/entities/CareerSave"
+      },
+      "description": "Private Championship career save and assist settings owned by {userId} (document ID 'career')."
+    },
+    "/driverProfiles/{userId}": {
+      "schema": {
+        "$ref": "#/entities/DriverProfile"
+      },
+      "description": "Multiplayer-ready public driver profile without PII, readable by signed-in racers for friend discovery and writable strictly by owner."
+    },
+    "/friendCodes/{friendCode}": {
+      "schema": {
+        "$ref": "#/entities/FriendCodeMap"
+      },
+      "description": "Direct lookup mapping from shareable Friend ID (APEX-XXXXXX) to user UID for multiplayer friend invites."
+    }
+  }
+}

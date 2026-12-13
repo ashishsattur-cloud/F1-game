@@ -1,0 +1,230 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Reusable Security Primitives ---
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    // --- Validation Blueprints ---
+    function isValidUserAccount(data, userId) {
+      return data.keys().hasAll(['uid', 'email', 'displayName', 'friendCode', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'email', 'displayName', 'friendCode', 'createdAt', 'updatedAt'])
+        && data.uid is string
+        && data.uid == request.auth.uid
+        && data.uid == userId
+        && data.uid.size() >= 1 && data.uid.size() <= 128
+        && data.uid.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 254
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 60
+        && data.friendCode is string && data.friendCode.size() >= 8 && data.friendCode.size() <= 16
+        && data.friendCode.matches('^APEX-[A-Z0-9]{4,8}$')
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCareerSave(data, userId) {
+      return data.keys().hasAll([
+          'uid', 'driverName', 'driverCode', 'driverNumber', 'teamId',
+          'season', 'roundIndex', 'credits', 'reputation', 'rnd',
+          'driverStandings', 'constructorStandings', 'raceHistory',
+          'bestLapsByCircuit', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'uid', 'driverName', 'driverCode', 'driverNumber', 'teamId',
+          'season', 'roundIndex', 'credits', 'reputation', 'rnd',
+          'driverStandings', 'constructorStandings', 'raceHistory',
+          'bestLapsByCircuit', 'lastSeasonSummary', 'assists', 'updatedAt'
+        ])
+        && data.uid is string
+        && data.uid == request.auth.uid
+        && data.uid == userId
+        && data.uid.size() >= 1 && data.uid.size() <= 128
+        && data.driverName is string && data.driverName.size() >= 1 && data.driverName.size() <= 32
+        && data.driverCode is string && data.driverCode.size() >= 1 && data.driverCode.size() <= 3
+        && data.driverCode.matches('^[A-Z0-9]{1,3}$')
+        && data.driverNumber is int && data.driverNumber >= 1 && data.driverNumber <= 99
+        && data.teamId is string && data.teamId.size() >= 1 && data.teamId.size() <= 40
+        && data.season is int && data.season >= 1 && data.season <= 999
+        && data.roundIndex is int && data.roundIndex >= 0 && data.roundIndex <= 20
+        && data.credits is number && data.credits >= 0 && data.credits <= 100000000
+        && data.reputation is number && data.reputation >= 0 && data.reputation <= 100
+        && data.rnd is map && data.rnd.keys().hasOnly(['aero', 'powertrain', 'chassis', 'tirePreservation'])
+        && data.driverStandings is list && data.driverStandings.size() <= 10
+        && (data.driverStandings.size() == 0 || data.driverStandings[0] is map)
+        && data.constructorStandings is list && data.constructorStandings.size() <= 5
+        && (data.constructorStandings.size() == 0 || data.constructorStandings[0] is map)
+        && data.raceHistory is list && data.raceHistory.size() <= 24
+        && (data.raceHistory.size() == 0 || data.raceHistory[0] is map)
+        && data.bestLapsByCircuit is map
+        && (!('lastSeasonSummary' in data) || data.lastSeasonSummary == null || data.lastSeasonSummary is map)
+        && (!('assists' in data) || data.assists is map)
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidDriverProfile(data, userId) {
+      return data.keys().hasAll([
+          'uid', 'driverName', 'driverCode', 'driverNumber', 'friendCode',
+          'teamId', 'season', 'careerPoints', 'wins', 'podiums',
+          'fastestLaps', 'racesCompleted', 'bestLapsByCircuit',
+          'isPublicProfile', 'onlineStatus', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'uid', 'driverName', 'driverCode', 'driverNumber', 'friendCode',
+          'teamId', 'season', 'careerPoints', 'wins', 'podiums',
+          'fastestLaps', 'racesCompleted', 'bestLapsByCircuit',
+          'isPublicProfile', 'onlineStatus', 'updatedAt'
+        ])
+        && data.uid is string
+        && data.uid == request.auth.uid
+        && data.uid == userId
+        && data.uid.size() >= 1 && data.uid.size() <= 128
+        && data.driverName is string && data.driverName.size() >= 1 && data.driverName.size() <= 32
+        && data.driverCode is string && data.driverCode.size() >= 1 && data.driverCode.size() <= 3
+        && data.driverCode.matches('^[A-Z0-9]{1,3}$')
+        && data.driverNumber is int && data.driverNumber >= 1 && data.driverNumber <= 99
+        && data.friendCode is string && data.friendCode.size() >= 8 && data.friendCode.size() <= 16
+        && data.friendCode.matches('^APEX-[A-Z0-9]{4,8}$')
+        && data.teamId is string && data.teamId.size() >= 1 && data.teamId.size() <= 40
+        && data.season is int && data.season >= 1 && data.season <= 999
+        && data.careerPoints is number && data.careerPoints >= 0 && data.careerPoints <= 100000
+        && data.wins is int && data.wins >= 0 && data.wins <= 10000
+        && data.podiums is int && data.podiums >= 0 && data.podiums <= 10000
+        && data.fastestLaps is int && data.fastestLaps >= 0 && data.fastestLaps <= 10000
+        && data.racesCompleted is int && data.racesCompleted >= 0 && data.racesCompleted <= 50000
+        && data.bestLapsByCircuit is map
+        && data.isPublicProfile is bool
+        && data.onlineStatus in ['idle', 'in_paddock', 'in_race']
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidFriendCodeMap(data, friendCode) {
+      return data.keys().hasAll(['uid', 'friendCode', 'createdAt'])
+        && data.keys().hasOnly(['uid', 'friendCode', 'createdAt'])
+        && data.uid is string
+        && data.uid == request.auth.uid
+        && data.uid.size() >= 1 && data.uid.size() <= 128
+        && data.friendCode is string
+        && data.friendCode == friendCode
+        && data.friendCode.size() >= 8 && data.friendCode.size() <= 16
+        && data.friendCode.matches('^APEX-[A-Z0-9]{4,8}$')
+        && data.createdAt is timestamp;
+    }
+
+    // --- Collection Rules ---
+
+    // Private User Account (PII isolated)
+    match /users/{userId} {
+      allow get: if isOwner(userId) && isValidId(userId);
+      allow list: if false;
+      allow create: if isOwner(userId)
+        && isValidId(userId)
+        && isValidUserAccount(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isOwner(userId)
+        && isValidId(userId)
+        && isValidUserAccount(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'email', 'updatedAt']);
+      allow delete: if false;
+
+      // Private Championship Save Data (Master Gate verifies parent /users/{userId} exists)
+      match /saveData/{saveId} {
+        allow get: if isOwner(userId)
+          && isValidId(userId)
+          && saveId == 'career';
+        allow list: if false;
+        allow create: if isOwner(userId)
+          && isValidId(userId)
+          && saveId == 'career'
+          && isValidCareerSave(incoming(), userId)
+          && incoming().updatedAt == request.time
+          && (
+            exists(/databases/$(database)/documents/users/$(userId)) ||
+            existsAfter(/databases/$(database)/documents/users/$(userId))
+          );
+        allow update: if isOwner(userId)
+          && isValidId(userId)
+          && saveId == 'career'
+          && isValidCareerSave(incoming(), userId)
+          && incoming().uid == existing().uid
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'driverName', 'driverCode', 'driverNumber', 'teamId',
+            'season', 'roundIndex', 'credits', 'reputation', 'rnd',
+            'driverStandings', 'constructorStandings', 'raceHistory',
+            'bestLapsByCircuit', 'lastSeasonSummary', 'assists', 'updatedAt'
+          ])
+          && exists(/databases/$(database)/documents/users/$(userId));
+        allow delete: if false;
+      }
+    }
+
+    // Public Multiplayer-Ready Driver Profiles (Zero PII)
+    match /driverProfiles/{userId} {
+      allow get: if isSignedIn() && isValidId(userId);
+      allow list: if false;
+      allow create: if isOwner(userId)
+        && isValidId(userId)
+        && isValidDriverProfile(incoming(), userId)
+        && incoming().updatedAt == request.time
+        && (
+          exists(/databases/$(database)/documents/users/$(userId)) ||
+          existsAfter(/databases/$(database)/documents/users/$(userId))
+        );
+      allow update: if isOwner(userId)
+        && isValidId(userId)
+        && isValidDriverProfile(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().friendCode == existing().friendCode
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'driverName', 'driverCode', 'driverNumber', 'teamId',
+          'season', 'careerPoints', 'wins', 'podiums', 'fastestLaps',
+          'racesCompleted', 'bestLapsByCircuit', 'isPublicProfile',
+          'onlineStatus', 'updatedAt'
+        ]);
+      allow delete: if false;
+    }
+
+    // Direct Friend ID Lookup (Zero PII, Zero Collection Listing)
+    match /friendCodes/{friendCode} {
+      allow get: if isSignedIn() && isValidId(friendCode);
+      allow list: if false;
+      allow create: if isSignedIn()
+        && isValidId(friendCode)
+        && isValidFriendCodeMap(incoming(), friendCode)
+        && incoming().createdAt == request.time
+        && (
+          exists(/databases/$(database)/documents/users/$(request.auth.uid)) ||
+          existsAfter(/databases/$(database)/documents/users/$(request.auth.uid))
+        );
+      allow update, delete: if false;
+    }
+  }
+}

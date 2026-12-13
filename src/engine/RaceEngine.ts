@@ -47,6 +47,7 @@ interface RacerAgent {
   finishTime: number | null;
   aiLaneOffset: number;
   aiTargetLaneOffset: number;
+  aiSteer: number;
   gridSlotOffset: number;
   pitting: boolean;
   pitStops: number;
@@ -478,6 +479,7 @@ export class RaceEngine {
         finishTime: null,
         aiLaneOffset: sideOffset,
         aiTargetLaneOffset: (Math.random() - 0.5) * 3.0,
+        aiSteer: 0,
         gridSlotOffset: sideOffset,
         pitting: false,
         pitStops: 0,
@@ -992,7 +994,8 @@ export class RaceEngine {
         let angleDiff = targetHeading - car.heading;
         while (angleDiff > Math.PI) angleDiff -= Math.PI * 2;
         while (angleDiff < -Math.PI) angleDiff += Math.PI * 2;
-        const steer = THREE.MathUtils.clamp(-angleDiff * 2.5, -1, 1);
+        const steer = THREE.MathUtils.clamp(-angleDiff * 2.1, -1, 1);
+        agent.aiSteer = THREE.MathUtils.damp(agent.aiSteer, steer, 11, dt);
 
         const myBoxIdx = this.getTeamBoxIndex(agent.team.id);
         const distToBox = this.wrappedSampleDist(curIdx, myBoxIdx);
@@ -1017,7 +1020,7 @@ export class RaceEngine {
         return {
           throttle: !inSepPit ? 0.85 : speedKmh < 78 ? 0.58 : 0.1,
           brake: inSepPit && speedKmh > 82 ? 0.45 : 0,
-          steer,
+          steer: agent.aiSteer,
           shiftUp: false,
           shiftDown: false,
           drsToggle: false,
@@ -1054,11 +1057,13 @@ export class RaceEngine {
       while (launchDiff > Math.PI) launchDiff -= Math.PI * 2;
       while (launchDiff < -Math.PI) launchDiff += Math.PI * 2;
 
+      const rawLaunchSteer = THREE.MathUtils.clamp(-launchDiff * 1.4, -0.35, 0.35);
+      agent.aiSteer = THREE.MathUtils.damp(agent.aiSteer, rawLaunchSteer, 11, dt);
       const blockedSlow = launchBlockedDist < 7.5 && speedMs > launchBlockingSpeed + 1.0;
       return {
         throttle: blockedSlow ? 0.25 : 0.96,
         brake: launchBlockedDist < 5.2 && speedMs > launchBlockingSpeed + 2.0 ? 0.6 : 0,
-        steer: THREE.MathUtils.clamp(-launchDiff * 1.4, -0.35, 0.35),
+        steer: agent.aiSteer,
         shiftUp: false,
         shiftDown: false,
         drsToggle: false,
@@ -1068,16 +1073,25 @@ export class RaceEngine {
     }
 
     // Apex Racing Line + Traffic Avoidance + Slipstream + Clean Overtake + Defense
-    const lookOffset = Math.round(
-      THREE.MathUtils.lerp(4, 10, THREE.MathUtils.clamp(speedMs / 75, 0, 1))
+    // Smooth meter-based lookahead (consistent across short Monaco & long Spa circuits)
+    const sampleDist = this.track.totalLength / total;
+    const lookDistMeters = THREE.MathUtils.lerp(
+      11.5,
+      34.0,
+      THREE.MathUtils.clamp(speedMs / 82, 0, 1)
     );
-    const steerSample = samples[(curIdx + lookOffset) % total];
+    const lookSamples = THREE.MathUtils.clamp(lookDistMeters / sampleDist, 2, 16);
+    const lookBase = Math.floor(lookSamples);
+    const lookFrac = lookSamples - lookBase;
+    const steerSampleA = samples[(curIdx + lookBase) % total];
+    const steerSampleB = samples[(curIdx + lookBase + 1) % total];
+    const blendedRacingLine = THREE.MathUtils.lerp(
+      steerSampleA.racingLineOffset,
+      steerSampleB.racingLineOffset,
+      lookFrac
+    );
     const maxSafeEdge = this.track.halfWidth - 1.5;
-    let desiredLane = THREE.MathUtils.clamp(
-      steerSample.racingLineOffset,
-      -maxSafeEdge,
-      maxSafeEdge
-    );
+    let desiredLane = THREE.MathUtils.clamp(blendedRacingLine, -maxSafeEdge, maxSafeEdge);
 
     // If heavily limping with damage, drift off the main racing line to yield safely
     if (isLimpMode) {
@@ -1213,7 +1227,10 @@ export class RaceEngine {
 
     agent.aiLaneOffset = THREE.MathUtils.damp(agent.aiLaneOffset, desiredLane, 4.8, dt);
 
-    _v2.copy(steerSample.point).addScaledVector(steerSample.right, agent.aiLaneOffset);
+    // Interpolate lookahead point and lateral normal smoothly to match human steering continuity
+    _v2.lerpVectors(steerSampleA.point, steerSampleB.point, lookFrac);
+    _v3.lerpVectors(steerSampleA.right, steerSampleB.right, lookFrac).normalize();
+    _v2.addScaledVector(_v3, agent.aiLaneOffset);
     _v1.subVectors(_v2, car.position);
     const targetHeading = Math.atan2(-_v1.x, -_v1.z);
 
@@ -1221,10 +1238,11 @@ export class RaceEngine {
     while (angleDiff > Math.PI) angleDiff -= Math.PI * 2;
     while (angleDiff < -Math.PI) angleDiff += Math.PI * 2;
 
-    const steer = THREE.MathUtils.clamp(-angleDiff * 2.35, -1, 1);
+    const rawSteer = THREE.MathUtils.clamp(-angleDiff * 1.9, -1, 1);
+    // Match player keyboard rack damping (11/s) so AI front wheels turn with human physical weight
+    agent.aiSteer = THREE.MathUtils.damp(agent.aiSteer, rawSteer, 11, dt);
 
     // Distance-integrated braking & damage-matched corner limit solver
-    const sampleDist = this.track.totalLength / total;
     const spec = TIRE_COMPOUND_SPECS[car.tires.compound];
     const compGrip = THREE.MathUtils.lerp(spec.dryGrip, spec.wetGrip, this.trackWetness);
     const wearGrip = car.tires.wear < 72 ? 1 - (car.tires.wear / 100) * 0.14 : 0.74;
@@ -1284,6 +1302,14 @@ export class RaceEngine {
       throttle = Math.min(throttle, 0.72);
     }
 
+    // Traction-aware corner exit modulation so AI obeys the same rear-grip limits as the player
+    const steerDemand = Math.abs(agent.aiSteer);
+    if (steerDemand > 0.35 && speedMs < 46) {
+      const tractionScale =
+        1 - (steerDemand - 0.35) * (0.28 + this.trackWetness * 0.25 + (1 - car.damage.rearWing / 100) * 0.2);
+      throttle *= THREE.MathUtils.clamp(tractionScale, 0.58, 1.0);
+    }
+
     const slipstream = this.computeSlipstreamFactor(agent);
     const straightExit = curSample.curvature < 0.045;
     const ersHold =
@@ -1296,7 +1322,7 @@ export class RaceEngine {
     return {
       throttle,
       brake,
-      steer,
+      steer: agent.aiSteer,
       shiftUp: false,
       shiftDown: false,
       drsToggle: !trafficBlocked && car.drsAvailable && !car.drsActive && throttle > 0.85,
@@ -1320,35 +1346,85 @@ export class RaceEngine {
         if (dist > 0.01 && dist < minDist) {
           _v1.divideScalar(dist);
           const overlap = minDist - dist;
-          a.position.addScaledVector(_v1, -overlap * 0.5);
-          b.position.addScaledVector(_v1, overlap * 0.5);
+          const totalMass = a.massKg + b.massKg;
+          const shareA = b.massKg / totalMass;
+          const shareB = a.massKg / totalMass;
+          a.position.addScaledVector(_v1, -overlap * shareA);
+          b.position.addScaledVector(_v1, overlap * shareB);
 
           _v2.subVectors(b.velocity, a.velocity);
           const relVn = _v2.dot(_v1);
           if (relVn < 0) {
-            const impulse = -0.85 * relVn;
-            a.velocity.addScaledVector(_v1, -impulse);
-            b.velocity.addScaledVector(_v1, impulse);
+            // Mass-weighted F1 chassis impulse (firm carbon-fiber restitution e = 0.32, not bouncy)
+            const invMassSum = 1 / a.massKg + 1 / b.massKg;
+            const restitution = 0.32;
+            const jNormal = (-(1 + restitution) * relVn) / invMassSum;
+
+            a.velocity.addScaledVector(_v1, -jNormal / a.massKg);
+            b.velocity.addScaledVector(_v1, jNormal / b.massKg);
+
+            // Tangential wheel-rub friction along collision plane
+            _v3.set(-_v1.z, 0, _v1.x);
+            const relVt = _v2.dot(_v3);
+            const jTang = THREE.MathUtils.clamp(-relVt / invMassSum, -jNormal * 0.24, jNormal * 0.24);
+            a.velocity.addScaledVector(_v3, -jTang / a.massKg);
+            b.velocity.addScaledVector(_v3, jTang / b.massKg);
+
+            // Directional frame vectors for rotational yaw torque, suspension jolt, & crash damage
+            const fwdAx = -Math.sin(a.heading);
+            const fwdAz = -Math.cos(a.heading);
+            const rightAx = Math.cos(a.heading);
+            const rightAz = -Math.sin(a.heading);
+            // Normal pointing INTO car A is -_v1
+            const localFrontA = -_v1.x * fwdAx - _v1.z * fwdAz;
+            const localSideA = -_v1.x * rightAx - _v1.z * rightAz;
+
+            const fwdBx = -Math.sin(b.heading);
+            const fwdBz = -Math.cos(b.heading);
+            const rightBx = Math.cos(b.heading);
+            const rightBz = -Math.sin(b.heading);
+            // Normal pointing INTO car B is +_v1
+            const localFrontB = _v1.x * fwdBx + _v1.z * fwdBz;
+            const localSideB = _v1.x * rightBx + _v1.z * rightBz;
+
+            // Off-center yaw torque (r x J / Iz, where Iz ~ mass * 1.45 kg*m^2) + suspension weight kick
+            const jVecX = _v1.x * jNormal + _v3.x * jTang;
+            const jVecZ = _v1.z * jNormal + _v3.z * jTang;
+
+            const rAx = -localFrontA * 2.05 * fwdAx - localSideA * 0.9 * rightAx;
+            const rAz = -localFrontA * 2.05 * fwdAz - localSideA * 0.9 * rightAz;
+            const torqueImpulseA = rAz * -jVecX - rAx * -jVecZ;
+            const izA = a.massKg * 1.45;
+            a.angularVel = THREE.MathUtils.clamp(
+              a.angularVel + torqueImpulseA / izA,
+              -2.2,
+              2.2
+            );
+            a.suspensionRoll = THREE.MathUtils.clamp(
+              a.suspensionRoll + localSideA * (jNormal / a.massKg) * 0.004,
+              -0.08,
+              0.08
+            );
+
+            const rBx = -localFrontB * 2.05 * fwdBx - localSideB * 0.9 * rightBx;
+            const rBz = -localFrontB * 2.05 * fwdBz - localSideB * 0.9 * rightBz;
+            const torqueImpulseB = rBz * jVecX - rBx * jVecZ;
+            const izB = b.massKg * 1.45;
+            b.angularVel = THREE.MathUtils.clamp(
+              b.angularVel + torqueImpulseB / izB,
+              -2.2,
+              2.2
+            );
+            b.suspensionRoll = THREE.MathUtils.clamp(
+              b.suspensionRoll + localSideB * (jNormal / b.massKg) * 0.004,
+              -0.08,
+              0.08
+            );
 
             const impactMag = Math.abs(relVn);
             if (impactMag > 4.5) {
               // Apply identical directional crash damage to BOTH cars (player and AI)
-              const fwdAx = -Math.sin(a.heading);
-              const fwdAz = -Math.cos(a.heading);
-              const rightAx = Math.cos(a.heading);
-              const rightAz = -Math.sin(a.heading);
-              // Normal pointing INTO car A is -_v1
-              const localFrontA = -_v1.x * fwdAx - _v1.z * fwdAz;
-              const localSideA = -_v1.x * rightAx - _v1.z * rightAz;
               const aRetired = applyCollisionDamage(a, impactMag, localFrontA, localSideA);
-
-              const fwdBx = -Math.sin(b.heading);
-              const fwdBz = -Math.cos(b.heading);
-              const rightBx = Math.cos(b.heading);
-              const rightBz = -Math.sin(b.heading);
-              // Normal pointing INTO car B is +_v1
-              const localFrontB = _v1.x * fwdBx + _v1.z * fwdBz;
-              const localSideB = _v1.x * rightBx + _v1.z * rightBz;
               const bRetired = applyCollisionDamage(b, impactMag, localFrontB, localSideB);
 
               if (aRetired) {
