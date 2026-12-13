@@ -10,8 +10,10 @@ import type {
   MultiplayerServerMessage,
   MultiplayerStandingEntry,
 } from '../types/multiplayer';
+import { FirestoreMultiplayerTransport } from './firestoreMultiplayer';
 
 type ConnectionStatus = 'disconnected' | 'connecting' | 'connected';
+export type MultiplayerTransportKind = 'ws' | 'firestore';
 
 export interface MultiplayerSessionCallbacks {
   onConnectionChange?: (status: ConnectionStatus, pingMs: number) => void;
@@ -31,10 +33,13 @@ export interface MultiplayerSessionCallbacks {
 class MultiplayerSocketService {
   private ws: WebSocket | null = null;
   private status: ConnectionStatus = 'disconnected';
+  private transport: MultiplayerTransportKind = 'ws';
+  private wsHasEverAuthed = false;
   private authed = false;
   private pingMs = 0;
   private pingTimer: number | null = null;
   private reconnectTimer: number | null = null;
+  private handshakeTimer: number | null = null;
   private user: User | null = null;
   private profile: {
     driverName: string;
@@ -47,6 +52,46 @@ class MultiplayerSocketService {
   private pendingJoinCode: string | null = null;
   private listeners = new Set<MultiplayerSessionCallbacks>();
   private queuedMessages: MultiplayerClientMessage[] = [];
+
+  private firestoreTransport = new FirestoreMultiplayerTransport({
+    onRoomState: (room) => {
+      if (this.transport !== 'firestore') return;
+      this.activeRoom = room;
+      for (const l of this.listeners) {
+        l.onRoomState?.(room);
+      }
+    },
+    onRaceStart: (payload) => {
+      if (this.transport !== 'firestore') return;
+      this.activeRoom = payload.room;
+      for (const l of this.listeners) {
+        l.onRoomState?.(payload.room);
+        l.onRaceStart?.(payload);
+      }
+    },
+    onRaceSnapshot: (snap) => {
+      if (this.transport !== 'firestore') return;
+      for (const l of this.listeners) {
+        l.onRaceSnapshot?.(snap);
+      }
+    },
+    onRaceCollision: (event) => {
+      if (this.transport !== 'firestore') return;
+      for (const l of this.listeners) {
+        l.onRaceCollision?.(event);
+      }
+    },
+    onRaceFinished: (data) => {
+      if (this.transport !== 'firestore') return;
+      for (const l of this.listeners) {
+        l.onRaceFinished?.(data);
+      }
+    },
+    onError: (msg) => {
+      if (this.transport !== 'firestore') return;
+      this.emitError(msg);
+    },
+  });
 
   public subscribe(cb: MultiplayerSessionCallbacks): () => void {
     this.listeners.add(cb);
@@ -69,6 +114,10 @@ class MultiplayerSocketService {
     return this.status;
   }
 
+  public getTransport(): MultiplayerTransportKind {
+    return this.transport;
+  }
+
   public updateIdentity(
     user: User | null,
     profile: {
@@ -82,9 +131,18 @@ class MultiplayerSocketService {
     const userChanged = this.user?.uid !== user?.uid;
     this.user = user;
     this.profile = profile;
+    this.firestoreTransport.setIdentity(user?.uid ?? null, profile);
 
     if (!user) {
       this.disconnect();
+      return;
+    }
+
+    if (this.transport === 'firestore') {
+      if (this.status !== 'connected') {
+        this.status = 'connected';
+        this.emitConnection();
+      }
       return;
     }
 
@@ -105,8 +163,95 @@ class MultiplayerSocketService {
     }
   }
 
+  private clearTimers() {
+    if (this.reconnectTimer !== null) {
+      window.clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    if (this.handshakeTimer !== null) {
+      window.clearTimeout(this.handshakeTimer);
+      this.handshakeTimer = null;
+    }
+  }
+
+  private activateFirestoreFallback() {
+    if (this.transport === 'firestore') return;
+    this.clearTimers();
+    this.stopPing();
+    if (this.ws) {
+      const deadWs = this.ws;
+      this.ws = null;
+      try {
+        deadWs.close();
+      } catch {
+        // Ignore
+      }
+    }
+
+    this.transport = 'firestore';
+    this.authed = false;
+    this.pingMs = 0;
+    this.status = this.user ? 'connected' : 'disconnected';
+    this.emitConnection();
+
+    if (!this.user) return;
+
+    const pending = [...this.queuedMessages];
+    this.queuedMessages = [];
+    const pendingJoin = this.pendingJoinCode;
+    this.pendingJoinCode = null;
+
+    if (pendingJoin && pending.length === 0) {
+      void this.firestoreTransport.joinRoom(pendingJoin);
+    }
+    for (const msg of pending) {
+      this.dispatchToFirestore(msg);
+    }
+  }
+
+  private dispatchToFirestore(msg: MultiplayerClientMessage) {
+    switch (msg.type) {
+      case 'room:create':
+        void this.firestoreTransport.createRoom(msg.settings, msg.startingCompound);
+        return;
+      case 'room:join':
+        void this.firestoreTransport.joinRoom(msg.roomCode, msg.startingCompound);
+        return;
+      case 'room:leave':
+        void this.firestoreTransport.leaveRoom();
+        return;
+      case 'room:update_settings':
+        void this.firestoreTransport.updateSettings(msg.settings);
+        return;
+      case 'room:update_player':
+        void this.firestoreTransport.updatePlayer({
+          teamId: msg.teamId,
+          startingCompound: msg.startingCompound,
+          ready: msg.ready,
+          driverName: msg.driverName,
+          driverCode: msg.driverCode,
+          driverNumber: msg.driverNumber,
+        });
+        return;
+      case 'room:start':
+        void this.firestoreTransport.startRace();
+        return;
+      case 'room:return_lobby':
+        void this.firestoreTransport.returnToLobby();
+        return;
+      case 'race:telemetry':
+        this.firestoreTransport.sendTelemetry(msg.frame);
+        return;
+    }
+  }
+
   private async connect() {
     if (!this.user || !this.profile) return;
+    if (this.transport === 'firestore') {
+      this.status = 'connected';
+      this.emitConnection();
+      return;
+    }
     if (
       this.ws &&
       (this.ws.readyState === WebSocket.CONNECTING || this.ws.readyState === WebSocket.OPEN)
@@ -114,25 +259,40 @@ class MultiplayerSocketService {
       return;
     }
 
-    if (this.reconnectTimer !== null) {
-      window.clearTimeout(this.reconnectTimer);
-      this.reconnectTimer = null;
-    }
+    this.clearTimers();
 
     this.status = 'connecting';
     this.authed = false;
     this.emitConnection();
 
+    const customWsUrl = (import.meta.env.VITE_MULTIPLAYER_WS_URL as string | undefined)?.trim();
     const wsProtocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const url = `${wsProtocol}//${window.location.host}/ws`;
-    const ws = new WebSocket(url);
+    const url = customWsUrl || `${wsProtocol}//${window.location.host}/ws`;
+
+    let ws: WebSocket;
+    try {
+      ws = new WebSocket(url);
+    } catch {
+      this.activateFirestoreFallback();
+      return;
+    }
     this.ws = ws;
+
+    // On static/serverless hosts like Vercel, /ws has no WebSocket upgrade handler;
+    // fail over cleanly to Firestore Realtime Multiplayer if handshake does not complete.
+    if (!this.wsHasEverAuthed) {
+      this.handshakeTimer = window.setTimeout(() => {
+        if (this.ws === ws && !this.authed) {
+          this.activateFirestoreFallback();
+        }
+      }, 1800);
+    }
 
     ws.onopen = async () => {
       if (this.ws !== ws || !this.user || !this.profile) return;
       try {
         const token = await this.user.getIdToken();
-        if (ws.readyState !== WebSocket.OPEN) return;
+        if (ws.readyState !== WebSocket.OPEN || this.ws !== ws) return;
         ws.send(
           JSON.stringify({
             type: 'auth',
@@ -141,12 +301,17 @@ class MultiplayerSocketService {
           })
         );
       } catch {
-        this.emitError('Failed to verify account session for multiplayer.');
-        ws.close();
+        if (!this.wsHasEverAuthed) {
+          this.activateFirestoreFallback();
+        } else {
+          this.emitError('Failed to verify account session for multiplayer.');
+          ws.close();
+        }
       }
     };
 
     ws.onmessage = (ev) => {
+      if (this.ws !== ws) return;
       let msg: MultiplayerServerMessage;
       try {
         msg = JSON.parse(String(ev.data)) as MultiplayerServerMessage;
@@ -160,9 +325,15 @@ class MultiplayerSocketService {
       if (this.ws !== ws) return;
       this.ws = null;
       this.authed = false;
+      this.stopPing();
+
+      if (!this.wsHasEverAuthed) {
+        this.activateFirestoreFallback();
+        return;
+      }
+
       this.status = 'disconnected';
       this.emitConnection();
-      this.stopPing();
 
       if (this.user && this.reconnectTimer === null) {
         this.reconnectTimer = window.setTimeout(() => {
@@ -173,28 +344,30 @@ class MultiplayerSocketService {
     };
 
     ws.onerror = () => {
-      // onclose handles reconnect cleanly
+      // onclose / handshakeTimer handles fallback cleanly
     };
   }
 
   public disconnect() {
-    if (this.reconnectTimer !== null) {
-      window.clearTimeout(this.reconnectTimer);
-      this.reconnectTimer = null;
-    }
+    this.clearTimers();
     this.stopPing();
+    void this.firestoreTransport.leaveRoom(true);
+    this.firestoreTransport.cleanupSession();
     this.queuedMessages = [];
     this.pendingJoinCode = null;
     this.activeRoom = null;
     this.authed = false;
+    this.wsHasEverAuthed = false;
+    this.transport = 'ws';
     this.status = 'disconnected';
     if (this.ws) {
+      const deadWs = this.ws;
+      this.ws = null;
       try {
-        this.ws.close();
+        deadWs.close();
       } catch {
         // Ignore
       }
-      this.ws = null;
     }
     this.emitConnection();
     for (const l of this.listeners) {
@@ -221,12 +394,14 @@ class MultiplayerSocketService {
   private handleServerMessage(msg: MultiplayerServerMessage) {
     switch (msg.type) {
       case 'auth:ok': {
+        this.clearTimers();
+        this.wsHasEverAuthed = true;
+        this.transport = 'ws';
         this.authed = true;
         this.status = 'connected';
         this.emitConnection();
         this.startPing();
 
-        // Rejoin active room automatically after transient disconnect
         const rejoinCode = this.pendingJoinCode || this.activeRoom?.roomCode;
         if (rejoinCode && this.queuedMessages.length === 0) {
           this.sendRaw({ type: 'room:join', roomCode: rejoinCode });
@@ -301,12 +476,20 @@ class MultiplayerSocketService {
   }
 
   private sendRaw(msg: MultiplayerClientMessage) {
+    if (this.transport === 'firestore') {
+      this.dispatchToFirestore(msg);
+      return;
+    }
     if (this.ws && this.ws.readyState === WebSocket.OPEN && this.authed) {
       this.ws.send(JSON.stringify(msg));
     }
   }
 
   private sendOrQueue(msg: MultiplayerClientMessage) {
+    if (this.transport === 'firestore') {
+      this.dispatchToFirestore(msg);
+      return;
+    }
     if (this.ws && this.ws.readyState === WebSocket.OPEN && this.authed) {
       this.ws.send(JSON.stringify(msg));
     } else {
@@ -321,7 +504,7 @@ class MultiplayerSocketService {
 
   public joinRoom(roomCode: string, startingCompound?: TireCompound) {
     const clean = roomCode.trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
-    if (!this.authed) {
+    if (this.transport === 'ws' && !this.authed) {
       this.pendingJoinCode = clean;
     }
     this.sendOrQueue({ type: 'room:join', roomCode: clean, startingCompound });

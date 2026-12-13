@@ -249,7 +249,9 @@ export default function MultiplayerLobbyPanel({
                 )}
                 <span>
                   {connStatus === 'connected'
-                    ? `Live · ${pingMs > 0 ? `${pingMs} ms` : 'Connected'}`
+                    ? multiplayerClient.getTransport() === 'firestore'
+                      ? 'Live · Cloud Sync'
+                      : `Live · ${pingMs > 0 ? `${pingMs} ms` : 'Connected'}`
                     : 'Reconnecting...'}
                 </span>
               </div>
@@ -596,7 +598,9 @@ export default function MultiplayerLobbyPanel({
           </h2>
           <span className="text-xs font-mono text-slate-400">
             {connStatus === 'connected'
-              ? `Online · ${pingMs > 0 ? `${pingMs} ms` : 'Ready'}`
+              ? multiplayerClient.getTransport() === 'firestore'
+                ? 'Online · Cloud Sync'
+                : `Online · ${pingMs > 0 ? `${pingMs} ms` : 'Ready'}`
               : 'Connecting...'}
           </span>
         </div>
