@@ -16,7 +16,9 @@ export type CircuitId =
   | 'marina_bay'
   | 'austin';
 
-export type SessionType = 'quick_race' | 'qualifying' | 'career_race';
+import type { MultiplayerRaceLaunchPayload } from './multiplayer.ts';
+
+export type SessionType = 'quick_race' | 'qualifying' | 'career_race' | 'multiplayer_race';
 
 export interface GamepadInputSource {
   type: 'button' | 'axis';
@@ -204,6 +206,9 @@ export interface TelemetrySnapshot {
   activeRadio: RadioTransmission | null;
   playerTeamShortName: string;
   playerTeamColor: string;
+  isMultiplayer?: boolean;
+  multiplayerPingMs?: number;
+  waitingForFinishers?: boolean;
 }
 
 export interface RnDLevels {
@@ -291,6 +296,7 @@ export interface RaceLaunchConfig {
   driverName: string;
   driverCode: string;
   driverNumber: number;
+  multiplayer?: MultiplayerRaceLaunchPayload;
 }
 
 export interface CloudAccountMeta {

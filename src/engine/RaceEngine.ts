@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
-import {
+import type {
   AssistSettings,
   CameraMode,
   DamageState,
@@ -11,6 +11,12 @@ import {
   TireCompound,
   WeatherPhase,
 } from '../types/game';
+import type {
+  ClientTelemetryFrame,
+  MultiplayerImpulseEvent,
+  MultiplayerServerMessage,
+  MultiplayerStandingEntry,
+} from '../types/multiplayer';
 import { CIRCUITS, TEAMS, TIRE_COMPOUND_SPECS } from '../data/teamsAndCircuits';
 import { createProceduralTextures, TextureBundle } from './textures';
 import { buildF1CarModel, F1CarRig } from './carModel';
@@ -27,8 +33,15 @@ import {
 import { InputManager } from './input';
 import { ProceduralF1Audio } from './audio';
 
+export interface RaceEngineMultiplayerHooks {
+  localUid: string;
+  onSendTelemetry: (frame: ClientTelemetryFrame) => void;
+}
+
 interface RacerAgent {
   id: string;
+  uid?: string;
+  isHuman: boolean;
   name: string;
   code: string;
   team: TeamSpecs;
@@ -54,6 +67,12 @@ interface RacerAgent {
   pitStage: 'none' | 'entry' | 'box' | 'exit';
   pitBoxTimer: number;
   aiPitTargetLap: number;
+  targetPos?: THREE.Vector3;
+  targetVel?: THREE.Vector3;
+  targetHeading?: number;
+  targetSteer?: number;
+  targetDrs?: boolean;
+  targetErs?: boolean;
 }
 
 interface DebrisParticle {
@@ -185,6 +204,20 @@ export class RaceEngine {
   private fastestLapDriverCode: string | null = null;
   private fastestLapTime: number | null = null;
 
+  // Online Multiplayer Sync State
+  private isMultiplayer = false;
+  private mpHooks?: RaceEngineMultiplayerHooks;
+  private mpServerCountdownLights = 0;
+  private mpNextWeatherPhase: WeatherPhase | null = null;
+  private mpWeatherCountdownSec = 0;
+  private mpStandings: MultiplayerStandingEntry[] | null = null;
+  private mpWaitingForFinishers = false;
+  private mpFinishedAll = false;
+  private mpPingMs = 0;
+  private mpTelemetrySendAccum = 0;
+  private nameTagTextures: THREE.Texture[] = [];
+  private nameTagMaterials: THREE.SpriteMaterial[] = [];
+
   constructor(
     container: HTMLElement,
     config: RaceLaunchConfig,
@@ -192,7 +225,8 @@ export class RaceEngine {
     assists: AssistSettings,
     onTelemetry: (snap: TelemetrySnapshot) => void,
     onPauseToggle: () => void,
-    onLeaderboardToggle: () => void
+    onLeaderboardToggle: () => void,
+    mpHooks?: RaceEngineMultiplayerHooks
   ) {
     this.container = container;
     this.config = config;
@@ -201,6 +235,8 @@ export class RaceEngine {
     this.onTelemetry = onTelemetry;
     this.onPauseToggle = onPauseToggle;
     this.onLeaderboardToggle = onLeaderboardToggle;
+    this.mpHooks = mpHooks;
+    this.isMultiplayer = config.mode === 'multiplayer_race' && Boolean(config.multiplayer);
 
     this.isSoftwareGl = detectSoftwareWebGL();
     this.renderer = new THREE.WebGLRenderer({
@@ -358,26 +394,91 @@ export class RaceEngine {
     this.scene.add(this.sprayPoints);
   }
 
+  private buildDriverTagSprite(code: string, num: number, accentColor: string): THREE.Sprite {
+    const canvas = document.createElement('canvas');
+    canvas.width = 256;
+    canvas.height = 64;
+    const ctx = canvas.getContext('2d')!;
+    ctx.clearRect(0, 0, 256, 64);
+
+    ctx.fillStyle = 'rgba(11, 13, 17, 0.88)';
+    ctx.beginPath();
+    ctx.roundRect(4, 6, 248, 52, 10);
+    ctx.fill();
+
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.25)';
+    ctx.lineWidth = 2;
+    ctx.stroke();
+
+    ctx.fillStyle = accentColor;
+    ctx.fillRect(14, 14, 10, 36);
+
+    ctx.fillStyle = '#FFFFFF';
+    ctx.font = 'bold 28px monospace';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(`${code} #${num}`, 36, 33);
+
+    const tex = new THREE.CanvasTexture(canvas);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    this.nameTagTextures.push(tex);
+    const mat = new THREE.SpriteMaterial({ map: tex, transparent: true, depthTest: true });
+    this.nameTagMaterials.push(mat);
+    const sprite = new THREE.Sprite(mat);
+    sprite.position.set(0, 1.55, 0);
+    sprite.scale.set(2.3, 0.58, 1);
+    return sprite;
+  }
+
   private spawnGrid() {
     const playerTeam = TEAMS.find((t) => t.id === this.config.teamId) ?? TEAMS[0];
     const gridDrivers: Array<{
       id: string;
+      uid?: string;
+      isHuman: boolean;
       name: string;
       code: string;
+      number: number;
       team: TeamSpecs;
       skill: number;
       isPlayer: boolean;
+      compound?: TireCompound;
     }> = [];
 
     const playerName = (this.config.driverName || 'Alex Mercer').trim() || 'Alex Mercer';
     const playerCode = (this.config.driverCode || 'MER').trim().slice(0, 3).toUpperCase() || 'MER';
     const playerNumber = Number.isFinite(this.config.driverNumber) ? this.config.driverNumber : 27;
 
-    if (this.config.mode === 'qualifying') {
+    if (this.isMultiplayer && this.config.multiplayer) {
+      const localUid = this.mpHooks?.localUid;
+      this.config.multiplayer.gridOrder.forEach((entry) => {
+        const team = TEAMS.find((t) => t.id === entry.teamId) ?? TEAMS[0];
+        const isLocal = Boolean(entry.isHuman && localUid && entry.uid === localUid);
+        const drvSkill =
+          team.drivers.find((d) => `ai_${team.id}_${d.code}` === entry.id)?.skill ?? 0.94;
+        gridDrivers.push({
+          id: entry.id,
+          uid: entry.uid,
+          isHuman: entry.isHuman,
+          name: entry.name,
+          code: entry.code,
+          number: entry.number,
+          team,
+          skill: drvSkill,
+          isPlayer: isLocal,
+          compound: entry.startingCompound,
+        });
+      });
+      if (!gridDrivers.some((d) => d.isPlayer)) {
+        const firstHuman = gridDrivers.find((d) => d.isHuman);
+        if (firstHuman) firstHuman.isPlayer = true;
+      }
+    } else if (this.config.mode === 'qualifying') {
       gridDrivers.push({
         id: 'player',
+        isHuman: true,
         name: playerName,
         code: playerCode,
+        number: playerNumber,
         team: playerTeam,
         skill: 1.0,
         isPlayer: true,
@@ -390,8 +491,10 @@ export class RaceEngine {
           if (team.id === playerTeam.id && idx === 1) return;
           aiPool.push({
             id: `${team.id}_${drv.code}`,
+            isHuman: false,
             name: drv.name,
             code: drv.code,
+            number: drv.number,
             team,
             skill: drv.skill,
             isPlayer: false,
@@ -404,8 +507,10 @@ export class RaceEngine {
         if (slot === playerSlot) {
           gridDrivers.push({
             id: 'player',
+            isHuman: true,
             name: playerName,
             code: playerCode,
+            number: playerNumber,
             team: playerTeam,
             skill: 1.0,
             isPlayer: true,
@@ -431,26 +536,30 @@ export class RaceEngine {
       const startPos = sample.point.clone().addScaledVector(sample.right, sideOffset);
       const heading = Math.atan2(-sample.tangent.x, -sample.tangent.z);
 
-      const compound: TireCompound = entry.isPlayer
-        ? this.config.startingCompound
-        : this.weatherPhase === 'heavy_rain'
-          ? 'wet'
-          : this.weatherPhase === 'light_rain'
-            ? 'inter'
-            : idx % 3 === 0
-              ? 'soft'
-              : 'medium';
+      const compound: TireCompound = entry.compound
+        ? entry.compound
+        : entry.isPlayer
+          ? this.config.startingCompound
+          : this.weatherPhase === 'heavy_rain'
+            ? 'wet'
+            : this.weatherPhase === 'light_rain'
+              ? 'inter'
+              : idx % 3 === 0
+                ? 'soft'
+                : 'medium';
 
-      let carNum = playerNumber;
-      if (!entry.isPlayer) {
-        const matchedDrv = entry.team.drivers.find((d) => `${entry.team.id}_${d.code}` === entry.id);
-        carNum = matchedDrv?.number ?? (idx + 1);
+      const carNum = entry.number;
+      if (entry.isPlayer) {
+        this.nextPitCompound = compound;
       }
 
       const car = createInitialCarState(entry.id, startPos, heading, compound, sampleIdx);
       const rig = buildF1CarModel(entry.team, this.textures, compound, carNum);
       rig.root.position.copy(startPos);
       rig.root.rotation.y = heading;
+      if (this.isMultiplayer && entry.isHuman && !entry.isPlayer) {
+        rig.root.add(this.buildDriverTagSprite(entry.code, carNum, entry.team.primaryColor));
+      }
       this.scene.add(rig.root);
 
       const pitWindowSpan = Math.max(1, this.config.laps - 2);
@@ -461,6 +570,8 @@ export class RaceEngine {
 
       const agent: RacerAgent = {
         id: entry.id,
+        uid: entry.uid,
+        isHuman: entry.isHuman,
         name: entry.name,
         code: entry.code,
         team: entry.team,
@@ -486,6 +597,12 @@ export class RaceEngine {
         pitStage: 'none',
         pitBoxTimer: 0,
         aiPitTargetLap: targetPitLap,
+        targetPos: startPos.clone(),
+        targetVel: new THREE.Vector3(),
+        targetHeading: heading,
+        targetSteer: 0,
+        targetDrs: false,
+        targetErs: false,
       };
       this.racers.push(agent);
       if (entry.isPlayer) {
@@ -494,7 +611,7 @@ export class RaceEngine {
     });
 
     // Highlight player's constructor pit bay stop frame in gold
-    const playerBox = this.track.pitBoxes[playerTeam.id];
+    const playerBox = this.track.pitBoxes[this.playerAgent.team.id];
     if (playerBox) {
       playerBox.stopFrameMat.color.setHex(0xfacc15);
     }
@@ -641,6 +758,183 @@ export class RaceEngine {
       'RACE ENGINEER',
       `${reason ?? 'Terminal damage'}! Switch the car off, we have to retire — DNF.`
     );
+    if (this.isMultiplayer) {
+      this.sendMultiplayerTelemetryNow();
+    }
+  }
+
+  public setMultiplayerPing(pingMs: number) {
+    this.mpPingMs = pingMs;
+  }
+
+  public applyMultiplayerSnapshot(
+    snap: Extract<MultiplayerServerMessage, { type: 'race:snapshot' }>
+  ) {
+    if (!this.isMultiplayer || this.disposed) return;
+
+    this.raceElapsed = snap.raceElapsed;
+    this.mpServerCountdownLights = snap.countdownLights;
+    this.mpNextWeatherPhase = snap.nextWeatherPhase;
+    this.mpWeatherCountdownSec = Math.max(0, Math.ceil(snap.weatherCountdownSec));
+    this.weatherPhase = snap.weatherPhase;
+    this.trackWetness = snap.trackWetness;
+    this.rainIntensity = snap.rainIntensity;
+    this.fastestLapDriverId = snap.fastestLapDriverId;
+    this.fastestLapDriverCode = snap.fastestLapDriverCode;
+    this.fastestLapTime = snap.fastestLapTime;
+    this.mpStandings = snap.standings;
+
+    if (this.racePhase === 'countdown') {
+      const lights = Math.max(0, Math.min(5, snap.countdownLights));
+      if (lights > this.lastCountdownLight && lights <= 5) {
+        this.lastCountdownLight = lights;
+        this.audio.playStartBeep(false);
+      }
+      this.track.startLights.forEach((bulb, idx) => {
+        (bulb.material as THREE.MeshStandardMaterial).emissiveIntensity =
+          snap.phase === 'countdown' && idx < lights ? 3.5 : 0;
+      });
+      if (snap.phase === 'racing' || snap.countdownLights === -1) {
+        this.racePhase = 'racing';
+        this.audio.playStartBeep(true);
+        if (!this.startRadioSent) {
+          this.startRadioSent = true;
+          this.pushRadio(
+            'engineer',
+            'RACE ENGINEER',
+            'Lights out and away we go! Watch turn one traffic.'
+          );
+        }
+      }
+    }
+
+    for (const remote of snap.cars) {
+      const agent = this.racers.find((r) => r.id === remote.id);
+      if (!agent || agent.isPlayer) continue;
+
+      const wasRetired = agent.car.retired;
+      agent.targetPos?.set(remote.x, remote.y, remote.z);
+      agent.targetVel?.set(remote.vx, 0, remote.vz);
+      agent.targetHeading = remote.heading;
+      agent.targetSteer = remote.steerAngle;
+      agent.targetDrs = remote.drsActive;
+      agent.targetErs = remote.ersActive;
+      agent.car.rpm = remote.rpm;
+      agent.car.gear = remote.gear;
+      agent.car.drsActive = remote.drsActive;
+      agent.car.ersActive = remote.ersActive;
+      agent.car.inPitLane = remote.pitting;
+      agent.lap = remote.lap;
+      agent.totalProgress = remote.totalProgress;
+      agent.bestLapTime = remote.bestLapTime;
+      agent.lastLapTime = remote.lastLapTime;
+      agent.pitting = remote.pitting;
+      agent.pitStops = remote.pitStops;
+      agent.finished = remote.finished;
+      agent.finishTime = remote.finishTime;
+      agent.car.retired = remote.retired;
+      agent.car.dnfReason = remote.dnfReason;
+      agent.car.damage = { ...remote.damage };
+
+      if (remote.compound !== agent.car.tires.compound) {
+        agent.car.tires.compound = remote.compound;
+        agent.rig.setTireCompound(remote.compound);
+      }
+      if (!wasRetired && remote.retired) {
+        this.handleAiRetirement(agent);
+      }
+    }
+  }
+
+  public applyMultiplayerCollision(event: MultiplayerImpulseEvent) {
+    if (!this.isMultiplayer || !this.playerAgent || this.disposed) return;
+    if (this.mpHooks?.localUid && event.targetUid !== this.mpHooks.localUid) return;
+    const pCar = this.playerAgent.car;
+    if (pCar.retired) return;
+
+    pCar.velocity.x += event.dvx;
+    pCar.velocity.z += event.dvz;
+    pCar.angularVel = THREE.MathUtils.clamp(pCar.angularVel + event.dAngVel, -2.2, 2.2);
+    pCar.suspensionRoll = THREE.MathUtils.clamp(pCar.suspensionRoll + event.dRoll, -0.08, 0.08);
+
+    if (event.impactMag > 4.5) {
+      const retiredNow = applyCollisionDamage(
+        pCar,
+        event.impactMag,
+        event.localFront,
+        event.localSide
+      );
+      this.audio.playImpact(event.impactMag);
+      const strong = THREE.MathUtils.clamp(event.impactMag / 14, 0.35, 1.0);
+      this.inputManager.triggerHaptics(this.assists, strong, Math.min(1, strong * 1.15), 170, true);
+      this.spawnDebris(new THREE.Vector3(event.posX, pCar.position.y, event.posZ), 7, 0x1e293b);
+      if (retiredNow) {
+        this.handlePlayerRetirement(pCar.dnfReason);
+      } else {
+        this.sendMultiplayerTelemetryNow();
+      }
+    }
+  }
+
+  public applyMultiplayerFinish(data: {
+    results: MultiplayerStandingEntry[];
+    fastestLapDriverId: string | null;
+    fastestLapDriverCode: string | null;
+    fastestLapTime: number | null;
+  }) {
+    if (!this.isMultiplayer || this.disposed) return;
+    this.mpFinishedAll = true;
+    this.mpWaitingForFinishers = false;
+    this.mpStandings = data.results;
+    this.fastestLapDriverId = data.fastestLapDriverId;
+    this.fastestLapDriverCode = data.fastestLapDriverCode;
+    this.fastestLapTime = data.fastestLapTime;
+
+    for (const r of data.results) {
+      const agent = this.racers.find((a) => a.id === r.id);
+      if (agent) {
+        agent.finished = r.finished;
+        agent.finishTime = r.finishTime;
+        agent.car.retired = r.retired;
+        agent.car.dnfReason = r.dnfReason ?? agent.car.dnfReason;
+      }
+    }
+
+    if (!this.playerAgent.car.retired) {
+      this.racePhase = 'finished';
+      this.triggerPodiumCeremonyIfEarned();
+    }
+  }
+
+  private sendMultiplayerTelemetryNow() {
+    if (!this.isMultiplayer || !this.mpHooks || !this.playerAgent) return;
+    const p = this.playerAgent;
+    const c = p.car;
+    this.mpHooks.onSendTelemetry({
+      x: c.position.x,
+      y: c.position.y,
+      z: c.position.z,
+      vx: c.velocity.x,
+      vz: c.velocity.z,
+      heading: c.heading,
+      steerAngle: c.steerAngle,
+      rpm: c.rpm,
+      gear: c.gear,
+      drsActive: c.drsActive,
+      ersActive: c.ersActive,
+      compound: c.tires.compound,
+      lap: Math.min(p.lap, this.config.laps),
+      totalProgress: p.totalProgress,
+      bestLapTime: p.bestLapTime,
+      lastLapTime: p.lastLapTime,
+      pitting: p.pitting,
+      pitStops: p.pitStops,
+      retired: c.retired,
+      dnfReason: c.dnfReason,
+      finished: p.finished,
+      finishTime: p.finishTime,
+      damage: { ...c.damage },
+    });
   }
 
   private handleAiRetirement(agent: RacerAgent) {
@@ -696,33 +990,35 @@ export class RaceEngine {
   }
 
   private updateWeather(dt: number) {
-    if (this.config.weatherPreset === 'dynamic' && this.racePhase !== 'countdown') {
-      this.weatherTimer -= dt;
-      if (this.weatherTimer <= 0) {
-        this.weatherCycleIdx = (this.weatherCycleIdx + 1) % WEATHER_CYCLE.length;
-        this.weatherPhase = WEATHER_CYCLE[this.weatherCycleIdx];
-        this.weatherTimer = 24 + Math.random() * 14;
+    if (!this.isMultiplayer) {
+      if (this.config.weatherPreset === 'dynamic' && this.racePhase !== 'countdown') {
+        this.weatherTimer -= dt;
+        if (this.weatherTimer <= 0) {
+          this.weatherCycleIdx = (this.weatherCycleIdx + 1) % WEATHER_CYCLE.length;
+          this.weatherPhase = WEATHER_CYCLE[this.weatherCycleIdx];
+          this.weatherTimer = 24 + Math.random() * 14;
+        }
       }
+
+      const targetRain =
+        this.weatherPhase === 'heavy_rain' ? 1.0 : this.weatherPhase === 'light_rain' ? 0.48 : 0;
+      const targetWet =
+        this.weatherPhase === 'heavy_rain'
+          ? 0.96
+          : this.weatherPhase === 'light_rain'
+            ? 0.55
+            : this.weatherPhase === 'overcast'
+              ? Math.max(0.05, this.trackWetness * 0.98)
+              : 0;
+
+      this.rainIntensity = THREE.MathUtils.damp(this.rainIntensity, targetRain, 0.35, dt);
+      this.trackWetness = THREE.MathUtils.damp(
+        this.trackWetness,
+        targetWet,
+        targetWet > this.trackWetness ? 0.18 : 0.06,
+        dt
+      );
     }
-
-    const targetRain =
-      this.weatherPhase === 'heavy_rain' ? 1.0 : this.weatherPhase === 'light_rain' ? 0.48 : 0;
-    const targetWet =
-      this.weatherPhase === 'heavy_rain'
-        ? 0.96
-        : this.weatherPhase === 'light_rain'
-          ? 0.55
-          : this.weatherPhase === 'overcast'
-            ? Math.max(0.05, this.trackWetness * 0.98)
-            : 0;
-
-    this.rainIntensity = THREE.MathUtils.damp(this.rainIntensity, targetRain, 0.35, dt);
-    this.trackWetness = THREE.MathUtils.damp(
-      this.trackWetness,
-      targetWet,
-      targetWet > this.trackWetness ? 0.18 : 0.06,
-      dt
-    );
 
     // Update sky, fog, lighting, and wet track specular reflection
     const circuitDef = CIRCUITS[this.config.circuitId];
@@ -1332,6 +1628,25 @@ export class RaceEngine {
   }
 
   private resolveCarCollisions() {
+    if (this.isMultiplayer) {
+      // Soft non-damaging visual overlap guard for local car while server computes authoritative 798kg impacts & damage
+      const p = this.playerAgent;
+      if (!p || p.car.inPitLane || p.finished) return;
+      for (const other of this.racers) {
+        if (other === p || other.car.inPitLane || other.finished) continue;
+        _v1.subVectors(other.car.position, p.car.position);
+        _v1.y = 0;
+        const dist = _v1.length();
+        const minDist = 2.45;
+        if (dist > 0.01 && dist < minDist) {
+          _v1.divideScalar(dist);
+          const overlap = minDist - dist;
+          p.car.position.addScaledVector(_v1, -overlap * 0.48);
+        }
+      }
+      return;
+    }
+
     for (let i = 0; i < this.racers.length; i++) {
       for (let j = i + 1; j < this.racers.length; j++) {
         const ra = this.racers[i];
@@ -1588,6 +1903,7 @@ export class RaceEngine {
   }
 
   private updateLapProgress(agent: RacerAgent) {
+    if (this.isMultiplayer && !agent.isPlayer) return;
     if (agent.car.retired) return;
     const t = this.track.samples[agent.car.lastSampleIdx].t;
     const deltaT = t - agent.lastT;
@@ -1640,7 +1956,13 @@ export class RaceEngine {
           }
           agent.finishTime = this.raceElapsed + extraPen;
 
-          if (agent.isPlayer && this.config.mode !== 'qualifying') {
+          if (agent.isPlayer && this.isMultiplayer) {
+            this.mpWaitingForFinishers = !this.mpFinishedAll;
+            this.sendMultiplayerTelemetryNow();
+            if (this.mpFinishedAll) {
+              this.triggerPodiumCeremonyIfEarned();
+            }
+          } else if (agent.isPlayer && this.config.mode !== 'qualifying') {
             this.triggerPodiumCeremonyIfEarned();
           }
         } else {
@@ -1851,15 +2173,61 @@ export class RaceEngine {
 
     const countdownLights =
       this.racePhase === 'countdown'
-        ? Math.min(5, Math.floor(this.countdownTimer))
+        ? this.isMultiplayer
+          ? this.mpServerCountdownLights
+          : Math.min(5, Math.floor(this.countdownTimer))
         : -1;
 
-    const nextWeatherPhase =
-      this.config.weatherPreset === 'dynamic'
+    const nextWeatherPhase = this.isMultiplayer
+      ? this.mpNextWeatherPhase
+      : this.config.weatherPreset === 'dynamic'
         ? WEATHER_CYCLE[(this.weatherCycleIdx + 1) % WEATHER_CYCLE.length]
         : null;
 
     const pitMandatory = this.config.mode !== 'qualifying' && this.config.laps >= 3;
+
+    const mappedStandings =
+      this.isMultiplayer && this.mpStandings && this.mpStandings.length > 0
+        ? this.mpStandings.map((ms) => ({
+            id: ms.id,
+            name: ms.isHuman ? `${ms.name}` : ms.name,
+            code: ms.code,
+            teamColor: ms.teamColor,
+            position: ms.position,
+            lap: Math.min(ms.lap, this.config.laps),
+            progress: ms.progress,
+            gapSec: ms.gapSec,
+            bestLap: ms.bestLap,
+            isPlayer: ms.id === this.playerAgent.id,
+            pitting: ms.pitting,
+            pitStops: ms.pitStops,
+            retired: ms.retired,
+            dnfReason: ms.dnfReason,
+          }))
+        : sorted.map((r, i) => ({
+            id: r.id,
+            name: r.name,
+            code: r.code,
+            teamColor: r.team.primaryColor,
+            position: i + 1,
+            lap: Math.min(r.lap, this.config.laps),
+            progress: r.totalProgress,
+            gapSec:
+              i === 0
+                ? 0
+                : r.finished && leader.finished
+                  ? Math.max(0.08, (r.finishTime ?? 0) - (leader.finishTime ?? 0))
+                  : Math.max(0.08, ((leader.totalProgress - r.totalProgress) * totalLen) / 58),
+            bestLap: r.bestLapTime,
+            isPlayer: r.isPlayer,
+            pitting: r.pitting,
+            pitStops: r.pitStops,
+            retired: r.car.retired,
+            dnfReason: r.car.dnfReason,
+          }));
+
+    const playerStandingPos =
+      mappedStandings.find((s) => s.isPlayer)?.position ?? playerPosIdx + 1;
 
     const snap: TelemetrySnapshot = {
       speedKmh: Math.round(pCar.velocity.length() * 3.6),
@@ -1885,7 +2253,7 @@ export class RaceEngine {
       pitPenaltySec: this.pitPenaltySec,
       lap: Math.min(this.playerAgent.lap, this.config.laps),
       totalLaps: this.config.laps,
-      position: playerPosIdx + 1,
+      position: playerStandingPos,
       totalCars: this.racers.length,
       currentLapTime: Math.max(0, this.raceElapsed - this.playerAgent.currentLapStartTime),
       lastLapTime: this.playerAgent.lastLapTime,
@@ -1895,12 +2263,15 @@ export class RaceEngine {
       fastestLapTime: this.fastestLapTime,
       sectorProgress: this.track.samples[pCar.lastSampleIdx].t,
       gapToLeader:
-        playerPosIdx === 0
+        playerStandingPos === 1
           ? 0
-          : Math.max(0.1, ((leader.totalProgress - this.playerAgent.totalProgress) * totalLen) / 58),
+          : mappedStandings.find((s) => s.isPlayer)?.gapSec ??
+            Math.max(0.1, ((leader.totalProgress - this.playerAgent.totalProgress) * totalLen) / 58),
       weatherPhase: this.weatherPhase,
       nextWeatherPhase,
-      weatherCountdownSec: Math.max(0, Math.ceil(this.weatherTimer)),
+      weatherCountdownSec: this.isMultiplayer
+        ? this.mpWeatherCountdownSec
+        : Math.max(0, Math.ceil(this.weatherTimer)),
       trackWetness: this.trackWetness,
       rainIntensity: this.rainIntensity,
       damage: { ...pCar.damage },
@@ -1915,32 +2286,12 @@ export class RaceEngine {
       cameraMode: this.cameraMode,
       gamepadConnected: polled.gamepadConnected,
       gamepadName: polled.gamepadName,
-      standings: sorted.map((r, i) => ({
-        id: r.id,
-        name: r.name,
-        code: r.code,
-        teamColor: r.team.primaryColor,
-        position: i + 1,
-        lap: Math.min(r.lap, this.config.laps),
-        progress: r.totalProgress,
-        gapSec:
-          i === 0
-            ? 0
-            : r.finished && leader.finished
-              ? Math.max(0.08, (r.finishTime ?? 0) - (leader.finishTime ?? 0))
-              : Math.max(0.08, ((leader.totalProgress - r.totalProgress) * totalLen) / 58),
-        bestLap: r.bestLapTime,
-        isPlayer: r.isPlayer,
-        pitting: r.pitting,
-        pitStops: r.pitStops,
-        retired: r.car.retired,
-        dnfReason: r.car.dnfReason,
-      })),
+      standings: mappedStandings,
       minimapCars: sorted.map((r) => ({
         id: r.id,
         x: r.car.position.x,
         z: r.car.position.z,
-        color: r.isPlayer ? '#E10600' : r.team.primaryColor,
+        color: r.isPlayer ? '#E10600' : r.isHuman ? '#22D3EE' : r.team.primaryColor,
         isPlayer: r.isPlayer,
       })),
       penaltiesSec: Math.round(this.penaltiesSec),
@@ -1948,6 +2299,9 @@ export class RaceEngine {
       activeRadio: this.activeRadio,
       playerTeamShortName: this.playerAgent.team.shortName,
       playerTeamColor: this.playerAgent.team.primaryColor,
+      isMultiplayer: this.isMultiplayer,
+      multiplayerPingMs: this.mpPingMs,
+      waitingForFinishers: this.mpWaitingForFinishers,
     };
 
     this.onTelemetry(snap);
@@ -2011,7 +2365,22 @@ export class RaceEngine {
       }
     }
 
-    if (!this.paused) {
+    // In multiplayer, keep simulation synced live even while pause menu is open (coast safely)
+    const activeInputs =
+      this.paused && this.isMultiplayer
+        ? {
+            ...polled,
+            throttle: 0,
+            brake: 0.25,
+            steer: 0,
+            shiftUp: false,
+            shiftDown: false,
+            drsToggle: false,
+            ersHold: false,
+          }
+        : polled;
+
+    if (!this.paused || this.isMultiplayer) {
       if (this.aiDnfRadioCooldown > 0) {
         this.aiDnfRadioCooldown = Math.max(0, this.aiDnfRadioCooldown - dt);
       }
@@ -2033,44 +2402,48 @@ export class RaceEngine {
         }
       }
 
-      // Starting Lights Sequence
+      // Starting Lights Sequence (local offline OR server-driven in multiplayer)
       if (this.racePhase === 'countdown') {
-        this.countdownTimer += dt;
-        const lightCount = Math.min(5, Math.floor(this.countdownTimer));
-        if (lightCount > this.lastCountdownLight && lightCount <= 5) {
-          this.lastCountdownLight = lightCount;
-          this.audio.playStartBeep(false);
+        if (!this.isMultiplayer) {
+          this.countdownTimer += dt;
+          const lightCount = Math.min(5, Math.floor(this.countdownTimer));
+          if (lightCount > this.lastCountdownLight && lightCount <= 5) {
+            this.lastCountdownLight = lightCount;
+            this.audio.playStartBeep(false);
+          }
+          this.track.startLights.forEach((bulb, idx) => {
+            const mat = bulb.material as THREE.MeshStandardMaterial;
+            mat.emissiveIntensity = idx < lightCount ? 3.5 : 0;
+          });
+
+          if (this.countdownTimer >= 5.6) {
+            this.racePhase = 'racing';
+            this.audio.playStartBeep(true);
+            this.track.startLights.forEach((bulb) => {
+              (bulb.material as THREE.MeshStandardMaterial).emissiveIntensity = 0;
+            });
+            if (!this.startRadioSent) {
+              this.startRadioSent = true;
+              this.pushRadio(
+                'engineer',
+                'RACE ENGINEER',
+                'Lights out and away we go! Watch turn one traffic.'
+              );
+            }
+          }
         }
-        this.track.startLights.forEach((bulb, idx) => {
-          const mat = bulb.material as THREE.MeshStandardMaterial;
-          mat.emissiveIntensity = idx < lightCount ? 3.5 : 0;
-        });
 
         // Allow revving engine on grid!
         this.playerAgent.car.rpm = THREE.MathUtils.damp(
           this.playerAgent.car.rpm,
-          4200 + polled.throttle * 7800,
+          4200 + activeInputs.throttle * 7800,
           14,
           dt
         );
-
-        if (this.countdownTimer >= 5.6) {
-          this.racePhase = 'racing';
-          this.audio.playStartBeep(true);
-          this.track.startLights.forEach((bulb) => {
-            (bulb.material as THREE.MeshStandardMaterial).emissiveIntensity = 0;
-          });
-          if (!this.startRadioSent) {
-            this.startRadioSent = true;
-            this.pushRadio(
-              'engineer',
-              'RACE ENGINEER',
-              'Lights out and away we go! Watch turn one traffic.'
-            );
-          }
-        }
       } else {
-        this.raceElapsed += dt;
+        if (!this.isMultiplayer) {
+          this.raceElapsed += dt;
+        }
 
         // Sub-stepped 120Hz physics
         const subSteps = 2;
@@ -2078,6 +2451,11 @@ export class RaceEngine {
 
         for (let s = 0; s < subSteps; s++) {
           for (const agent of this.racers) {
+            // Remote cars in multiplayer are dead-reckoned/interpolated smoothly from server snapshots
+            if (this.isMultiplayer && !agent.isPlayer) {
+              continue;
+            }
+
             let pInputs: PhysicsInputs;
             let upgrades: UpgradeMultipliers;
 
@@ -2113,13 +2491,13 @@ export class RaceEngine {
                 pInputs = pitInputs;
               } else {
                 pInputs = {
-                  throttle: polled.throttle,
-                  brake: polled.brake,
-                  steer: polled.steer,
-                  shiftUp: s === 0 && polled.shiftUp,
-                  shiftDown: s === 0 && polled.shiftDown,
-                  drsToggle: s === 0 && polled.drsToggle,
-                  ersHold: polled.ersHold,
+                  throttle: activeInputs.throttle,
+                  brake: activeInputs.brake,
+                  steer: activeInputs.steer,
+                  shiftUp: s === 0 && activeInputs.shiftUp,
+                  shiftDown: s === 0 && activeInputs.shiftDown,
+                  drsToggle: s === 0 && activeInputs.drsToggle,
+                  ersHold: activeInputs.ersHold,
                   slipstream: this.computeSlipstreamFactor(agent),
                 };
               }
@@ -2190,7 +2568,7 @@ export class RaceEngine {
                       THREE.MathUtils.clamp(events.lateralSlipRatio * 0.8, 0.15, 0.55)
                     );
                   }
-                  if (polled.brake > 0.78 && !this.assists.abs && this.trackWetness > 0.3) {
+                  if (activeInputs.brake > 0.78 && !this.assists.abs && this.trackWetness > 0.3) {
                     hStrong = Math.max(hStrong, 0.25);
                     hWeak = Math.max(hWeak, 0.35);
                   }
@@ -2232,15 +2610,15 @@ export class RaceEngine {
                 this.offTrackAccum = Math.max(0, this.offTrackAccum - subDt * 0.5);
               }
 
-              // Audio continuous update (silenced engine when retired/DNF)
+              // Audio continuous update (silenced engine when retired/DNF or paused)
               this.audio.update(
                 agent.car.rpm,
-                agent.car.retired ? 0 : pInputs.throttle,
+                agent.car.retired || this.paused ? 0 : pInputs.throttle,
                 events.lateralSlipRatio,
                 this.rainIntensity,
                 this.assists.audioVolume,
-                this.assists.muted || agent.car.retired,
-                !agent.car.retired
+                this.assists.muted || agent.car.retired || this.paused,
+                !agent.car.retired && !this.paused
               );
             } else if (events.wallImpactSpeed > 4.5 && events.impactWorldPos) {
               this.spawnDebris(
@@ -2262,6 +2640,40 @@ export class RaceEngine {
           }
 
           this.resolveCarCollisions();
+        }
+
+        // Smooth dead-reckoning & interpolation for remote multiplayer cars
+        if (this.isMultiplayer) {
+          for (const agent of this.racers) {
+            if (agent.isPlayer || !agent.targetPos || !agent.targetVel) continue;
+            agent.targetPos.addScaledVector(agent.targetVel, dt);
+            agent.car.position.x = THREE.MathUtils.damp(agent.car.position.x, agent.targetPos.x, 18, dt);
+            agent.car.position.y = THREE.MathUtils.damp(agent.car.position.y, agent.targetPos.y, 18, dt);
+            agent.car.position.z = THREE.MathUtils.damp(agent.car.position.z, agent.targetPos.z, 18, dt);
+            agent.car.velocity.lerp(agent.targetVel, 1 - Math.exp(-16 * dt));
+
+            let hDiff = (agent.targetHeading ?? agent.car.heading) - agent.car.heading;
+            while (hDiff > Math.PI) hDiff -= Math.PI * 2;
+            while (hDiff < -Math.PI) hDiff += Math.PI * 2;
+            agent.car.heading += hDiff * (1 - Math.exp(-18 * dt));
+            agent.car.steerAngle = THREE.MathUtils.damp(
+              agent.car.steerAngle,
+              agent.targetSteer ?? 0,
+              16,
+              dt
+            );
+            agent.car.wheelSpinAccum = (agent.car.velocity.length() / 0.34) * dt;
+
+            if (agent.car.retired && Math.random() < 0.35) {
+              this.emitSpray(agent.car.position, agent.car.heading, false);
+            } else if (
+              this.trackWetness > 0.22 &&
+              agent.car.velocity.length() > 25 &&
+              Math.random() < 0.45
+            ) {
+              this.emitSpray(agent.car.position, agent.car.heading, false);
+            }
+          }
         }
 
         // Update Lap Progress & Rig Visuals
@@ -2372,10 +2784,18 @@ export class RaceEngine {
       this.audio.update(4000, 0, 0, 0, this.assists.audioVolume, true, false);
     }
 
+    if (this.isMultiplayer) {
+      this.mpTelemetrySendAccum += dt;
+      if (this.mpTelemetrySendAccum >= 0.048) {
+        this.mpTelemetrySendAccum = 0;
+        this.sendMultiplayerTelemetryNow();
+      }
+    }
+
     this.telemetryThrottle += dt;
     if (this.telemetryThrottle >= 0.05) {
       this.telemetryThrottle = 0;
-      this.emitTelemetry(polled);
+      this.emitTelemetry(activeInputs);
     }
 
     this.renderer.render(this.scene, this.camera);
@@ -2398,6 +2818,8 @@ export class RaceEngine {
     this.audio.dispose();
 
     this.racers.forEach((r) => r.rig.dispose());
+    this.nameTagTextures.forEach((t) => t.dispose());
+    this.nameTagMaterials.forEach((m) => m.dispose());
     this.podiumRig.dispose();
     this.track.dispose();
     this.textures.dispose();

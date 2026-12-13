@@ -14,6 +14,7 @@ import {
   Trophy,
   Volume2,
   VolumeX,
+  Wifi,
   Wrench,
 } from 'lucide-react';
 import {
@@ -27,15 +28,18 @@ import {
 import { CIRCUITS, TIRE_COMPOUND_SPECS } from '../data/teamsAndCircuits';
 import { UpgradeMultipliers } from '../engine/physics';
 import { RaceEngine } from '../engine/RaceEngine';
+import { multiplayerClient } from '../store/multiplayerClient';
 
 interface RaceHUDProps {
   config: RaceLaunchConfig;
   upgrades: UpgradeMultipliers;
   assists: AssistSettings;
+  localUid?: string;
   onUpdateAssists: (next: AssistSettings) => void;
   onRaceFinished: (snap: TelemetrySnapshot) => void;
   onRestartRace: () => void;
   onExitToPaddock: () => void;
+  onReturnToMultiplayerRoom?: () => void;
 }
 
 function formatClock(sec: number | null): string {
@@ -76,11 +80,14 @@ export default function RaceHUD({
   config,
   upgrades,
   assists,
+  localUid,
   onUpdateAssists,
   onRaceFinished,
   onRestartRace,
   onExitToPaddock,
+  onReturnToMultiplayerRoom,
 }: RaceHUDProps) {
+  const isMultiplayer = config.mode === 'multiplayer_race';
   const mountRef = useRef<HTMLDivElement>(null);
   const engineRef = useRef<RaceEngine | null>(null);
   const finishedHandledRef = useRef(false);
@@ -170,11 +177,13 @@ export default function RaceHUD({
           setDnfSummary(snap);
           setShowPitPanel(false);
         }
-        if (snap.racePhase === 'finished' && !finishedHandledRef.current) {
-          finishedHandledRef.current = true;
+        if (snap.racePhase === 'finished') {
           setFinishSummary(snap);
-          setShowPodiumStandings(snap.podiumCeremonyMode === 'none');
-          onRaceFinished(snap);
+          if (!snap.waitingForFinishers && !finishedHandledRef.current) {
+            finishedHandledRef.current = true;
+            setShowPodiumStandings(snap.podiumCeremonyMode === 'none');
+            onRaceFinished(snap);
+          }
         }
       },
       () => {
@@ -186,16 +195,40 @@ export default function RaceHUD({
       },
       () => {
         setShowLeaderboard((prev) => !prev);
-      }
+      },
+      isMultiplayer
+        ? {
+            localUid: localUid ?? '',
+            onSendTelemetry: (frame) => multiplayerClient.sendTelemetry(frame),
+          }
+        : undefined
     );
     engineRef.current = engine;
     setMinimapPit(engine.getMinimapInfo());
 
+    const unsubscribeMp = isMultiplayer
+      ? multiplayerClient.subscribe({
+          onConnectionChange: (_status, pingMs) => {
+            engine.setMultiplayerPing(pingMs);
+          },
+          onRaceSnapshot: (snap) => {
+            engine.applyMultiplayerSnapshot(snap);
+          },
+          onRaceCollision: (ev) => {
+            engine.applyMultiplayerCollision(ev);
+          },
+          onRaceFinished: (data) => {
+            engine.applyMultiplayerFinish(data);
+          },
+        })
+      : undefined;
+
     return () => {
+      unsubscribeMp?.();
       engine.dispose();
       engineRef.current = null;
     };
-  }, [config]);
+  }, [config, isMultiplayer, localUid]);
 
   useEffect(() => {
     engineRef.current?.updateAssists(assists);
@@ -303,6 +336,15 @@ export default function RaceHUD({
                 <span className="text-slate-500">·</span>
                 <div className="text-amber-300 font-mono tabular-nums">
                   Next: {weatherLabel(telemetry.nextWeatherPhase)} ({telemetry.weatherCountdownSec}s)
+                </div>
+              </>
+            )}
+            {telemetry.isMultiplayer && (
+              <>
+                <span className="text-slate-500">·</span>
+                <div className="flex items-center gap-1 font-mono tabular-nums text-emerald-300">
+                  <Wifi className="w-3.5 h-3.5 shrink-0" />
+                  <span>{telemetry.multiplayerPingMs ? `${telemetry.multiplayerPingMs} ms` : 'Live'}</span>
                 </div>
               </>
             )}
@@ -548,6 +590,10 @@ export default function RaceHUD({
             <div className="space-y-0.5">
               {telemetry.standings.map((s) => {
                 const isFl = telemetry.fastestLapDriverId === s.id;
+                const isRemoteHuman =
+                  isMultiplayer &&
+                  !s.isPlayer &&
+                  config.multiplayer?.gridOrder.some((g) => g.id === s.id && g.isHuman);
                 return (
                   <div
                     key={s.id}
@@ -562,6 +608,7 @@ export default function RaceHUD({
                         style={{ backgroundColor: s.teamColor }}
                       />
                       <span className="font-semibold tracking-tight">{s.code}</span>
+                      {isRemoteHuman && <span className="text-[9px] text-cyan-300">FRD</span>}
                       {isFl && <span className="text-[9px] text-cyan-300 font-bold">FL</span>}
                     </div>
                     {s.retired ? (
@@ -973,17 +1020,19 @@ export default function RaceHUD({
               >
                 Resume Race
               </button>
+              {!isMultiplayer && (
+                <button
+                  onClick={onRestartRace}
+                  className="py-2.5 px-4 bg-[#1B202C] hover:bg-[#252c3b] border border-white/15 text-slate-200 text-xs font-semibold uppercase rounded-md cursor-pointer"
+                >
+                  Restart
+                </button>
+              )}
               <button
-                onClick={onRestartRace}
+                onClick={isMultiplayer ? (onReturnToMultiplayerRoom ?? onExitToPaddock) : onExitToPaddock}
                 className="py-2.5 px-4 bg-[#1B202C] hover:bg-[#252c3b] border border-white/15 text-slate-200 text-xs font-semibold uppercase rounded-md cursor-pointer"
               >
-                Restart
-              </button>
-              <button
-                onClick={onExitToPaddock}
-                className="py-2.5 px-4 bg-[#1B202C] hover:bg-[#252c3b] border border-white/15 text-slate-200 text-xs font-semibold uppercase rounded-md cursor-pointer"
-              >
-                Paddock
+                {isMultiplayer ? 'Room Lobby' : 'Paddock'}
               </button>
             </div>
           </div>
@@ -1009,13 +1058,15 @@ export default function RaceHUD({
             </div>
 
             <div className="flex items-center gap-2.5">
-              <button
-                onClick={onRestartRace}
-                className="px-4 py-2 bg-[#E10600] hover:bg-[#c50500] text-white text-xs font-semibold uppercase tracking-wide rounded-md cursor-pointer flex items-center gap-1.5 whitespace-nowrap"
-              >
-                <RotateCcw className="w-3.5 h-3.5" />
-                Restart Race
-              </button>
+              {!isMultiplayer && (
+                <button
+                  onClick={onRestartRace}
+                  className="px-4 py-2 bg-[#E10600] hover:bg-[#c50500] text-white text-xs font-semibold uppercase tracking-wide rounded-md cursor-pointer flex items-center gap-1.5 whitespace-nowrap"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  Restart Race
+                </button>
+              )}
               <button
                 onClick={handleOpenDnfClassification}
                 className="px-4 py-2 bg-[#1B202C] hover:bg-[#252c3b] border border-white/15 text-white text-xs font-semibold uppercase tracking-wide rounded-md cursor-pointer whitespace-nowrap"
@@ -1023,10 +1074,17 @@ export default function RaceHUD({
                 Race Classification
               </button>
               <button
-                onClick={handleDnfExitToPaddock}
+                onClick={() => {
+                  commitDnfResultOnce();
+                  if (isMultiplayer && onReturnToMultiplayerRoom) {
+                    onReturnToMultiplayerRoom();
+                  } else {
+                    handleDnfExitToPaddock();
+                  }
+                }}
                 className="px-4 py-2 bg-[#131720] hover:bg-[#1B202C] border border-white/15 text-slate-200 text-xs font-semibold uppercase tracking-wide rounded-md cursor-pointer whitespace-nowrap"
               >
-                Return to Paddock
+                {isMultiplayer ? 'Return to Room' : 'Return to Paddock'}
               </button>
             </div>
           </div>
@@ -1075,10 +1133,10 @@ export default function RaceHUD({
                 Race Classification
               </button>
               <button
-                onClick={onExitToPaddock}
+                onClick={isMultiplayer ? (onReturnToMultiplayerRoom ?? onExitToPaddock) : onExitToPaddock}
                 className="px-5 py-2 bg-[#E10600] hover:bg-[#c50500] text-white text-xs font-semibold uppercase tracking-wide rounded-md cursor-pointer whitespace-nowrap"
               >
-                Return to Paddock
+                {isMultiplayer ? 'Return to Room' : 'Return to Paddock'}
               </button>
             </div>
           </div>
@@ -1115,6 +1173,11 @@ export default function RaceHUD({
                       ? `DNF — ${modalSummary.dnfReason ?? 'Retired'}`
                       : `Finished P${modalSummary.position}`}
                   </h2>
+                  {isMultiplayer && modalSummary.waitingForFinishers && (
+                    <div className="text-xs text-cyan-300 font-mono mt-1">
+                      Waiting for other drivers to cross the finish line...
+                    </div>
+                  )}
                 </div>
                 <div className="text-right font-mono tabular-nums text-xs">
                   <div className="text-emerald-400 font-semibold">
@@ -1146,6 +1209,10 @@ export default function RaceHUD({
                   <tbody className="divide-y divide-white/5">
                     {modalSummary.standings.map((s) => {
                       const hasFl = modalSummary.fastestLapDriverId === s.id;
+                      const isFriend =
+                        isMultiplayer &&
+                        !s.isPlayer &&
+                        config.multiplayer?.gridOrder.some((g) => g.id === s.id && g.isHuman);
                       return (
                         <tr
                           key={s.id}
@@ -1159,6 +1226,9 @@ export default function RaceHUD({
                             />
                             <span className="font-mono text-[11px] text-slate-400">{s.code}</span>
                             <span>{s.name}</span>
+                            {isFriend && (
+                              <span className="text-[10px] font-mono text-cyan-300">FRIEND</span>
+                            )}
                             {s.retired && (
                               <span className="text-[10px] font-mono text-red-400 font-semibold">
                                 (DNF)
@@ -1199,7 +1269,7 @@ export default function RaceHUD({
                     Watch Trophy Celebration
                   </button>
                 )}
-                {isDnfModal && (
+                {isDnfModal && !isMultiplayer && (
                   <button
                     onClick={onRestartRace}
                     className="px-5 py-2.5 bg-[#1B202C] hover:bg-[#252c3b] border border-white/15 text-white text-xs font-semibold uppercase tracking-wide rounded-md cursor-pointer flex items-center gap-1.5"
@@ -1208,12 +1278,25 @@ export default function RaceHUD({
                     Restart Race
                   </button>
                 )}
-                <button
-                  onClick={isDnfModal ? handleDnfExitToPaddock : onExitToPaddock}
-                  className="px-6 py-2.5 bg-[#E10600] hover:bg-[#c50500] text-white text-xs font-semibold uppercase tracking-wide rounded-md cursor-pointer"
-                >
-                  Return to Paddock
-                </button>
+                {isMultiplayer && onReturnToMultiplayerRoom && (
+                  <button
+                    onClick={() => {
+                      if (isDnfModal) commitDnfResultOnce();
+                      onReturnToMultiplayerRoom();
+                    }}
+                    className="px-6 py-2.5 bg-[#E10600] hover:bg-[#c50500] text-white text-xs font-semibold uppercase tracking-wide rounded-md cursor-pointer"
+                  >
+                    Return to Room (Rematch / Track Pick)
+                  </button>
+                )}
+                {!isMultiplayer && (
+                  <button
+                    onClick={isDnfModal ? handleDnfExitToPaddock : onExitToPaddock}
+                    className="px-6 py-2.5 bg-[#E10600] hover:bg-[#c50500] text-white text-xs font-semibold uppercase tracking-wide rounded-md cursor-pointer"
+                  >
+                    Return to Paddock
+                  </button>
+                )}
               </div>
             </div>
           </div>

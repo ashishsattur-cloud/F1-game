@@ -1,18 +1,27 @@
 import { User } from 'firebase/auth';
 import {
+  collection,
   doc,
   getDoc,
+  limit,
+  onSnapshot,
+  query,
   serverTimestamp,
+  setDoc,
+  updateDoc,
+  where,
   writeBatch,
 } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from '../firebase';
 import {
   AssistSettings,
   CareerState,
+  CircuitId,
   CloudAccountMeta,
   DriverStandingEntry,
   PublicDriverProfile,
 } from '../types/game';
+import { RoomInviteDoc } from '../types/multiplayer';
 import { CIRCUIT_ORDER, TEAMS } from '../data/teamsAndCircuits';
 import {
   buildInitialStandings,
@@ -422,4 +431,99 @@ export async function lookupDriverByFriendCode(
     status: 'found',
     profile: profileSnap.data() as PublicDriverProfile,
   };
+}
+
+export async function sendRoomInviteToFriendCode(params: {
+  fromUid: string;
+  fromDriverName: string;
+  fromDriverCode: string;
+  fromFriendCode: string;
+  targetFriendCode: string;
+  roomCode: string;
+  circuitId: CircuitId;
+  laps: number;
+  fillWithAi: boolean;
+}): Promise<
+  | { ok: true; targetName: string; targetCode: string }
+  | { ok: false; message: string }
+> {
+  const lookup = await lookupDriverByFriendCode(params.targetFriendCode);
+  if (lookup.status !== 'found') {
+    return { ok: false, message: 'No driver found with that Friend ID.' };
+  }
+  if (lookup.profile.uid === params.fromUid) {
+    return { ok: false, message: 'Cannot invite your own account.' };
+  }
+
+  const cleanRoomCode = params.roomCode.trim().toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 6);
+  if (cleanRoomCode.length !== 6) {
+    return { ok: false, message: 'Invalid Room Code.' };
+  }
+
+  const inviteId = `inv_${cleanRoomCode}_${Date.now().toString(36)}`;
+  const path = `driverProfiles/${lookup.profile.uid}/invites/${inviteId}`;
+  try {
+    await setDoc(doc(db, 'driverProfiles', lookup.profile.uid, 'invites', inviteId), {
+      inviteId,
+      toUid: lookup.profile.uid,
+      fromUid: params.fromUid,
+      fromDriverName: clampString(params.fromDriverName, 32, 'Driver'),
+      fromDriverCode: sanitizeDriverCode(params.fromDriverCode),
+      fromFriendCode: params.fromFriendCode,
+      roomCode: cleanRoomCode,
+      circuitId: params.circuitId,
+      laps: Math.max(1, Math.min(10, Math.round(params.laps))),
+      fillWithAi: Boolean(params.fillWithAi),
+      status: 'pending',
+      createdAt: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, path);
+  }
+
+  return {
+    ok: true,
+    targetName: lookup.profile.driverName,
+    targetCode: lookup.profile.driverCode,
+  };
+}
+
+export function subscribeToPendingInvites(
+  uid: string,
+  onInvites: (invites: RoomInviteDoc[]) => void
+): () => void {
+  const q = query(
+    collection(db, 'driverProfiles', uid, 'invites'),
+    where('toUid', '==', uid),
+    limit(10)
+  );
+  return onSnapshot(
+    q,
+    (snap) => {
+      const list: RoomInviteDoc[] = [];
+      snap.forEach((docSnap) => {
+        const d = docSnap.data() as RoomInviteDoc;
+        if (d.status === 'pending') {
+          list.push(d);
+        }
+      });
+      onInvites(list);
+    },
+    (err) => {
+      console.warn('Invite listener warning:', err);
+    }
+  );
+}
+
+export async function respondToRoomInvite(
+  uid: string,
+  inviteId: string,
+  status: 'accepted' | 'declined'
+): Promise<void> {
+  const path = `driverProfiles/${uid}/invites/${inviteId}`;
+  try {
+    await updateDoc(doc(db, 'driverProfiles', uid, 'invites', inviteId), { status });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, path);
+  }
 }

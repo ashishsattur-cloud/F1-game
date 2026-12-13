@@ -7,7 +7,9 @@ import {
   CloudAccountMeta,
   RaceLaunchConfig,
   TelemetrySnapshot,
+  TireCompound,
 } from './types/game';
+import { RoomInviteDoc } from './types/multiplayer';
 import {
   applyRaceResultToCareer,
   createNewCareer,
@@ -18,9 +20,15 @@ import {
   saveAssists,
   saveCareer,
 } from './store/careerStore';
-import { hydrateUserAccountAndCareer, syncCareerToCloud } from './store/cloudCareer';
+import {
+  hydrateUserAccountAndCareer,
+  respondToRoomInvite,
+  subscribeToPendingInvites,
+  syncCareerToCloud,
+} from './store/cloudCareer';
+import { multiplayerClient } from './store/multiplayerClient';
 import LoginScreen from './components/LoginScreen';
-import PaddockHub from './components/PaddockHub';
+import PaddockHub, { HubTab } from './components/PaddockHub';
 import RaceHUD from './components/RaceHUD';
 
 export default function App() {
@@ -35,6 +43,8 @@ export default function App() {
   const [assists, setAssists] = useState<AssistSettings>(() => loadAssists());
   const [activeRace, setActiveRace] = useState<RaceLaunchConfig | null>(null);
   const [raceSessionKey, setRaceSessionKey] = useState(0);
+  const [pendingInvites, setPendingInvites] = useState<RoomInviteDoc[]>([]);
+  const [paddockTab, setPaddockTab] = useState<HubTab | undefined>(undefined);
   const [lastCareerPayout, setLastCareerPayout] = useState<{
     creditsEarned: number;
     pointsEarned: number;
@@ -62,8 +72,11 @@ export default function App() {
         setAccountMeta(null);
         setActiveRace(null);
         setLastCareerPayout(null);
+        setPendingInvites([]);
+        setPaddockTab(undefined);
         setHydratingAccount(false);
         setHydrationError(null);
+        multiplayerClient.disconnect();
         return;
       }
 
@@ -118,6 +131,64 @@ export default function App() {
     },
     []
   );
+
+  // Sync authenticated driver profile with the WebSocket multiplayer server
+  useEffect(() => {
+    if (!firebaseUser || !accountMeta) {
+      multiplayerClient.disconnect();
+      return;
+    }
+    multiplayerClient.updateIdentity(firebaseUser, {
+      driverName: career.driverName,
+      driverCode: career.driverCode,
+      driverNumber: career.driverNumber,
+      friendCode: accountMeta.friendCode,
+      teamId: career.teamId,
+    });
+  }, [
+    firebaseUser,
+    accountMeta,
+    career.driverName,
+    career.driverCode,
+    career.driverNumber,
+    career.teamId,
+  ]);
+
+  // Listen to live room invites addressed to this driver
+  useEffect(() => {
+    if (!accountMeta?.uid) {
+      setPendingInvites([]);
+      return;
+    }
+    return subscribeToPendingInvites(accountMeta.uid, setPendingInvites);
+  }, [accountMeta?.uid]);
+
+  // Launch 3D multiplayer race automatically when the room host starts the session
+  useEffect(() => {
+    return multiplayerClient.subscribe({
+      onRaceStart: (payload) => {
+        const myUid = accountMetaRef.current?.uid;
+        const myEntry = payload.gridOrder.find((g) => g.uid === myUid);
+        const launchCfg: RaceLaunchConfig = {
+          mode: 'multiplayer_race',
+          circuitId: payload.room.settings.circuitId,
+          teamId: myEntry?.teamId ?? careerRef.current.teamId,
+          laps: payload.room.settings.laps,
+          weatherPreset: payload.room.settings.weatherPreset,
+          startingCompound: myEntry?.startingCompound ?? 'medium',
+          gridStartPosition: myEntry?.gridSlot ?? 1,
+          driverName: myEntry?.name ?? careerRef.current.driverName,
+          driverCode: myEntry?.code ?? careerRef.current.driverCode,
+          driverNumber: myEntry?.number ?? careerRef.current.driverNumber,
+          multiplayer: payload,
+        };
+        setLastCareerPayout(null);
+        setRaceSessionKey((k) => k + 1);
+        setActiveRace(launchCfg);
+        void persistCloudSnapshot(careerRef.current, assistsRef.current, 'in_race');
+      },
+    });
+  }, [persistCloudSnapshot]);
 
   const handleUpdateCareer = (next: CareerState) => {
     setCareer(next);
@@ -181,8 +252,43 @@ export default function App() {
     }
   };
 
+  const handleAcceptInvite = (
+    invite: RoomInviteDoc,
+    startingCompound: TireCompound = 'medium'
+  ) => {
+    const meta = accountMetaRef.current;
+    if (!meta) return;
+    void respondToRoomInvite(meta.uid, invite.inviteId, 'accepted');
+    multiplayerClient.updatePlayer({
+      teamId: careerRef.current.teamId,
+      startingCompound,
+      driverName: careerRef.current.driverName,
+      driverCode: careerRef.current.driverCode,
+      driverNumber: careerRef.current.driverNumber,
+    });
+    multiplayerClient.joinRoom(invite.roomCode, startingCompound);
+    setPaddockTab('multiplayer');
+  };
+
+  const handleDeclineInvite = (invite: RoomInviteDoc) => {
+    const meta = accountMetaRef.current;
+    if (!meta) return;
+    void respondToRoomInvite(meta.uid, invite.inviteId, 'declined');
+  };
+
   const handleExitRace = () => {
     setActiveRace(null);
+    void persistCloudSnapshot(careerRef.current, assistsRef.current, 'in_paddock');
+  };
+
+  const handleReturnToMultiplayerRoom = () => {
+    const room = multiplayerClient.getRoom();
+    if (room && accountMetaRef.current && room.hostUid === accountMetaRef.current.uid) {
+      multiplayerClient.returnToLobby();
+    }
+    setPaddockTab('multiplayer');
+    setActiveRace(null);
+    void persistCloudSnapshot(careerRef.current, assistsRef.current, 'in_paddock');
   };
 
   const handleSignOut = async () => {
@@ -190,6 +296,9 @@ export default function App() {
       window.clearTimeout(assistsDebounceRef.current);
       assistsDebounceRef.current = null;
     }
+    multiplayerClient.disconnect();
+    setPendingInvites([]);
+    setPaddockTab(undefined);
     setActiveRace(null);
     setLastCareerPayout(null);
     await signOut(auth);
@@ -257,10 +366,12 @@ export default function App() {
         config={activeRace}
         upgrades={upgrades}
         assists={assists}
+        localUid={accountMeta.uid}
         onUpdateAssists={handleUpdateAssists}
         onRaceFinished={handleRaceFinished}
         onRestartRace={() => setRaceSessionKey((k) => k + 1)}
         onExitToPaddock={handleExitRace}
+        onReturnToMultiplayerRoom={handleReturnToMultiplayerRoom}
       />
     );
   }
@@ -272,6 +383,10 @@ export default function App() {
         assists={assists}
         accountMeta={accountMeta}
         cloudSyncStatus={cloudSyncStatus}
+        initialTab={paddockTab}
+        pendingInvites={pendingInvites}
+        onAcceptInvite={handleAcceptInvite}
+        onDeclineInvite={handleDeclineInvite}
         onUpdateAssists={handleUpdateAssists}
         onUpdateCareer={handleUpdateCareer}
         onResetCareer={handleResetCareer}
@@ -279,7 +394,9 @@ export default function App() {
         onSyncNow={() => void persistCloudSnapshot(career, assists, 'in_paddock')}
         onLaunchRace={(cfg) => {
           setLastCareerPayout(null);
+          setRaceSessionKey((k) => k + 1);
           setActiveRace(cfg);
+          void persistCloudSnapshot(career, assists, 'in_race');
         }}
       />
 

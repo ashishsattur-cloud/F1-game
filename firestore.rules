@@ -133,6 +133,38 @@ service cloud.firestore {
         && data.createdAt is timestamp;
     }
 
+    function isValidRoomInvite(data, targetUserId, inviteId) {
+      return data.keys().hasAll([
+          'inviteId', 'toUid', 'fromUid', 'fromDriverName', 'fromDriverCode',
+          'fromFriendCode', 'roomCode', 'circuitId', 'laps', 'fillWithAi',
+          'status', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'inviteId', 'toUid', 'fromUid', 'fromDriverName', 'fromDriverCode',
+          'fromFriendCode', 'roomCode', 'circuitId', 'laps', 'fillWithAi',
+          'status', 'createdAt'
+        ])
+        && data.inviteId is string && data.inviteId == inviteId
+        && data.inviteId.size() >= 1 && data.inviteId.size() <= 64
+        && data.inviteId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.toUid is string && data.toUid == targetUserId
+        && data.toUid.size() >= 1 && data.toUid.size() <= 128
+        && data.fromUid is string
+        && data.fromUid.size() >= 1 && data.fromUid.size() <= 128
+        && data.fromUid.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.fromDriverName is string && data.fromDriverName.size() >= 1 && data.fromDriverName.size() <= 32
+        && data.fromDriverCode is string && data.fromDriverCode.size() >= 1 && data.fromDriverCode.size() <= 3
+        && data.fromDriverCode.matches('^[A-Z0-9]{1,3}$')
+        && data.fromFriendCode is string && data.fromFriendCode.size() >= 8 && data.fromFriendCode.size() <= 16
+        && data.fromFriendCode.matches('^APEX-[A-Z0-9]{4,8}$')
+        && data.roomCode is string && data.roomCode.size() == 6 && data.roomCode.matches('^[A-Z0-9]{6}$')
+        && data.circuitId is string && data.circuitId.size() >= 1 && data.circuitId.size() <= 40
+        && data.laps is int && data.laps >= 1 && data.laps <= 10
+        && data.fillWithAi is bool
+        && data.status in ['pending', 'accepted', 'declined']
+        && data.createdAt is timestamp;
+    }
+
     // --- Collection Rules ---
 
     // Private User Account (PII isolated)
@@ -210,6 +242,34 @@ service cloud.firestore {
           'onlineStatus', 'updatedAt'
         ]);
       allow delete: if false;
+
+      // Live Room Invites sent to this driver (Zero PII, owner-only read/list/update/delete)
+      match /invites/{inviteId} {
+        allow get: if isOwner(userId) && isValidId(userId) && isValidId(inviteId);
+        allow list: if isOwner(userId)
+          && isValidId(userId)
+          && resource.data.toUid == request.auth.uid;
+        allow create: if isSignedIn()
+          && isValidId(userId)
+          && isValidId(inviteId)
+          && userId != request.auth.uid
+          && isValidRoomInvite(incoming(), userId, inviteId)
+          && incoming().fromUid == request.auth.uid
+          && incoming().status == 'pending'
+          && incoming().createdAt == request.time
+          && exists(/databases/$(database)/documents/driverProfiles/$(userId));
+        allow update: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(inviteId)
+          && isValidRoomInvite(incoming(), userId, inviteId)
+          && incoming().toUid == existing().toUid
+          && incoming().fromUid == existing().fromUid
+          && incoming().roomCode == existing().roomCode
+          && incoming().createdAt == existing().createdAt
+          && incoming().diff(existing()).affectedKeys().hasOnly(['status'])
+          && incoming().status in ['accepted', 'declined'];
+        allow delete: if isOwner(userId) && isValidId(userId) && isValidId(inviteId);
+      }
     }
 
     // Direct Friend ID Lookup (Zero PII, Zero Collection Listing)

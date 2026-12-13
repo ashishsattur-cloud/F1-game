@@ -1,13 +1,13 @@
 import * as THREE from 'three';
-import {
+import type {
   AssistSettings,
   DamageState,
   TeamSpecs,
   TireCompound,
   TireState,
-} from '../types/game';
-import { TIRE_COMPOUND_SPECS } from '../data/teamsAndCircuits';
-import { BuiltTrack, TrackSample } from './trackBuilder';
+} from '../types/game.ts';
+import { TIRE_COMPOUND_SPECS } from '../data/teamsAndCircuits.ts';
+import type { TrackSplineData } from './trackSpline.ts';
 
 export const GEAR_RATIOS = [3.25, 2.48, 1.96, 1.59, 1.32, 1.12, 0.97, 0.85]; // Gears 1..8
 export const MAX_RPM = 12600;
@@ -214,7 +214,7 @@ const _impactPos = new THREE.Vector3();
 export function stepVehiclePhysics(
   car: CarDynamicState,
   inputs: PhysicsInputs,
-  track: BuiltTrack,
+  track: TrackSplineData,
   team: TeamSpecs,
   upgrades: UpgradeMultipliers,
   assists: AssistSettings,

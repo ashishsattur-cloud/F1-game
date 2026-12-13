@@ -1,0 +1,237 @@
+import type {
+  CircuitId,
+  DamageState,
+  TireCompound,
+  WeatherPhase,
+  WeatherPreset,
+} from './game.ts';
+
+export interface MultiplayerRoomSettings {
+  circuitId: CircuitId;
+  laps: number;
+  weatherPreset: WeatherPreset;
+  fillWithAi: boolean;
+}
+
+export interface MultiplayerLobbyPlayer {
+  uid: string;
+  driverName: string;
+  driverCode: string;
+  driverNumber: number;
+  friendCode: string;
+  teamId: string;
+  startingCompound: TireCompound;
+  ready: boolean;
+  connected: boolean;
+  gridSlot: number;
+  isHost: boolean;
+}
+
+export interface MultiplayerStandingEntry {
+  id: string;
+  name: string;
+  code: string;
+  teamColor: string;
+  position: number;
+  lap: number;
+  progress: number;
+  gapSec: number;
+  bestLap: number | null;
+  isHuman: boolean;
+  uid?: string;
+  pitting: boolean;
+  pitStops: number;
+  retired: boolean;
+  dnfReason?: string | null;
+  finished: boolean;
+  finishTime: number | null;
+}
+
+export interface MultiplayerRoomState {
+  roomCode: string;
+  hostUid: string;
+  status: 'lobby' | 'countdown' | 'racing' | 'finished';
+  settings: MultiplayerRoomSettings;
+  players: MultiplayerLobbyPlayer[];
+  countdownLights: number;
+  weatherPhase: WeatherPhase;
+  raceElapsed: number;
+  fastestLapDriverId: string | null;
+  fastestLapDriverCode: string | null;
+  fastestLapTime: number | null;
+  results: MultiplayerStandingEntry[];
+}
+
+export interface MultiplayerCarNetState {
+  id: string;
+  uid?: string;
+  name: string;
+  code: string;
+  number: number;
+  teamId: string;
+  isHuman: boolean;
+  x: number;
+  y: number;
+  z: number;
+  vx: number;
+  vz: number;
+  heading: number;
+  steerAngle: number;
+  rpm: number;
+  gear: number;
+  drsActive: boolean;
+  ersActive: boolean;
+  compound: TireCompound;
+  lap: number;
+  totalProgress: number;
+  bestLapTime: number | null;
+  lastLapTime: number | null;
+  pitting: boolean;
+  pitStops: number;
+  retired: boolean;
+  dnfReason: string | null;
+  finished: boolean;
+  finishTime: number | null;
+  damage: DamageState;
+}
+
+export interface ClientTelemetryFrame {
+  x: number;
+  y: number;
+  z: number;
+  vx: number;
+  vz: number;
+  heading: number;
+  steerAngle: number;
+  rpm: number;
+  gear: number;
+  drsActive: boolean;
+  ersActive: boolean;
+  compound: TireCompound;
+  lap: number;
+  totalProgress: number;
+  bestLapTime: number | null;
+  lastLapTime: number | null;
+  pitting: boolean;
+  pitStops: number;
+  retired: boolean;
+  dnfReason: string | null;
+  finished: boolean;
+  finishTime: number | null;
+  damage: DamageState;
+}
+
+export interface MultiplayerImpulseEvent {
+  targetUid: string;
+  dvx: number;
+  dvz: number;
+  dAngVel: number;
+  dRoll: number;
+  impactMag: number;
+  localFront: number;
+  localSide: number;
+  posX: number;
+  posZ: number;
+}
+
+export interface MultiplayerGridEntry {
+  id: string;
+  uid?: string;
+  name: string;
+  code: string;
+  number: number;
+  teamId: string;
+  isHuman: boolean;
+  startingCompound: TireCompound;
+  gridSlot: number;
+}
+
+export interface MultiplayerRaceLaunchPayload {
+  room: MultiplayerRoomState;
+  gridOrder: MultiplayerGridEntry[];
+}
+
+export interface RoomInviteDoc {
+  inviteId: string;
+  toUid: string;
+  fromUid: string;
+  fromDriverName: string;
+  fromDriverCode: string;
+  fromFriendCode: string;
+  roomCode: string;
+  circuitId: CircuitId;
+  laps: number;
+  fillWithAi: boolean;
+  status: 'pending' | 'accepted' | 'declined';
+}
+
+export type MultiplayerClientMessage =
+  | {
+      type: 'auth';
+      token: string;
+      profile: {
+        driverName: string;
+        driverCode: string;
+        driverNumber: number;
+        friendCode: string;
+        teamId: string;
+      };
+    }
+  | {
+      type: 'room:create';
+      settings?: Partial<MultiplayerRoomSettings>;
+      startingCompound?: TireCompound;
+    }
+  | {
+      type: 'room:join';
+      roomCode: string;
+      startingCompound?: TireCompound;
+    }
+  | { type: 'room:leave' }
+  | { type: 'room:update_settings'; settings: Partial<MultiplayerRoomSettings> }
+  | {
+      type: 'room:update_player';
+      teamId?: string;
+      startingCompound?: TireCompound;
+      ready?: boolean;
+      driverName?: string;
+      driverCode?: string;
+      driverNumber?: number;
+    }
+  | { type: 'room:start' }
+  | { type: 'room:return_lobby' }
+  | { type: 'race:telemetry'; frame: ClientTelemetryFrame }
+  | { type: 'ping'; ts: number };
+
+export type MultiplayerServerMessage =
+  | { type: 'auth:ok'; uid: string }
+  | { type: 'auth:error'; message: string }
+  | { type: 'room:state'; room: MultiplayerRoomState }
+  | { type: 'room:error'; message: string }
+  | { type: 'room:left' }
+  | { type: 'race:start'; payload: MultiplayerRaceLaunchPayload }
+  | {
+      type: 'race:snapshot';
+      raceElapsed: number;
+      countdownLights: number;
+      phase: 'countdown' | 'racing' | 'finished';
+      weatherPhase: WeatherPhase;
+      nextWeatherPhase: WeatherPhase | null;
+      weatherCountdownSec: number;
+      trackWetness: number;
+      rainIntensity: number;
+      cars: MultiplayerCarNetState[];
+      standings: MultiplayerStandingEntry[];
+      fastestLapDriverId: string | null;
+      fastestLapDriverCode: string | null;
+      fastestLapTime: number | null;
+    }
+  | { type: 'race:collision'; event: MultiplayerImpulseEvent }
+  | {
+      type: 'race:finished';
+      results: MultiplayerStandingEntry[];
+      fastestLapDriverId: string | null;
+      fastestLapDriverCode: string | null;
+      fastestLapTime: number | null;
+    }
+  | { type: 'pong'; ts: number; serverTime: number };

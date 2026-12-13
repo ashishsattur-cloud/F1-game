@@ -1,4 +1,4 @@
-import { CircuitDefinition, CircuitId, TeamSpecs, TireCompound } from '../types/game';
+import type { CircuitDefinition, CircuitId, TeamSpecs, TireCompound } from '../types/game.ts';
 
 export const F1_POINTS_TABLE = [25, 18, 15, 12, 10, 8, 6, 4, 2, 1];
 

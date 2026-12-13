@@ -221,6 +221,80 @@
         }
       },
       "required": ["uid", "friendCode", "createdAt"]
+    },
+    "RoomInvite": {
+      "title": "RoomInvite",
+      "description": "Zero-PII multiplayer room invitation sent by Friend ID to another signed-in racer.",
+      "type": "object",
+      "properties": {
+        "inviteId": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "toUid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "fromUid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "fromDriverName": {
+          "type": "string",
+          "maxLength": 32
+        },
+        "fromDriverCode": {
+          "type": "string",
+          "maxLength": 3,
+          "pattern": "^[A-Z0-9]{1,3}$"
+        },
+        "fromFriendCode": {
+          "type": "string",
+          "maxLength": 16,
+          "pattern": "^APEX-[A-Z0-9]{4,8}$"
+        },
+        "roomCode": {
+          "type": "string",
+          "maxLength": 6,
+          "pattern": "^[A-Z0-9]{6}$"
+        },
+        "circuitId": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "laps": {
+          "type": "integer"
+        },
+        "fillWithAi": {
+          "type": "boolean"
+        },
+        "status": {
+          "type": "string",
+          "enum": ["pending", "accepted", "declined"],
+          "maxLength": 16
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "inviteId",
+        "toUid",
+        "fromUid",
+        "fromDriverName",
+        "fromDriverCode",
+        "fromFriendCode",
+        "roomCode",
+        "circuitId",
+        "laps",
+        "fillWithAi",
+        "status",
+        "createdAt"
+      ]
     }
   },
   "firestore": {
@@ -247,6 +321,12 @@
         "$ref": "#/entities/FriendCodeMap"
       },
       "description": "Direct lookup mapping from shareable Friend ID (APEX-XXXXXX) to user UID for multiplayer friend invites."
+    },
+    "/driverProfiles/{userId}/invites/{inviteId}": {
+      "schema": {
+        "$ref": "#/entities/RoomInvite"
+      },
+      "description": "Live multiplayer room invitations addressed to {userId}, readable and dismissible solely by the recipient."
     }
   }
 }

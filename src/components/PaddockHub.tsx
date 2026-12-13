@@ -11,9 +11,11 @@ import {
   Search,
   Trophy,
   UserCheck,
+  Users,
   Volume2,
   VolumeX,
   Wrench,
+  X,
 } from 'lucide-react';
 import {
   AssistSettings,
@@ -26,6 +28,7 @@ import {
   TireCompound,
   WeatherPreset,
 } from '../types/game';
+import { MultiplayerRoomState, RoomInviteDoc } from '../types/multiplayer';
 import {
   CIRCUIT_ORDER,
   CIRCUITS,
@@ -41,20 +44,26 @@ import {
   updateDriverProfile,
 } from '../store/careerStore';
 import { lookupDriverByFriendCode } from '../store/cloudCareer';
+import { multiplayerClient } from '../store/multiplayerClient';
 import {
   listPhysicalGamepads,
   readGamepadSource,
   selectActiveGamepad,
 } from '../engine/input';
 import GarageViewport from './GarageViewport';
+import MultiplayerLobbyPanel from './MultiplayerLobbyPanel';
 
-type HubTab = 'quick_gp' | 'career' | 'standings' | 'controls' | 'profile';
+export type HubTab = 'quick_gp' | 'career' | 'multiplayer' | 'standings' | 'profile';
 
 interface PaddockHubProps {
   career: CareerState;
   assists: AssistSettings;
   accountMeta: CloudAccountMeta;
   cloudSyncStatus: 'synced' | 'saving' | 'error';
+  initialTab?: HubTab;
+  pendingInvites: RoomInviteDoc[];
+  onAcceptInvite: (invite: RoomInviteDoc, startingCompound?: TireCompound) => void;
+  onDeclineInvite: (invite: RoomInviteDoc) => void;
   onUpdateAssists: (next: AssistSettings) => void;
   onUpdateCareer: (next: CareerState) => void;
   onResetCareer: () => void;
@@ -105,6 +114,10 @@ export default function PaddockHub({
   assists,
   accountMeta,
   cloudSyncStatus,
+  initialTab,
+  pendingInvites,
+  onAcceptInvite,
+  onDeclineInvite,
   onUpdateAssists,
   onUpdateCareer,
   onResetCareer,
@@ -112,8 +125,26 @@ export default function PaddockHub({
   onSyncNow,
   onLaunchRace,
 }: PaddockHubProps) {
-  const [activeTab, setActiveTab] = useState<HubTab>('quick_gp');
+  const [activeTab, setActiveTab] = useState<HubTab>(initialTab ?? 'quick_gp');
+  const [profileSubTab, setProfileSubTab] = useState<'account' | 'controls'>('account');
   const [inspectCarOnly, setInspectCarOnly] = useState(false);
+  const [mpRoom, setMpRoom] = useState<MultiplayerRoomState | null>(() => multiplayerClient.getRoom());
+  const [mpPreview, setMpPreview] = useState<{ teamId: string; compound: TireCompound }>({
+    teamId: career.teamId,
+    compound: 'medium',
+  });
+
+  useEffect(() => {
+    if (initialTab) {
+      setActiveTab(initialTab);
+    }
+  }, [initialTab]);
+
+  useEffect(() => {
+    return multiplayerClient.subscribe({
+      onRoomState: (room) => setMpRoom(room),
+    });
+  }, []);
 
   // Friend ID Copy & Multiplayer Lookup Preview
   const [copiedFriendCode, setCopiedFriendCode] = useState(false);
@@ -322,8 +353,18 @@ export default function PaddockHub({
     };
   }, []);
 
-  const showcaseTeamId = activeTab === 'quick_gp' ? quickTeamId : career.teamId;
-  const showcaseCompound = activeTab === 'quick_gp' ? quickCompound : careerCompound;
+  const showcaseTeamId =
+    activeTab === 'quick_gp'
+      ? quickTeamId
+      : activeTab === 'multiplayer'
+        ? mpPreview.teamId
+        : career.teamId;
+  const showcaseCompound =
+    activeTab === 'quick_gp'
+      ? quickCompound
+      : activeTab === 'multiplayer'
+        ? mpPreview.compound
+        : careerCompound;
 
   const careerCircuitId = CIRCUIT_ORDER[career.roundIndex % CIRCUIT_ORDER.length];
   const careerCircuit = CIRCUITS[careerCircuitId];
@@ -338,7 +379,25 @@ export default function PaddockHub({
     return map;
   }, []);
 
+  const mpIsHost = mpRoom ? mpRoom.hostUid === accountMeta.uid : false;
+  const mpMe = mpRoom?.players.find((p) => p.uid === accountMeta.uid) ?? null;
+
   const handlePrimaryLaunch = () => {
+    if (activeTab === 'multiplayer') {
+      if (mpRoom) {
+        if (mpIsHost) {
+          multiplayerClient.startRace();
+        } else {
+          multiplayerClient.updatePlayer({ ready: !(mpMe?.ready ?? false) });
+        }
+      } else {
+        multiplayerClient.createRoom(
+          { circuitId: quickCircuit, laps: quickLaps, weatherPreset: quickWeather, fillWithAi: true },
+          quickCompound
+        );
+      }
+      return;
+    }
     if (activeTab === 'career' || activeTab === 'standings') {
       onLaunchRace({
         mode: 'career_race',
@@ -428,8 +487,16 @@ export default function PaddockHub({
           {[
             { id: 'quick_gp', label: 'Quick Grand Prix' },
             { id: 'career', label: 'Championship' },
+            {
+              id: 'multiplayer',
+              label:
+                pendingInvites.length > 0
+                  ? `Multiplayer (${pendingInvites.length})`
+                  : mpRoom
+                    ? `Multiplayer · ${mpRoom.roomCode}`
+                    : 'Multiplayer',
+            },
             { id: 'standings', label: 'Standings' },
-            { id: 'controls', label: 'Controls & Assists' },
             { id: 'profile', label: 'Driver Profile' },
           ].map((tab) => (
             <button
@@ -455,15 +522,34 @@ export default function PaddockHub({
             onClick={handlePrimaryLaunch}
             className="px-5 py-2 text-xs font-semibold tracking-wide uppercase bg-[#E10600] hover:bg-[#c50500] text-white rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
           >
-            {activeTab === 'career' || activeTab === 'standings'
-              ? `Start Round ${career.roundIndex + 1}`
-              : 'Launch Grand Prix'}
+            {activeTab === 'multiplayer'
+              ? mpRoom
+                ? mpIsHost
+                  ? 'Start Online Race'
+                  : mpMe?.ready
+                    ? 'Cancel Ready'
+                    : 'Mark Ready'
+                : 'Host Private Room'
+              : activeTab === 'career' || activeTab === 'standings'
+                ? `Start Round ${career.roundIndex + 1}`
+                : 'Launch Grand Prix'}
           </button>
         </div>
       </header>
 
-      {/* Showroom Toggle Button (Bottom-Right when inspecting, or top-right corner below header) */}
+      {/* Showroom Toggle & Controls Shortcut (Top-right corner below header) */}
       <div className="absolute top-20 right-6 z-20 flex items-center gap-2">
+        <button
+          onClick={() => {
+            setInspectCarOnly(false);
+            setActiveTab('profile');
+            setProfileSubTab('controls');
+          }}
+          className="px-3 py-1.5 text-xs font-medium bg-[#131720]/95 border border-white/15 rounded-md text-slate-200 hover:text-white hover:border-white/30 transition-colors cursor-pointer whitespace-nowrap flex items-center gap-1.5"
+        >
+          <Gamepad2 className="w-3.5 h-3.5 text-cyan-400" />
+          Controls &amp; Assists
+        </button>
         <button
           onClick={() => setInspectCarOnly((v) => !v)}
           className="px-3 py-1.5 text-xs font-medium bg-[#131720]/95 border border-white/15 rounded-md text-slate-200 hover:text-white hover:border-white/30 transition-colors cursor-pointer whitespace-nowrap"
@@ -471,6 +557,40 @@ export default function PaddockHub({
           {inspectCarOnly ? 'Show Paddock Menu' : 'Hide Menu · Inspect Car'}
         </button>
       </div>
+
+      {/* Live Incoming Friend Invite Toast when browsing other tabs */}
+      {!inspectCarOnly && pendingInvites.length > 0 && activeTab !== 'multiplayer' && (
+        <div className="absolute top-20 left-6 z-20 max-w-md bg-[#131720]/95 border border-cyan-500/45 rounded-lg px-4 py-2.5 shadow-xl flex items-center justify-between gap-4 text-xs">
+          <div className="min-w-0">
+            <div className="font-semibold text-white truncate flex items-center gap-1.5">
+              <Users className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
+              Invite from {pendingInvites[0].fromDriverName} ({pendingInvites[0].fromDriverCode})
+            </div>
+            <div className="text-[11px] text-slate-300 font-mono truncate mt-0.5">
+              {CIRCUITS[pendingInvites[0].circuitId]?.name ?? pendingInvites[0].circuitId} ·{' '}
+              {pendingInvites[0].laps}L · Room {pendingInvites[0].roomCode}
+            </div>
+          </div>
+          <div className="flex items-center gap-1.5 shrink-0">
+            <button
+              onClick={() => {
+                onAcceptInvite(pendingInvites[0], quickCompound);
+                setActiveTab('multiplayer');
+              }}
+              className="px-3 py-1.5 rounded bg-[#E10600] hover:bg-[#c50500] text-white font-semibold cursor-pointer"
+            >
+              Join
+            </button>
+            <button
+              onClick={() => onDeclineInvite(pendingInvites[0])}
+              className="p-1.5 rounded bg-[#1B202C] hover:bg-[#252c3b] text-slate-300 cursor-pointer"
+              title="Decline Invite"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Main Content Dock (Anchored bottom so upper/center 3D car stays framed) */}
       {!inspectCarOnly && (
@@ -1046,7 +1166,25 @@ export default function PaddockHub({
               </div>
             )}
 
-            {/* TAB 3: CHAMPIONSHIP STANDINGS */}
+            {/* TAB 3: ONLINE MULTIPLAYER */}
+            {activeTab === 'multiplayer' && (
+              <MultiplayerLobbyPanel
+                career={career}
+                accountMeta={accountMeta}
+                pendingInvites={pendingInvites}
+                onAcceptInvite={onAcceptInvite}
+                onDeclineInvite={onDeclineInvite}
+                onPreviewSetup={(teamId, compound) =>
+                  setMpPreview((prev) =>
+                    prev.teamId === teamId && prev.compound === compound
+                      ? prev
+                      : { teamId, compound }
+                  )
+                }
+              />
+            )}
+
+            {/* TAB 4: CHAMPIONSHIP STANDINGS */}
             {activeTab === 'standings' && (
               <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
                 <div className="lg:col-span-7">
@@ -1217,8 +1355,39 @@ export default function PaddockHub({
               </div>
             )}
 
-            {/* TAB 4: CONTROLS & ASSISTS */}
-            {activeTab === 'controls' && (
+            {/* TAB 5: DRIVER PROFILE, CLOUD ACCOUNT & CONTROLS */}
+            {activeTab === 'profile' && (
+              <div className="space-y-4">
+                <div className="flex items-center justify-between border-b border-white/10 pb-3">
+                  <div className="flex items-center gap-2">
+                    <button
+                      onClick={() => setProfileSubTab('account')}
+                      className={`px-3.5 py-1.5 rounded-md text-xs font-semibold transition-colors cursor-pointer ${
+                        profileSubTab === 'account'
+                          ? 'bg-[#E10600] text-white'
+                          : 'bg-[#0B0D11] text-slate-400 hover:text-white border border-white/10'
+                      }`}
+                    >
+                      Account &amp; Friend Lookup
+                    </button>
+                    <button
+                      onClick={() => setProfileSubTab('controls')}
+                      className={`px-3.5 py-1.5 rounded-md text-xs font-semibold transition-colors cursor-pointer flex items-center gap-1.5 ${
+                        profileSubTab === 'controls'
+                          ? 'bg-[#E10600] text-white'
+                          : 'bg-[#0B0D11] text-slate-400 hover:text-white border border-white/10'
+                      }`}
+                    >
+                      <Gamepad2 className="w-3.5 h-3.5" />
+                      Controls &amp; Assists
+                    </button>
+                  </div>
+                  <span className="text-xs font-mono text-slate-400 hidden sm:inline">
+                    {accountMeta.friendCode}
+                  </span>
+                </div>
+
+                {profileSubTab === 'controls' && (
               <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
                 <div className="lg:col-span-6 space-y-4">
                   <h2 className="font-display text-lg font-bold text-white flex items-center gap-2">
@@ -1619,10 +1788,9 @@ export default function PaddockHub({
                   </div>
                 </div>
               </div>
-            )}
+                )}
 
-            {/* TAB 5: DRIVER PROFILE, CLOUD ACCOUNT & MULTIPLAYER FRIEND CARD */}
-            {activeTab === 'profile' && (
+                {profileSubTab === 'account' && (
               <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
                 {/* Account & Cloud Sync Panel */}
                 <div className="lg:col-span-6 space-y-4">
@@ -1839,6 +2007,8 @@ export default function PaddockHub({
                     </div>
                   )}
                 </div>
+              </div>
+                )}
               </div>
             )}
           </div>
