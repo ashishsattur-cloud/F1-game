@@ -26,6 +26,8 @@ export interface F1CarRig {
   setTireCompound: (compound: TireCompound) => void;
   applyDamageVisuals: (damage: DamageState, timeSec: number) => void;
   setDrsOpen: (open: boolean, dt: number) => void;
+  setBrakeGlow: (heat01: number) => void;
+  setPitServiceState: (activeStop: boolean, progress01: number, dt: number) => void;
   setSteerAndSpin: (steerAngle: number, spinDelta: number, suspensionRoll: number, suspensionPitch: number) => void;
   dispose: () => void;
 }
@@ -135,6 +137,24 @@ export function buildF1CarModel(
       emissive: new THREE.Color(0x06b6d4),
       emissiveIntensity: 1.4,
       roughness: 0.2,
+    })
+  );
+
+  const brakeRotorMat = trackMat(
+    new THREE.MeshStandardMaterial({
+      color: 0x252830,
+      emissive: new THREE.Color(0xff3300),
+      emissiveIntensity: 0,
+      metalness: 0.45,
+      roughness: 0.55,
+    })
+  );
+
+  const caliperMat = trackMat(
+    new THREE.MeshStandardMaterial({
+      color: 0x64748b,
+      metalness: 0.85,
+      roughness: 0.28,
     })
   );
 
@@ -368,7 +388,7 @@ export function buildF1CarModel(
   const frontWingRight = buildWingHalf(1);
   chassisBodyAnchor.add(frontWingLeft, frontWingRight);
 
-  // 8. Rear Wing Assembly with animated DRS upper plane
+  // 8. Rear Wing Assembly with articulated trailing-edge DRS hinge & central actuator pod
   const rearWingGroup = new THREE.Group();
   rearWingGroup.position.set(0, 0.65, 2.04);
 
@@ -381,11 +401,19 @@ export function buildF1CarModel(
   mainRearPlane.castShadow = true;
   rearWingGroup.add(mainRearPlane);
 
-  const drsFlap = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(1.16, 0.032, 0.18)), paintAccent);
-  drsFlap.position.set(0, 0.16, 0.07);
-  drsFlap.rotation.x = 0.28;
+  const drsActuatorPod = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.08, 0.085, 0.22)), carbonMat);
+  drsActuatorPod.position.set(0, 0.125, 0.02);
+  rearWingGroup.add(drsActuatorPod);
+
+  const drsPivot = new THREE.Group();
+  drsPivot.position.set(0, 0.19, 0.14);
+  drsPivot.rotation.x = 0.26;
+
+  const drsFlap = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(1.16, 0.032, 0.19)), paintAccent);
+  drsFlap.position.set(0, -0.025, -0.075);
   drsFlap.castShadow = true;
-  rearWingGroup.add(drsFlap);
+  drsPivot.add(drsFlap);
+  rearWingGroup.add(drsPivot);
 
   [-0.6, 0.6].forEach((x) => {
     const rwEnd = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.035, 0.56, 0.42)), paintSecondary);
@@ -406,16 +434,39 @@ export function buildF1CarModel(
   rainLight.position.set(0, 0.24, 2.15);
   chassisBodyAnchor.add(rainLight);
 
-  // 10. Articulated Wheels, Suspension Arms & Pirelli Compound Sidewalls
+  // 10. Articulated Wheels, Suspension Arms, Carbon Brake Rotors & Pirelli Compound Sidewalls
   const tireSidewallMeshes: THREE.Mesh[] = [];
   const createWheel = (x: number, z: number, width: number, radius: number) => {
-    // Fixed suspension wishbone arm anchored between chassis tub and wheel hub (never rotates with steering)
+    // Fixed suspension wishbone arm anchored between chassis tub and wheel hub
     const arm = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(Math.abs(x) * 0.62, 0.035, 0.08)), carbonMat);
     arm.position.set(x - Math.sign(x) * Math.abs(x) * 0.35, radius, z);
     root.add(arm);
 
     const pivot = new THREE.Group();
     pivot.position.set(x, radius, z);
+
+    // Hub spindle + glowing carbon brake rotor + caliper (visible even when wheels detach during pit stop!)
+    const hubSpindle = new THREE.Mesh(
+      trackGeo(new THREE.CylinderGeometry(0.052, 0.052, width * 0.72, 12)),
+      metalMat
+    );
+    hubSpindle.rotation.z = Math.PI / 2;
+    pivot.add(hubSpindle);
+
+    const brakeRotor = new THREE.Mesh(
+      trackGeo(new THREE.CylinderGeometry(radius * 0.62, radius * 0.62, 0.048, 20)),
+      brakeRotorMat
+    );
+    brakeRotor.rotation.z = Math.PI / 2;
+    brakeRotor.position.x = -Math.sign(x) * 0.025;
+    pivot.add(brakeRotor);
+
+    const caliper = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(0.085, radius * 0.42, radius * 0.32)),
+      caliperMat
+    );
+    caliper.position.set(-Math.sign(x) * 0.025, 0.02, radius * 0.42);
+    pivot.add(caliper);
 
     const spin = new THREE.Group();
     pivot.add(spin);
@@ -449,7 +500,7 @@ export function buildF1CarModel(
     tireSidewallMeshes.push(sideInner);
 
     root.add(pivot);
-    return { pivot, spin };
+    return { pivot, spin, arm, baseY: radius };
   };
 
   const fl = createWheel(-0.92, -1.68, 0.34, 0.33);
@@ -457,7 +508,8 @@ export function buildF1CarModel(
   const rl = createWheel(-0.94, 1.56, 0.42, 0.35);
   const rr = createWheel(0.94, 1.56, 0.42, 0.35);
 
-  let currentDrsAngle = 0.28;
+  let currentDrsAngle = 0.26;
+  let currentJackLift = 0;
 
   return {
     root,
@@ -530,9 +582,50 @@ export function buildF1CarModel(
       }
     },
     setDrsOpen: (open: boolean, dt: number) => {
-      const targetAngle = open ? -0.35 : 0.28;
-      currentDrsAngle = THREE.MathUtils.damp(currentDrsAngle, targetAngle, 14, dt);
-      drsFlap.rotation.x = currentDrsAngle;
+      const targetAngle = open ? -0.34 : 0.26;
+      currentDrsAngle = THREE.MathUtils.damp(currentDrsAngle, targetAngle, 15, dt);
+      drsPivot.rotation.x = currentDrsAngle;
+    },
+    setBrakeGlow: (heat01: number) => {
+      const h = THREE.MathUtils.clamp(heat01, 0, 1);
+      brakeRotorMat.color.setRGB(
+        0.14 + h * 0.86,
+        0.16 + Math.max(0, h - 0.15) * 0.32,
+        0.19 - h * 0.15
+      );
+      brakeRotorMat.emissive.setRGB(
+        h,
+        Math.max(0, (h - 0.3) * 0.68),
+        Math.max(0, (h - 0.78) * 0.32)
+      );
+      brakeRotorMat.emissiveIntensity = h > 0.07 ? h * h * 3.4 : 0;
+    },
+    setPitServiceState: (activeStop: boolean, progress01: number, dt: number) => {
+      let targetLift = 0;
+      if (activeStop) {
+        if (progress01 < 0.12) targetLift = 0;
+        else if (progress01 < 0.22) targetLift = (progress01 - 0.12) / 0.1;
+        else if (progress01 <= 0.76) targetLift = 1;
+        else if (progress01 < 0.85) targetLift = Math.max(0, 1 - (progress01 - 0.76) / 0.09);
+        else targetLift = 0;
+      }
+      currentJackLift = THREE.MathUtils.damp(currentJackLift, targetLift, 16, dt);
+      const liftY = currentJackLift * 0.18;
+      chassisGroup.position.y = 0.28 + liftY;
+      fl.pivot.position.y = fl.baseY + liftY;
+      fr.pivot.position.y = fr.baseY + liftY;
+      rl.pivot.position.y = rl.baseY + liftY;
+      rr.pivot.position.y = rr.baseY + liftY;
+      fl.arm.position.y = fl.baseY + liftY * 0.9;
+      fr.arm.position.y = fr.baseY + liftY * 0.9;
+      rl.arm.position.y = rl.baseY + liftY * 0.9;
+      rr.arm.position.y = rr.baseY + liftY * 0.9;
+
+      const wheelsDetached = activeStop && progress01 >= 0.3 && progress01 < 0.6;
+      fl.spin.visible = !wheelsDetached;
+      fr.spin.visible = !wheelsDetached;
+      rl.spin.visible = !wheelsDetached;
+      rr.spin.visible = !wheelsDetached;
     },
     setSteerAndSpin: (
       steerAngle: number,

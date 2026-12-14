@@ -165,6 +165,24 @@ export interface RoomInviteDoc {
   status: 'pending' | 'accepted' | 'declined';
 }
 
+export interface FriendSnapshot {
+  uid: string;
+  driverName: string;
+  driverCode: string;
+  driverNumber: number;
+  friendCode: string;
+  teamId: string;
+}
+
+export interface FriendshipDoc {
+  pairId: string;
+  memberUids: [string, string];
+  fromUid: string;
+  toUid: string;
+  status: 'pending' | 'accepted';
+  profiles: Record<string, FriendSnapshot>;
+}
+
 export type MultiplayerClientMessage =
   | {
       type: 'auth';

@@ -296,6 +296,57 @@
         "createdAt"
       ]
     },
+    "Friendship": {
+      "title": "Friendship",
+      "description": "Mutual zero-PII friendship and pending friend request record keyed deterministically by sorted member UIDs.",
+      "type": "object",
+      "properties": {
+        "pairId": {
+          "type": "string",
+          "maxLength": 258,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "memberUids": {
+          "type": "array"
+        },
+        "fromUid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "toUid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "status": {
+          "type": "string",
+          "enum": ["pending", "accepted"],
+          "maxLength": 16
+        },
+        "profiles": {
+          "type": "object"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "pairId",
+        "memberUids",
+        "fromUid",
+        "toUid",
+        "status",
+        "profiles",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
     "MultiplayerRoomDoc": {
       "title": "MultiplayerRoomDoc",
       "description": "Authoritative cloud multiplayer room configuration, grid order, weather, countdown, and final classification.",
@@ -601,6 +652,12 @@
         "$ref": "#/entities/RoomInvite"
       },
       "description": "Live multiplayer room invitations addressed to {userId}, readable and dismissible solely by the recipient."
+    },
+    "/friendships/{pairId}": {
+      "schema": {
+        "$ref": "#/entities/Friendship"
+      },
+      "description": "Mutual friend requests and accepted friendships keyed by sorted UID pair, readable and deletable solely by the two members and acceptable solely by the recipient."
     },
     "/multiplayerRooms/{roomCode}": {
       "schema": {

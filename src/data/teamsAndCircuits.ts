@@ -274,35 +274,35 @@ export const CIRCUITS: Record<CircuitId, CircuitDefinition> = {
     barrierStyle: 'airfield_runoff',
     targetLapTimeSec: 65.5,
     drsZones: [
-      { startT: 0.25, endT: 0.39 },
-      { startT: 0.65, endT: 0.79 },
+      { startT: 0.25, endT: 0.37 },
+      { startT: 0.65, endT: 0.78 },
     ],
     pitLaneRange: { entryT: 0.89, boxT: 0.97, exitT: 0.06, side: -1 },
     curbRanges: [
-      { startT: 0.07, endT: 0.14, side: 'both' },
-      { startT: 0.4, endT: 0.48, side: 'left' },
+      { startT: 0.07, endT: 0.16, side: 'both' },
+      { startT: 0.37, endT: 0.47, side: 'both' },
       { startT: 0.51, endT: 0.64, side: 'both' },
-      { startT: 0.8, endT: 0.9, side: 'both' },
+      { startT: 0.79, endT: 0.89, side: 'both' },
     ],
     points: [
-      { x: 0, y: 0.3, z: 20 }, // Hamilton straight
-      { x: 0, y: 0.4, z: -175 }, // Abbey fast right
-      { x: 75, y: 0.8, z: -245 }, // Farm curve
-      { x: 155, y: 1.0, z: -205 }, // Village right
-      { x: 135, y: 1.0, z: -135 }, // The Loop hairpin
-      { x: 215, y: 0.6, z: -60 }, // Wellington Straight
-      { x: 350, y: 0.6, z: 35 }, // Brooklands braking
-      { x: 385, y: 0.6, z: 125 }, // Luffield sweeping right
-      { x: 310, y: 0.5, z: 170 }, // Woodcote
-      { x: 340, y: 0.8, z: 265 }, // Copse fast right
-      { x: 435, y: 1.4, z: 300 }, // Maggotts entry
-      { x: 475, y: 1.2, z: 245 }, // Becketts left-right
-      { x: 525, y: 0.8, z: 265 }, // Chapel curve
-      { x: 535, y: 0.6, z: 125 }, // Hangar Straight
-      { x: 495, y: 0.5, z: -30 }, // Stowe fast right
-      { x: 365, y: 0.4, z: -95 }, // Vale
-      { x: 245, y: 0.4, z: -15 }, // Club corner entry
-      { x: 95, y: 0.3, z: 95 }, // Club exit onto straight
+      { x: 0, y: 0.3, z: 40 }, // Hamilton straight
+      { x: 0, y: 0.4, z: -160 }, // Abbey fast right
+      { x: 62, y: 0.8, z: -245 }, // Farm curve
+      { x: 145, y: 1.0, z: -245 }, // Village right
+      { x: 120, y: 1.0, z: -165 }, // The Loop hairpin
+      { x: 225, y: 0.7, z: -145 }, // Wellington Straight
+      { x: 355, y: 0.7, z: -165 }, // Brooklands braking
+      { x: 415, y: 0.7, z: -95 }, // Luffield sweeping right
+      { x: 350, y: 0.6, z: -35 }, // Woodcote
+      { x: 425, y: 0.9, z: 65 }, // Copse fast right
+      { x: 495, y: 1.4, z: 30 }, // Maggotts entry
+      { x: 535, y: 1.2, z: 105 }, // Becketts left-right
+      { x: 580, y: 0.8, z: 165 }, // Chapel curve
+      { x: 490, y: 0.6, z: 265 }, // Hangar Straight
+      { x: 385, y: 0.5, z: 325 }, // Stowe fast right
+      { x: 245, y: 0.4, z: 285 }, // Vale
+      { x: 155, y: 0.4, z: 195 }, // Club corner entry
+      { x: 55, y: 0.3, z: 130 }, // Club exit onto straight
     ],
   },
 

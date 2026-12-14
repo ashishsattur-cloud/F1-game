@@ -6,6 +6,7 @@ import type {
   DamageState,
   RaceLaunchConfig,
   RadioTransmission,
+  SectorStatus,
   TeamSpecs,
   TelemetrySnapshot,
   TireCompound,
@@ -66,7 +67,17 @@ interface RacerAgent {
   pitStops: number;
   pitStage: 'none' | 'entry' | 'box' | 'exit';
   pitBoxTimer: number;
+  pitTotalBoxDuration: number;
+  pitInitialCompound: TireCompound;
+  pitTargetCompound: TireCompound;
+  pitMountedInBox: boolean;
   aiPitTargetLap: number;
+  lastSpeedMs: number;
+  sectorStartTimes: [number | null, number | null, number | null];
+  sectorTimes: [number | null, number | null, number | null];
+  bestSectorTimes: [number | null, number | null, number | null];
+  sectorStates: [SectorStatus, SectorStatus, SectorStatus];
+  lastSectorIdx: 0 | 1 | 2;
   targetPos?: THREE.Vector3;
   targetVel?: THREE.Vector3;
   targetHeading?: number;
@@ -169,6 +180,12 @@ export class RaceEngine {
   private sprayPositions!: Float32Array;
   private sprayVelocities: Float32Array = new Float32Array(240 * 3);
   private sprayCursor = 0;
+  private sparkPoints!: THREE.Points;
+  private sparkPositions!: Float32Array;
+  private sparkVelocities: Float32Array = new Float32Array(220 * 3);
+  private sparkCursor = 0;
+  private sparkTexture?: THREE.CanvasTexture;
+  private resizeObserver?: ResizeObserver;
   private debrisPool: DebrisParticle[] = [];
   private debrisGroup = new THREE.Group();
 
@@ -199,10 +216,12 @@ export class RaceEngine {
   private pendingEngineerReplyTimer = 0;
   private pendingEngineerReplyText = '';
 
-  // Fastest lap tracking across all drivers
+  // Fastest lap & sector tracking across all drivers
   private fastestLapDriverId: string | null = null;
   private fastestLapDriverCode: string | null = null;
   private fastestLapTime: number | null = null;
+  private sessionBestSectors: [number | null, number | null, number | null] = [null, null, null];
+  private sessionBestSectorOwners: [string | null, string | null, string | null] = [null, null, null];
 
   // Online Multiplayer Sync State
   private isMultiplayer = false;
@@ -314,6 +333,10 @@ export class RaceEngine {
 
     this.inputManager.attach();
     window.addEventListener('resize', this.handleResize);
+    if (typeof ResizeObserver !== 'undefined') {
+      this.resizeObserver = new ResizeObserver(() => this.handleResize());
+      this.resizeObserver.observe(this.container);
+    }
     window.addEventListener('pointerdown', this.unlockAudio);
     window.addEventListener('keydown', this.unlockAudio);
 
@@ -376,7 +399,7 @@ export class RaceEngine {
     this.rainPoints.frustumCulled = false;
     this.scene.add(this.rainPoints);
 
-    // Tire spray & sparks points
+    // Tire spray points (rain / smoke)
     const sprayCount = 240;
     this.sprayPositions = new Float32Array(sprayCount * 3);
     for (let i = 0; i < sprayCount * 3; i++) this.sprayPositions[i] = -9999;
@@ -392,6 +415,39 @@ export class RaceEngine {
     this.sprayPoints = new THREE.Points(sprayGeo, sprayMat);
     this.sprayPoints.frustumCulled = false;
     this.scene.add(this.sprayPoints);
+
+    // Dedicated Titanium Skid-Plank Sparks (additive hot amber-orange glow)
+    const sparkCanvas = document.createElement('canvas');
+    sparkCanvas.width = 64;
+    sparkCanvas.height = 64;
+    const sCtx = sparkCanvas.getContext('2d')!;
+    const sGrad = sCtx.createRadialGradient(32, 32, 2, 32, 32, 30);
+    sGrad.addColorStop(0, 'rgba(255,255,240,1)');
+    sGrad.addColorStop(0.3, 'rgba(255,195,40,0.95)');
+    sGrad.addColorStop(0.7, 'rgba(255,95,0,0.45)');
+    sGrad.addColorStop(1, 'rgba(255,60,0,0)');
+    sCtx.fillStyle = sGrad;
+    sCtx.fillRect(0, 0, 64, 64);
+    this.sparkTexture = new THREE.CanvasTexture(sparkCanvas);
+    this.sparkTexture.colorSpace = THREE.SRGBColorSpace;
+
+    const sparkCount = 220;
+    this.sparkPositions = new Float32Array(sparkCount * 3);
+    for (let i = 0; i < sparkCount * 3; i++) this.sparkPositions[i] = -9999;
+    const sparkGeo = new THREE.BufferGeometry();
+    sparkGeo.setAttribute('position', new THREE.BufferAttribute(this.sparkPositions, 3));
+    const sparkMat = new THREE.PointsMaterial({
+      map: this.sparkTexture,
+      color: 0xffc857,
+      size: 0.36,
+      transparent: true,
+      opacity: 0.96,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+    });
+    this.sparkPoints = new THREE.Points(sparkGeo, sparkMat);
+    this.sparkPoints.frustumCulled = false;
+    this.scene.add(this.sparkPoints);
   }
 
   private buildDriverTagSprite(code: string, num: number, accentColor: string): THREE.Sprite {
@@ -596,7 +652,17 @@ export class RaceEngine {
         pitStops: 0,
         pitStage: 'none',
         pitBoxTimer: 0,
+        pitTotalBoxDuration: 2.5,
+        pitInitialCompound: compound,
+        pitTargetCompound: compound,
+        pitMountedInBox: false,
         aiPitTargetLap: targetPitLap,
+        lastSpeedMs: 0,
+        sectorStartTimes: [null, null, null],
+        sectorTimes: [null, null, null],
+        bestSectorTimes: [null, null, null],
+        sectorStates: ['none', 'none', 'none'],
+        lastSectorIdx: 0,
         targetPos: startPos.clone(),
         targetVel: new THREE.Vector3(),
         targetHeading: heading,
@@ -989,6 +1055,22 @@ export class RaceEngine {
     this.sprayCursor = (this.sprayCursor + 1) % 240;
   }
 
+  private emitSparks(pos: THREE.Vector3, heading: number, vel: THREE.Vector3, count = 4) {
+    const sinH = Math.sin(heading);
+    const cosH = Math.cos(heading);
+    for (let i = 0; i < count; i++) {
+      const idx = this.sparkCursor * 3;
+      this.sparkPositions[idx] = pos.x + sinH * (1.2 + Math.random() * 0.9) + (Math.random() - 0.5) * 0.65;
+      this.sparkPositions[idx + 1] = pos.y + 0.09 + Math.random() * 0.08;
+      this.sparkPositions[idx + 2] = pos.z + cosH * (1.2 + Math.random() * 0.9) + (Math.random() - 0.5) * 0.65;
+
+      this.sparkVelocities[idx] = vel.x * 0.35 + sinH * (5 + Math.random() * 5) + (Math.random() - 0.5) * 4.5;
+      this.sparkVelocities[idx + 1] = 1.6 + Math.random() * 4.2;
+      this.sparkVelocities[idx + 2] = vel.z * 0.35 + cosH * (5 + Math.random() * 5) + (Math.random() - 0.5) * 4.5;
+      this.sparkCursor = (this.sparkCursor + 1) % 220;
+    }
+  }
+
   private updateWeather(dt: number) {
     if (!this.isMultiplayer) {
       if (this.config.weatherPreset === 'dynamic' && this.racePhase !== 'countdown') {
@@ -1076,6 +1158,29 @@ export class RaceEngine {
       }
     }
     this.sprayPoints.geometry.attributes.position.needsUpdate = true;
+
+    // Update titanium skid-plank sparks with crisp asphalt bounce
+    for (let i = 0; i < 220; i++) {
+      const idx = i * 3;
+      if (this.sparkPositions[idx + 1] > -100) {
+        this.sparkPositions[idx] += this.sparkVelocities[idx] * dt;
+        this.sparkPositions[idx + 1] += this.sparkVelocities[idx + 1] * dt;
+        this.sparkPositions[idx + 2] += this.sparkVelocities[idx + 2] * dt;
+        this.sparkVelocities[idx + 1] -= 13.5 * dt;
+        this.sparkVelocities[idx] *= 1 - 1.4 * dt;
+        this.sparkVelocities[idx + 2] *= 1 - 1.4 * dt;
+        if (this.sparkPositions[idx + 1] < 0.03 && this.sparkVelocities[idx + 1] < 0) {
+          this.sparkPositions[idx + 1] = 0.03;
+          this.sparkVelocities[idx + 1] *= -0.35;
+          if (Math.abs(this.sparkVelocities[idx + 1]) < 0.45) {
+            this.sparkPositions[idx + 1] = -9999;
+          }
+        } else if (this.sparkPositions[idx + 1] < -1) {
+          this.sparkPositions[idx + 1] = -9999;
+        }
+      }
+    }
+    this.sparkPoints.geometry.attributes.position.needsUpdate = true;
 
     // Update carbon-fiber debris particles
     for (let i = this.debrisPool.length - 1; i >= 0; i--) {
@@ -1241,20 +1346,15 @@ export class RaceEngine {
       car.velocity.multiplyScalar(0.84);
       car.rpm = IDLE_RPM_HOVER(this.raceElapsed);
       agent.pitBoxTimer -= dt;
-      if (agent.pitBoxTimer <= 0) {
-        const nextComp: TireCompound =
-          this.trackWetness >= 0.68
-            ? 'wet'
-            : this.trackWetness >= 0.32
-              ? 'inter'
-              : lapsRemaining <= 1
-                ? 'soft'
-                : lapsRemaining <= 3
-                  ? 'medium'
-                  : 'hard';
-        car.tires.compound = nextComp;
+      const aiProg = 1 - agent.pitBoxTimer / Math.max(0.1, agent.pitTotalBoxDuration);
+      if (aiProg >= 0.6 && !agent.pitMountedInBox) {
+        agent.pitMountedInBox = true;
+        car.tires.compound = agent.pitTargetCompound;
         car.tires.wear = 0;
-        car.tires.temp = TIRE_COMPOUND_SPECS[nextComp].optimalTemp - 8;
+        car.tires.temp = TIRE_COMPOUND_SPECS[agent.pitTargetCompound].optimalTemp - 8;
+        agent.rig.setTireCompound(agent.pitTargetCompound);
+      }
+      if (agent.pitBoxTimer <= 0) {
         car.damage.frontWingLeft = 100;
         car.damage.frontWingRight = 100;
         car.damage.rearWing = 100;
@@ -1262,7 +1362,6 @@ export class RaceEngine {
         car.damage.suspension = 100;
         car.damage.powerUnit = 100;
         car.severeImpactCount = 0;
-        agent.rig.setTireCompound(nextComp);
         agent.pitStops += 1;
         agent.pitStage = 'exit';
       }
@@ -1304,9 +1403,23 @@ export class RaceEngine {
             car.damage.suspension < 95 ||
             car.damage.powerUnit < 95 ||
             car.severeImpactCount >= 1;
+          const nextComp: TireCompound =
+            this.trackWetness >= 0.68
+              ? 'wet'
+              : this.trackWetness >= 0.32
+                ? 'inter'
+                : lapsRemaining <= 1
+                  ? 'soft'
+                  : lapsRemaining <= 3
+                    ? 'medium'
+                    : 'hard';
           agent.pitStage = 'box';
+          agent.pitInitialCompound = car.tires.compound;
+          agent.pitTargetCompound = nextComp;
+          agent.pitMountedInBox = false;
           // Match exact pit repair timing with the player (4.6s with repairs, 2.5s tire stop)
-          agent.pitBoxTimer = needsRepair ? 4.6 : 2.5;
+          agent.pitTotalBoxDuration = needsRepair ? 4.6 : 2.5;
+          agent.pitBoxTimer = agent.pitTotalBoxDuration;
         } else if (agent.pitStage === 'entry' && pitProg > 0.74) {
           agent.pitStage = 'exit';
         }
@@ -1803,12 +1916,25 @@ export class RaceEngine {
       pCar.rpm = IDLE_RPM_HOVER(this.raceElapsed);
       this.racePhase = 'pitting';
       this.pitServingTimer -= dt;
-      if (this.pitServingTimer <= 0) {
-        // Apply new tire compound & repairs!
-        pCar.tires.compound = this.nextPitCompound;
+      const playerBoxProg = 1 - this.pitServingTimer / Math.max(0.1, this.pitTotalTime);
+      if (playerBoxProg < 0.58) {
+        this.playerAgent.pitTargetCompound = this.nextPitCompound;
+      } else if (!this.playerAgent.pitMountedInBox) {
+        this.playerAgent.pitMountedInBox = true;
+        const mountedComp = this.playerAgent.pitTargetCompound;
+        pCar.tires.compound = mountedComp;
         pCar.tires.wear = 0;
         pCar.tires.temp = 82;
-        this.playerAgent.rig.setTireCompound(this.nextPitCompound);
+        this.playerAgent.rig.setTireCompound(mountedComp);
+      }
+      if (this.pitServingTimer <= 0) {
+        // Apply final tire & aero repairs on release
+        if (!this.playerAgent.pitMountedInBox) {
+          pCar.tires.compound = this.nextPitCompound;
+          pCar.tires.wear = 0;
+          pCar.tires.temp = 82;
+          this.playerAgent.rig.setTireCompound(this.nextPitCompound);
+        }
         if (this.repairInPit) {
           pCar.damage.frontWingLeft = 100;
           pCar.damage.frontWingRight = 100;
@@ -1827,7 +1953,7 @@ export class RaceEngine {
         this.pushRadio(
           'crew',
           `${this.playerAgent.team.shortName} PIT CREW`,
-          `Clean stop on ${TIRE_COMPOUND_SPECS[this.nextPitCompound].label}s! Green light, go go go!`
+          `Clean stop on ${TIRE_COMPOUND_SPECS[pCar.tires.compound].label}s! Green light, go go go!`
         );
       }
       return {
@@ -1869,6 +1995,9 @@ export class RaceEngine {
         pCar.damage.suspension < 95;
       this.pitTotalTime = this.repairInPit && hasDamage ? 4.6 : 2.5;
       this.pitServingTimer = this.pitTotalTime;
+      this.playerAgent.pitInitialCompound = pCar.tires.compound;
+      this.playerAgent.pitTargetCompound = this.nextPitCompound;
+      this.playerAgent.pitMountedInBox = false;
       this.pushRadio(
         'crew',
         `${this.playerAgent.team.shortName} PIT CREW`,
@@ -1902,8 +2031,80 @@ export class RaceEngine {
     };
   }
 
+  private recordSectorSplit(agent: RacerAgent, sectorIdx: 0 | 1 | 2) {
+    const startT = agent.sectorStartTimes[sectorIdx];
+    if (startT === null) return;
+    const dur = this.raceElapsed - startT;
+    if (dur <= 2.5) return;
+
+    agent.sectorTimes[sectorIdx] = dur;
+    const sessBest = this.sessionBestSectors[sectorIdx];
+    const persBest = agent.bestSectorTimes[sectorIdx];
+
+    let status: SectorStatus = 'yellow';
+    if (sessBest === null || dur < sessBest) {
+      const prevOwnerId = this.sessionBestSectorOwners[sectorIdx];
+      if (prevOwnerId && prevOwnerId !== agent.id) {
+        const prevOwner = this.racers.find((r) => r.id === prevOwnerId);
+        if (prevOwner && prevOwner.sectorStates[sectorIdx] === 'purple') {
+          prevOwner.sectorStates[sectorIdx] = 'green';
+        }
+      }
+      this.sessionBestSectors[sectorIdx] = dur;
+      this.sessionBestSectorOwners[sectorIdx] = agent.id;
+      agent.bestSectorTimes[sectorIdx] = dur;
+      status = 'purple';
+    } else if (persBest === null || dur < persBest) {
+      agent.bestSectorTimes[sectorIdx] = dur;
+      status = 'green';
+    }
+
+    if (sectorIdx === 0) {
+      agent.sectorStates = [status, 'none', 'none'];
+    } else {
+      agent.sectorStates[sectorIdx] = status;
+    }
+  }
+
+  private updateSectorProgress(agent: RacerAgent, lapT: number) {
+    if (agent.car.retired || this.racePhase === 'countdown') return;
+    if (!agent.startedRaceLine) {
+      if (this.isMultiplayer && !agent.isPlayer && agent.totalProgress >= 0 && agent.totalProgress < 0.5) {
+        agent.startedRaceLine = true;
+        agent.sectorStartTimes[0] = this.raceElapsed;
+        agent.lastSectorIdx = 0;
+      }
+      return;
+    }
+
+    if (agent.sectorStartTimes[0] === null && agent.lastSectorIdx === 0) {
+      agent.sectorStartTimes[0] = this.raceElapsed;
+    }
+
+    if (agent.lastSectorIdx === 0 && lapT >= 0.3333 && lapT < 0.6667) {
+      this.recordSectorSplit(agent, 0);
+      agent.sectorStartTimes[1] = this.raceElapsed;
+      agent.lastSectorIdx = 1;
+    } else if (agent.lastSectorIdx === 1 && lapT >= 0.6667) {
+      this.recordSectorSplit(agent, 1);
+      agent.sectorStartTimes[2] = this.raceElapsed;
+      agent.lastSectorIdx = 2;
+    } else if (agent.lastSectorIdx === 2 && lapT < 0.25) {
+      this.recordSectorSplit(agent, 2);
+      agent.sectorStartTimes[0] = this.raceElapsed;
+      agent.lastSectorIdx = 0;
+    }
+  }
+
   private updateLapProgress(agent: RacerAgent) {
-    if (this.isMultiplayer && !agent.isPlayer) return;
+    if (this.isMultiplayer && !agent.isPlayer) {
+      const mpT =
+        agent.totalProgress >= 0
+          ? agent.totalProgress - Math.floor(agent.totalProgress)
+          : ((agent.totalProgress % 1) + 1) % 1;
+      this.updateSectorProgress(agent, mpT);
+      return;
+    }
     if (agent.car.retired) return;
     const t = this.track.samples[agent.car.lastSampleIdx].t;
     const deltaT = t - agent.lastT;
@@ -1912,6 +2113,8 @@ export class RaceEngine {
       if (deltaT < -0.5) {
         // First forward crossing of the start/finish line begins Lap 1 cleanly without bumping to Lap 2
         agent.startedRaceLine = true;
+        agent.sectorStartTimes[0] = this.raceElapsed;
+        agent.lastSectorIdx = 0;
         if (this.config.mode === 'qualifying') {
           agent.currentLapStartTime = this.raceElapsed;
         }
@@ -1984,6 +2187,7 @@ export class RaceEngine {
         ? t - 1
         : t
       : (agent.lap - 1) + t;
+    this.updateSectorProgress(agent, t);
   }
 
   private triggerPodiumCeremonyIfEarned() {
@@ -2188,22 +2392,32 @@ export class RaceEngine {
 
     const mappedStandings =
       this.isMultiplayer && this.mpStandings && this.mpStandings.length > 0
-        ? this.mpStandings.map((ms) => ({
-            id: ms.id,
-            name: ms.isHuman ? `${ms.name}` : ms.name,
-            code: ms.code,
-            teamColor: ms.teamColor,
-            position: ms.position,
-            lap: Math.min(ms.lap, this.config.laps),
-            progress: ms.progress,
-            gapSec: ms.gapSec,
-            bestLap: ms.bestLap,
-            isPlayer: ms.id === this.playerAgent.id,
-            pitting: ms.pitting,
-            pitStops: ms.pitStops,
-            retired: ms.retired,
-            dnfReason: ms.dnfReason,
-          }))
+        ? this.mpStandings.map((ms) => {
+            const agent = this.racers.find((r) => r.id === ms.id);
+            return {
+              id: ms.id,
+              name: ms.isHuman ? `${ms.name}` : ms.name,
+              code: ms.code,
+              teamColor: ms.teamColor,
+              position: ms.position,
+              lap: Math.min(ms.lap, this.config.laps),
+              progress: ms.progress,
+              gapSec: ms.gapSec,
+              bestLap: ms.bestLap,
+              isPlayer: ms.id === this.playerAgent.id,
+              pitting: ms.pitting,
+              pitStops: ms.pitStops,
+              retired: ms.retired,
+              dnfReason: ms.dnfReason,
+              compound: agent?.car.tires.compound ?? 'medium',
+              drsActive: agent?.car.drsActive ?? false,
+              sectors: (agent?.sectorStates ?? ['none', 'none', 'none']) as [
+                SectorStatus,
+                SectorStatus,
+                SectorStatus,
+              ],
+            };
+          })
         : sorted.map((r, i) => ({
             id: r.id,
             name: r.name,
@@ -2224,6 +2438,9 @@ export class RaceEngine {
             pitStops: r.pitStops,
             retired: r.car.retired,
             dnfReason: r.car.dnfReason,
+            compound: r.car.tires.compound,
+            drsActive: r.car.drsActive,
+            sectors: [...r.sectorStates] as [SectorStatus, SectorStatus, SectorStatus],
           }));
 
     const playerStandingPos =
@@ -2262,6 +2479,17 @@ export class RaceEngine {
       fastestLapDriverCode: this.fastestLapDriverCode,
       fastestLapTime: this.fastestLapTime,
       sectorProgress: this.track.samples[pCar.lastSampleIdx].t,
+      playerSectors: [...this.playerAgent.sectorTimes] as [number | null, number | null, number | null],
+      playerSectorStates: [...this.playerAgent.sectorStates] as [
+        SectorStatus,
+        SectorStatus,
+        SectorStatus,
+      ],
+      sessionBestSectors: [...this.sessionBestSectors] as [
+        number | null,
+        number | null,
+        number | null,
+      ],
       gapToLeader:
         playerStandingPos === 1
           ? 0
@@ -2531,6 +2759,18 @@ export class RaceEngine {
               }
             }
 
+            if (events.bottomingSparks) {
+              this.emitSparks(agent.car.position, agent.car.heading, agent.car.velocity, 3);
+            }
+            if (events.wallImpactSpeed > 2.2) {
+              this.emitSparks(
+                events.impactWorldPos ?? agent.car.position,
+                agent.car.heading,
+                agent.car.velocity,
+                8
+              );
+            }
+
             if (agent.isPlayer) {
               if (events.gearChanged) {
                 this.audio.playGearShift(events.upshifted);
@@ -2546,9 +2786,6 @@ export class RaceEngine {
                     Math.min(14, Math.floor(events.wallImpactSpeed * 0.7))
                   );
                 }
-              }
-              if (events.bottomingSparks) {
-                this.emitSpray(agent.car.position, agent.car.heading, true);
               }
               if (s === subSteps - 1 && !agent.car.retired && this.racePhase === 'racing') {
                 const speedMs = agent.car.velocity.length();
@@ -2652,6 +2889,17 @@ export class RaceEngine {
             agent.car.position.z = THREE.MathUtils.damp(agent.car.position.z, agent.targetPos.z, 18, dt);
             agent.car.velocity.lerp(agent.targetVel, 1 - Math.exp(-16 * dt));
 
+            // Estimate carbon brake glow for remote multiplayer opponents via deceleration delta
+            const curSpd = agent.car.velocity.length();
+            const decelRate = (agent.lastSpeedMs - curSpd) / Math.max(0.01, dt);
+            agent.lastSpeedMs = curSpd;
+            const remoteBrakeGen = decelRate > 6 ? THREE.MathUtils.clamp((decelRate - 6) / 28, 0, 1.1) : 0;
+            agent.car.brakeHeat = THREE.MathUtils.clamp(
+              agent.car.brakeHeat + (remoteBrakeGen * 2.2 - agent.car.brakeHeat * 0.6) * dt,
+              0,
+              1
+            );
+
             let hDiff = (agent.targetHeading ?? agent.car.heading) - agent.car.heading;
             while (hDiff > Math.PI) hDiff -= Math.PI * 2;
             while (hDiff < -Math.PI) hDiff += Math.PI * 2;
@@ -2662,13 +2910,13 @@ export class RaceEngine {
               16,
               dt
             );
-            agent.car.wheelSpinAccum = (agent.car.velocity.length() / 0.34) * dt;
+            agent.car.wheelSpinAccum = (curSpd / 0.34) * dt;
 
             if (agent.car.retired && Math.random() < 0.35) {
               this.emitSpray(agent.car.position, agent.car.heading, false);
             } else if (
               this.trackWetness > 0.22 &&
-              agent.car.velocity.length() > 25 &&
+              curSpd > 25 &&
               Math.random() < 0.45
             ) {
               this.emitSpray(agent.car.position, agent.car.heading, false);
@@ -2676,7 +2924,7 @@ export class RaceEngine {
           }
         }
 
-        // Update Lap Progress & Rig Visuals
+        // Update Lap Progress & Rig Visuals (including Pit Jack lift + wheel detachment + Brake Glow + DRS)
         for (const agent of this.racers) {
           this.updateLapProgress(agent);
           agent.rig.root.position.copy(agent.car.position);
@@ -2688,7 +2936,16 @@ export class RaceEngine {
             agent.car.suspensionPitch
           );
           agent.rig.setDrsOpen(agent.car.drsActive, dt);
+          agent.rig.setBrakeGlow(agent.car.brakeHeat);
           agent.rig.applyDamageVisuals(agent.car.damage, this.raceElapsed);
+
+          const inBox = agent.isPlayer ? this.pitGuidedStage === 'box' : agent.pitStage === 'box';
+          const boxProg = inBox
+            ? agent.isPlayer
+              ? THREE.MathUtils.clamp(1 - this.pitServingTimer / Math.max(0.1, this.pitTotalTime), 0, 1)
+              : THREE.MathUtils.clamp(1 - agent.pitBoxTimer / Math.max(0.1, agent.pitTotalBoxDuration), 0, 1)
+            : 0;
+          agent.rig.setPitServiceState(inBox, boxProg, dt);
 
           // Rain/ERS rear light flash in wet or ERS harvest
           const blink = this.trackWetness > 0.25 || agent.car.ersActive ? (Math.sin(this.raceElapsed * 14) > 0 ? 2.4 : 0.2) : 0.15;
@@ -2724,8 +2981,14 @@ export class RaceEngine {
         if (servicingAgent) {
           const prog = servicingAgent.isPlayer
             ? 1 - this.pitServingTimer / Math.max(0.1, this.pitTotalTime)
-            : 1 - servicingAgent.pitBoxTimer / 2.4;
-          box.crew.updateAnimation(true, THREE.MathUtils.clamp(prog, 0, 1), this.raceElapsed);
+            : 1 - servicingAgent.pitBoxTimer / Math.max(0.1, servicingAgent.pitTotalBoxDuration);
+          box.crew.updateAnimation(
+            true,
+            THREE.MathUtils.clamp(prog, 0, 1),
+            this.raceElapsed,
+            servicingAgent.pitInitialCompound,
+            servicingAgent.pitTargetCompound
+          );
         } else {
           box.crew.updateAnimation(false, 0, this.raceElapsed);
         }
@@ -2812,6 +3075,7 @@ export class RaceEngine {
     cancelAnimationFrame(this.frameId);
     clearTimeout(this.frameId);
     window.removeEventListener('resize', this.handleResize);
+    this.resizeObserver?.disconnect();
     window.removeEventListener('pointerdown', this.unlockAudio);
     window.removeEventListener('keydown', this.unlockAudio);
     this.inputManager.detach();
@@ -2827,6 +3091,9 @@ export class RaceEngine {
     (this.rainPoints.material as THREE.Material).dispose();
     this.sprayPoints.geometry.dispose();
     (this.sprayPoints.material as THREE.Material).dispose();
+    this.sparkPoints.geometry.dispose();
+    (this.sparkPoints.material as THREE.Material).dispose();
+    this.sparkTexture?.dispose();
     this.renderer.dispose();
     if (this.renderer.domElement.parentNode === this.container) {
       this.container.removeChild(this.renderer.domElement);

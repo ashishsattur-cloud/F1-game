@@ -20,6 +20,10 @@ service cloud.firestore {
       return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
     }
 
+    function isValidPairId(pairId) {
+      return pairId is string && pairId.size() >= 3 && pairId.size() <= 258 && pairId.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
     function isValidRoomCode(code) {
       return code is string && code.size() == 6 && code.matches('^[A-Z0-9]{6}$');
     }
@@ -167,6 +171,45 @@ service cloud.firestore {
         && data.fillWithAi is bool
         && data.status in ['pending', 'accepted', 'declined']
         && data.createdAt is timestamp;
+    }
+
+    function isValidFriendSnapshot(snap, expectedUid) {
+      return snap is map
+        && snap.keys().hasAll(['uid', 'driverName', 'driverCode', 'driverNumber', 'friendCode', 'teamId'])
+        && snap.keys().hasOnly(['uid', 'driverName', 'driverCode', 'driverNumber', 'friendCode', 'teamId'])
+        && snap.uid is string && snap.uid == expectedUid
+        && snap.driverName is string && snap.driverName.size() >= 1 && snap.driverName.size() <= 32
+        && snap.driverCode is string && snap.driverCode.size() >= 1 && snap.driverCode.size() <= 3
+        && snap.driverCode.matches('^[A-Z0-9]{1,3}$')
+        && snap.driverNumber is int && snap.driverNumber >= 1 && snap.driverNumber <= 99
+        && snap.friendCode is string && snap.friendCode.size() >= 8 && snap.friendCode.size() <= 16
+        && snap.friendCode.matches('^APEX-[A-Z0-9]{4,8}$')
+        && snap.teamId is string && snap.teamId.size() >= 1 && snap.teamId.size() <= 40;
+    }
+
+    function isValidFriendship(data, pairId) {
+      return data.keys().hasAll([
+          'pairId', 'memberUids', 'fromUid', 'toUid', 'status', 'profiles', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'pairId', 'memberUids', 'fromUid', 'toUid', 'status', 'profiles', 'createdAt', 'updatedAt'
+        ])
+        && data.pairId is string && data.pairId == pairId && isValidPairId(data.pairId)
+        && data.memberUids is list && data.memberUids.size() == 2
+        && isValidId(data.memberUids[0]) && isValidId(data.memberUids[1])
+        && data.memberUids[0] < data.memberUids[1]
+        && (data.memberUids[0] + '__' + data.memberUids[1]) == pairId
+        && data.fromUid is string && isValidId(data.fromUid) && data.fromUid in data.memberUids
+        && data.toUid is string && isValidId(data.toUid) && data.toUid in data.memberUids
+        && data.fromUid != data.toUid
+        && data.status in ['pending', 'accepted']
+        && data.profiles is map
+        && data.profiles.keys().hasAll(data.memberUids)
+        && data.profiles.keys().hasOnly(data.memberUids)
+        && isValidFriendSnapshot(data.profiles[data.memberUids[0]], data.memberUids[0])
+        && isValidFriendSnapshot(data.profiles[data.memberUids[1]], data.memberUids[1])
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
     }
 
     function isValidMultiplayerRoom(data, roomCode) {
@@ -425,6 +468,42 @@ service cloud.firestore {
           existsAfter(/databases/$(database)/documents/users/$(request.auth.uid))
         );
       allow update, delete: if false;
+    }
+
+    // Mutual Saved Friendships & Pending Requests (Deterministic Pair Key, Zero PII)
+    match /friendships/{pairId} {
+      allow get: if isSignedIn()
+        && isValidPairId(pairId)
+        && (resource == null || request.auth.uid in existing().memberUids);
+      allow list: if isSignedIn()
+        && existing().memberUids is list
+        && existing().memberUids.size() == 2
+        && request.auth.uid in existing().memberUids;
+      allow create: if isSignedIn()
+        && isValidPairId(pairId)
+        && isValidFriendship(incoming(), pairId)
+        && incoming().fromUid == request.auth.uid
+        && incoming().status == 'pending'
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && exists(/databases/$(database)/documents/driverProfiles/$(incoming().fromUid))
+        && exists(/databases/$(database)/documents/driverProfiles/$(incoming().toUid));
+      allow update: if isSignedIn()
+        && isValidPairId(pairId)
+        && isValidFriendship(incoming(), pairId)
+        && existing().toUid == request.auth.uid
+        && existing().status == 'pending'
+        && incoming().status == 'accepted'
+        && incoming().pairId == existing().pairId
+        && incoming().memberUids == existing().memberUids
+        && incoming().fromUid == existing().fromUid
+        && incoming().toUid == existing().toUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']);
+      allow delete: if isSignedIn()
+        && isValidPairId(pairId)
+        && request.auth.uid in existing().memberUids;
     }
 
     // Cloud Multiplayer Rooms (Serverless Fallback Transport for Static/Vercel Deployments)

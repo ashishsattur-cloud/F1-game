@@ -6,6 +6,8 @@ import {
   LogOut,
   Send,
   Shield,
+  UserCheck,
+  UserPlus,
   Users,
   Wifi,
   WifiOff,
@@ -15,25 +17,42 @@ import {
   CareerState,
   CircuitId,
   CloudAccountMeta,
+  PublicDriverProfile,
   TireCompound,
   WeatherPreset,
 } from '../types/game';
-import { MultiplayerRoomState, RoomInviteDoc } from '../types/multiplayer';
+import {
+  FriendSnapshot,
+  FriendshipDoc,
+  MultiplayerRoomState,
+  RoomInviteDoc,
+} from '../types/multiplayer';
 import {
   CIRCUIT_ORDER,
   CIRCUITS,
   TEAMS,
   TIRE_COMPOUND_SPECS,
 } from '../data/teamsAndCircuits';
-import { sendRoomInviteToFriendCode } from '../store/cloudCareer';
+import {
+  getFriendshipPairId,
+  sendRoomInviteToFriendCode,
+  sendRoomInviteToUid,
+} from '../store/cloudCareer';
 import { multiplayerClient } from '../store/multiplayerClient';
 
 interface MultiplayerLobbyPanelProps {
   career: CareerState;
   accountMeta: CloudAccountMeta;
   pendingInvites: RoomInviteDoc[];
+  friendships: FriendshipDoc[];
+  friendProfiles: Record<string, PublicDriverProfile>;
   onAcceptInvite: (invite: RoomInviteDoc, startingCompound: TireCompound) => void;
   onDeclineInvite: (invite: RoomInviteDoc) => void;
+  onSendFriendRequest: (
+    target: FriendSnapshot
+  ) => Promise<{ ok: boolean; status?: 'pending' | 'accepted'; message: string }>;
+  onAcceptFriendRequest: (pairId: string) => Promise<void>;
+  onRemoveFriendship: (pairId: string) => Promise<void>;
   onPreviewSetup?: (teamId: string, compound: TireCompound) => void;
 }
 
@@ -71,8 +90,13 @@ export default function MultiplayerLobbyPanel({
   career,
   accountMeta,
   pendingInvites,
+  friendships,
+  friendProfiles,
   onAcceptInvite,
   onDeclineInvite,
+  onSendFriendRequest,
+  onAcceptFriendRequest,
+  onRemoveFriendship,
   onPreviewSetup,
 }: MultiplayerLobbyPanelProps) {
   const [room, setRoom] = useState<MultiplayerRoomState | null>(() => multiplayerClient.getRoom());
@@ -94,7 +118,9 @@ export default function MultiplayerLobbyPanel({
   const [copiedFriendId, setCopiedFriendId] = useState(false);
   const [inviteFriendInput, setInviteFriendInput] = useState('');
   const [inviteSending, setInviteSending] = useState(false);
+  const [invitingUid, setInvitingUid] = useState<string | null>(null);
   const [inviteFeedback, setInviteFeedback] = useState<{ ok: boolean; text: string } | null>(null);
+  const [friendBusyPairId, setFriendBusyPairId] = useState<string | null>(null);
 
   useEffect(() => {
     return multiplayerClient.subscribe({
@@ -169,6 +195,47 @@ export default function MultiplayerLobbyPanel({
     multiplayerClient.joinRoom(clean, myCompound);
   };
 
+  const friendshipByOtherUid = useMemo(() => {
+    const map = new Map<string, FriendshipDoc>();
+    friendships.forEach((f) => {
+      const otherUid = f.memberUids.find((u) => u !== accountMeta.uid);
+      if (otherUid) map.set(otherUid, f);
+    });
+    return map;
+  }, [friendships, accountMeta.uid]);
+
+  const acceptedFriends = useMemo(() => {
+    return friendships
+      .filter((f) => f.status === 'accepted')
+      .map((f) => {
+        const otherUid = f.memberUids.find((u) => u !== accountMeta.uid) ?? '';
+        const snap = f.profiles[otherUid];
+        const live = friendProfiles[otherUid];
+        return {
+          pairId: f.pairId,
+          uid: otherUid,
+          driverName: live?.driverName ?? snap?.driverName ?? 'Driver',
+          driverCode: live?.driverCode ?? snap?.driverCode ?? 'DRV',
+          driverNumber: live?.driverNumber ?? snap?.driverNumber ?? 27,
+          friendCode: live?.friendCode ?? snap?.friendCode ?? '',
+          teamId: live?.teamId ?? snap?.teamId ?? 'emerald_aston',
+          onlineStatus: live?.onlineStatus ?? 'idle',
+        };
+      })
+      .filter((item) => Boolean(item.uid))
+      .sort((a, b) => a.driverName.localeCompare(b.driverName));
+  }, [friendships, friendProfiles, accountMeta.uid]);
+
+  const incomingFriendRequests = useMemo(() => {
+    return friendships
+      .filter((f) => f.status === 'pending' && f.toUid === accountMeta.uid)
+      .map((f) => ({
+        pairId: f.pairId,
+        from: f.profiles[f.fromUid],
+      }))
+      .filter((item) => Boolean(item.from));
+  }, [friendships, accountMeta.uid]);
+
   const handleSendInvite = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!room || !inviteFriendInput.trim()) return;
@@ -202,6 +269,63 @@ export default function MultiplayerLobbyPanel({
       });
     } finally {
       setInviteSending(false);
+    }
+  };
+
+  const handleInviteSavedFriend = async (friend: {
+    uid: string;
+    driverName: string;
+    driverCode: string;
+  }) => {
+    if (!room) return;
+    setInvitingUid(friend.uid);
+    setInviteFeedback(null);
+    try {
+      const res = await sendRoomInviteToUid({
+        fromUid: accountMeta.uid,
+        fromDriverName: career.driverName,
+        fromDriverCode: career.driverCode,
+        fromFriendCode: accountMeta.friendCode,
+        targetUid: friend.uid,
+        targetName: friend.driverName,
+        targetCode: friend.driverCode,
+        roomCode: room.roomCode,
+        circuitId: room.settings.circuitId,
+        laps: room.settings.laps,
+        fillWithAi: room.settings.fillWithAi,
+      });
+      if (res.ok) {
+        setInviteFeedback({
+          ok: true,
+          text: `Room invite sent to ${res.targetName}.`,
+        });
+      } else {
+        setInviteFeedback({ ok: false, text: res.message });
+      }
+    } catch (err) {
+      setInviteFeedback({
+        ok: false,
+        text: err instanceof Error ? err.message : 'Unable to invite friend.',
+      });
+    } finally {
+      setInvitingUid(null);
+    }
+  };
+
+  const handleAddRosterFriend = async (target: FriendSnapshot) => {
+    const pairId = getFriendshipPairId(accountMeta.uid, target.uid);
+    setFriendBusyPairId(pairId);
+    setInviteFeedback(null);
+    try {
+      const res = await onSendFriendRequest(target);
+      setInviteFeedback({ ok: res.ok, text: res.message });
+    } catch (err) {
+      setInviteFeedback({
+        ok: false,
+        text: err instanceof Error ? err.message : 'Unable to send friend request.',
+      });
+    } finally {
+      setFriendBusyPairId(null);
     }
   };
 
@@ -409,10 +533,13 @@ export default function MultiplayerLobbyPanel({
                 {room.players.map((p) => {
                   const team = TEAMS.find((t) => t.id === p.teamId) ?? TEAMS[0];
                   const isMe = p.uid === accountMeta.uid;
+                  const relation = !isMe ? friendshipByOtherUid.get(p.uid) : undefined;
+                  const busy =
+                    !isMe && friendBusyPairId === getFriendshipPairId(accountMeta.uid, p.uid);
                   return (
                     <div
                       key={p.uid}
-                      className={`px-3.5 py-2 flex items-center justify-between text-xs ${
+                      className={`px-3.5 py-2 flex items-center justify-between gap-2 text-xs ${
                         isMe ? 'bg-[#E10600]/12' : ''
                       }`}
                     >
@@ -435,7 +562,46 @@ export default function MultiplayerLobbyPanel({
                           </span>
                         )}
                       </div>
-                      <div className="flex items-center gap-3 font-mono text-[11px] shrink-0">
+                      <div className="flex items-center gap-2.5 font-mono text-[11px] shrink-0">
+                        {!isMe && (
+                          relation?.status === 'accepted' ? (
+                            <span className="text-[10px] text-cyan-300 flex items-center gap-1">
+                              <UserCheck className="w-3 h-3" />
+                              Friend
+                            </span>
+                          ) : relation?.status === 'pending' && relation.toUid === accountMeta.uid ? (
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={() => void onAcceptFriendRequest(relation.pairId)}
+                              className="px-2 py-0.5 rounded bg-emerald-600 hover:bg-emerald-500 text-white text-[10px] font-sans font-semibold cursor-pointer"
+                            >
+                              Accept
+                            </button>
+                          ) : relation?.status === 'pending' ? (
+                            <span className="text-[10px] text-slate-400">Sent</span>
+                          ) : (
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={() =>
+                                void handleAddRosterFriend({
+                                  uid: p.uid,
+                                  driverName: p.driverName,
+                                  driverCode: p.driverCode,
+                                  driverNumber: p.driverNumber,
+                                  friendCode: p.friendCode,
+                                  teamId: p.teamId,
+                                })
+                              }
+                              className="px-2 py-0.5 rounded bg-[#1B202C] hover:bg-[#252c3b] border border-white/15 text-slate-200 text-[10px] font-sans font-medium flex items-center gap-1 cursor-pointer"
+                              title="Send Friend Request"
+                            >
+                              <UserPlus className="w-3 h-3 text-cyan-300" />
+                              Add
+                            </button>
+                          )
+                        )}
                         <span style={{ color: TIRE_COMPOUND_SPECS[p.startingCompound].color }}>
                           {TIRE_COMPOUND_SPECS[p.startingCompound].short}
                         </span>
@@ -505,29 +671,99 @@ export default function MultiplayerLobbyPanel({
               </select>
             </div>
 
-            {/* Invite Friend by Friend ID */}
-            <div className="p-3 rounded-lg bg-[#0B0D11]/75 border border-white/10 space-y-2">
-              <div className="text-xs font-medium text-slate-300">
-                Invite Friend via Friend ID
+            {/* Saved Friends 1-Click Invite + Invite by Friend ID */}
+            <div className="p-3 rounded-lg bg-[#0B0D11]/75 border border-white/10 space-y-2.5">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-medium text-slate-300">
+                  Saved Friends ({acceptedFriends.length})
+                </span>
+                <span className="text-[10px] font-mono text-slate-400">1-Click Invite</span>
               </div>
-              <form onSubmit={handleSendInvite} className="flex items-center gap-2">
-                <input
-                  type="text"
-                  maxLength={16}
-                  value={inviteFriendInput}
-                  onChange={(e) => setInviteFriendInput(e.target.value.toUpperCase())}
-                  placeholder="APEX-XXXXXX"
-                  className="flex-1 bg-[#131720] border border-white/15 rounded px-2.5 py-1.5 text-xs font-mono uppercase text-white placeholder:text-slate-500 focus:outline-none focus:border-[#E10600]"
-                />
-                <button
-                  type="submit"
-                  disabled={inviteSending || !inviteFriendInput.trim()}
-                  className="px-3 py-1.5 rounded bg-[#1B202C] hover:bg-[#252c3b] border border-white/15 disabled:opacity-50 text-xs font-semibold text-white flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
-                >
-                  <Send className="w-3 h-3" />
-                  {inviteSending ? 'Sending...' : 'Invite'}
-                </button>
-              </form>
+
+              {acceptedFriends.length === 0 ? (
+                <div className="text-[11px] text-slate-400 py-1">
+                  No saved friends yet. Add friends via Driver Profile or from any room roster.
+                </div>
+              ) : (
+                <div className="space-y-1.5 max-h-28 overflow-y-auto pr-1">
+                  {acceptedFriends.map((friend) => {
+                    const alreadyInRoom = room.players.some((p) => p.uid === friend.uid);
+                    const friendTeam = TEAMS.find((t) => t.id === friend.teamId);
+                    return (
+                      <div
+                        key={friend.uid}
+                        className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded bg-[#131720] border border-white/10 text-xs"
+                      >
+                        <div className="flex items-center gap-2 min-w-0">
+                          <span
+                            className="w-1 h-3.5 rounded-sm shrink-0"
+                            style={{ backgroundColor: friendTeam?.primaryColor ?? '#38BDF8' }}
+                          />
+                          <span className="font-mono text-[11px] text-slate-400">
+                            {friend.driverCode}
+                          </span>
+                          <span className="text-white font-medium truncate">
+                            {friend.driverName}
+                          </span>
+                          <span
+                            className={`text-[10px] font-mono ${
+                              friend.onlineStatus === 'in_race'
+                                ? 'text-amber-300'
+                                : friend.onlineStatus === 'in_paddock'
+                                  ? 'text-emerald-400'
+                                  : 'text-slate-500'
+                            }`}
+                          >
+                            {friend.onlineStatus === 'in_race'
+                              ? 'RACING'
+                              : friend.onlineStatus === 'in_paddock'
+                                ? 'ONLINE'
+                                : 'OFFLINE'}
+                          </span>
+                        </div>
+                        {alreadyInRoom ? (
+                          <span className="text-[10px] font-mono text-cyan-300 shrink-0">
+                            IN ROOM
+                          </span>
+                        ) : (
+                          <button
+                            type="button"
+                            disabled={invitingUid === friend.uid}
+                            onClick={() => void handleInviteSavedFriend(friend)}
+                            className="px-2.5 py-1 rounded bg-[#E10600] hover:bg-[#c50500] disabled:opacity-50 text-white text-[11px] font-semibold flex items-center gap-1 cursor-pointer shrink-0"
+                          >
+                            <Send className="w-3 h-3" />
+                            {invitingUid === friend.uid ? '...' : 'Invite'}
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+
+              <div className="pt-2 border-t border-white/10 space-y-1.5">
+                <div className="text-[11px] text-slate-400">Or Invite via Friend ID</div>
+                <form onSubmit={handleSendInvite} className="flex items-center gap-2">
+                  <input
+                    type="text"
+                    maxLength={16}
+                    value={inviteFriendInput}
+                    onChange={(e) => setInviteFriendInput(e.target.value.toUpperCase())}
+                    placeholder="APEX-XXXXXX"
+                    className="flex-1 bg-[#131720] border border-white/15 rounded px-2.5 py-1.5 text-xs font-mono uppercase text-white placeholder:text-slate-500 focus:outline-none focus:border-[#E10600]"
+                  />
+                  <button
+                    type="submit"
+                    disabled={inviteSending || !inviteFriendInput.trim()}
+                    className="px-3 py-1.5 rounded bg-[#1B202C] hover:bg-[#252c3b] border border-white/15 disabled:opacity-50 text-xs font-semibold text-white flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+                  >
+                    <Send className="w-3 h-3" />
+                    {inviteSending ? 'Sending...' : 'Invite'}
+                  </button>
+                </form>
+              </div>
+
               {inviteFeedback && (
                 <div
                   className={`text-[11px] ${
@@ -774,16 +1010,16 @@ export default function MultiplayerLobbyPanel({
 
         <div className="space-y-2">
           <div className="flex items-center justify-between text-xs">
-            <span className="font-medium text-slate-300">Incoming Friend Invites</span>
+            <span className="font-medium text-slate-300">Incoming Room Invites</span>
             <span className="font-mono text-slate-400 tabular-nums">{pendingInvites.length}</span>
           </div>
 
           {pendingInvites.length === 0 ? (
-            <div className="p-4 rounded-lg border border-white/10 bg-[#0B0D11]/60 text-xs text-slate-400 text-center">
-              No pending invites yet. Share your Friend ID or ask a host for their 6-character room code.
+            <div className="p-3 rounded-lg border border-white/10 bg-[#0B0D11]/60 text-xs text-slate-400 text-center">
+              No pending room invites. Share your Friend ID or ask a host for their 6-character code.
             </div>
           ) : (
-            <div className="space-y-2 max-h-40 overflow-y-auto pr-1">
+            <div className="space-y-2 max-h-32 overflow-y-auto pr-1">
               {pendingInvites.map((inv) => {
                 const c = CIRCUITS[inv.circuitId];
                 return (
@@ -814,6 +1050,96 @@ export default function MultiplayerLobbyPanel({
                         <X className="w-3.5 h-3.5" />
                       </button>
                     </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+
+        {/* Saved Friends & Pending Friend Requests */}
+        <div className="space-y-2 pt-2 border-t border-white/10">
+          <div className="flex items-center justify-between text-xs">
+            <span className="font-medium text-slate-300">Saved Friends</span>
+            <span className="font-mono text-slate-400 tabular-nums">
+              {acceptedFriends.length}
+              {incomingFriendRequests.length > 0
+                ? ` · ${incomingFriendRequests.length} req`
+                : ''}
+            </span>
+          </div>
+
+          {incomingFriendRequests.map((req) => (
+            <div
+              key={req.pairId}
+              className="px-3 py-2 rounded-lg bg-[#131720] border border-emerald-500/35 flex items-center justify-between gap-2 text-xs"
+            >
+              <div className="min-w-0">
+                <div className="text-white font-semibold truncate">
+                  {req.from.driverName} ({req.from.driverCode})
+                </div>
+                <div className="text-[10px] font-mono text-emerald-300">
+                  Wants to add you as a friend
+                </div>
+              </div>
+              <div className="flex items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => void onAcceptFriendRequest(req.pairId)}
+                  className="px-2.5 py-1 rounded bg-emerald-600 hover:bg-emerald-500 text-white font-semibold cursor-pointer"
+                >
+                  Accept
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void onRemoveFriendship(req.pairId)}
+                  className="p-1 rounded bg-[#1B202C] hover:bg-[#252c3b] text-slate-300 cursor-pointer"
+                  title="Decline"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            </div>
+          ))}
+
+          {acceptedFriends.length === 0 ? (
+            <div className="p-2.5 rounded-lg border border-white/10 bg-[#0B0D11]/55 text-[11px] text-slate-400 text-center">
+              Add friends in Driver Profile or inside any Multiplayer room to invite them in one click.
+            </div>
+          ) : (
+            <div className="space-y-1.5 max-h-28 overflow-y-auto pr-1">
+              {acceptedFriends.map((friend) => {
+                const friendTeam = TEAMS.find((t) => t.id === friend.teamId);
+                return (
+                  <div
+                    key={friend.uid}
+                    className="px-2.5 py-1.5 rounded bg-[#0B0D11]/75 border border-white/10 flex items-center justify-between gap-2 text-xs"
+                  >
+                    <div className="flex items-center gap-2 min-w-0">
+                      <span
+                        className="w-1 h-3.5 rounded-sm shrink-0"
+                        style={{ backgroundColor: friendTeam?.primaryColor ?? '#38BDF8' }}
+                      />
+                      <span className="font-mono text-[11px] text-slate-400">
+                        {friend.driverCode}
+                      </span>
+                      <span className="text-white truncate">{friend.driverName}</span>
+                    </div>
+                    <span
+                      className={`text-[10px] font-mono shrink-0 ${
+                        friend.onlineStatus === 'in_race'
+                          ? 'text-amber-300'
+                          : friend.onlineStatus === 'in_paddock'
+                            ? 'text-emerald-400'
+                            : 'text-slate-500'
+                      }`}
+                    >
+                      {friend.onlineStatus === 'in_race'
+                        ? 'RACING'
+                        : friend.onlineStatus === 'in_paddock'
+                          ? 'ONLINE'
+                          : 'OFFLINE'}
+                    </span>
                   </div>
                 );
               })}

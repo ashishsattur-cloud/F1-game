@@ -125,6 +125,8 @@ export default function GarageViewport({ teamId, compound, driverNumber }: Garag
       renderer.setSize(container.clientWidth, container.clientHeight);
     };
     window.addEventListener('resize', onResize);
+    const resizeObserver = new ResizeObserver(onResize);
+    resizeObserver.observe(container);
 
     let frameId = 0;
     let disposed = false;
@@ -172,6 +174,7 @@ export default function GarageViewport({ teamId, compound, driverNumber }: Garag
       cancelAnimationFrame(frameId);
       clearTimeout(frameId);
       window.removeEventListener('resize', onResize);
+      resizeObserver.disconnect();
       carRef.current?.dispose();
       textures.dispose();
       floorMat.dispose();

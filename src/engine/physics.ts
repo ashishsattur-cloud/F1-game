@@ -44,6 +44,7 @@ export interface CarDynamicState {
   dnfReason: string | null;
   severeImpactCount: number;
   impactCooldown: number;
+  brakeHeat: number;
 }
 
 export interface PhysicsInputs {
@@ -124,6 +125,7 @@ export function createInitialCarState(
     dnfReason: null,
     severeImpactCount: 0,
     impactCooldown: 0,
+    brakeHeat: 0,
   };
 }
 
@@ -303,6 +305,7 @@ export function stepVehiclePhysics(
     car.gForceLat = THREE.MathUtils.damp(car.gForceLat, 0, 8, dt);
     car.suspensionPitch = THREE.MathUtils.damp(car.suspensionPitch, 0, 8, dt);
     car.suspensionRoll = THREE.MathUtils.damp(car.suspensionRoll, 0, 8, dt);
+    car.brakeHeat = THREE.MathUtils.damp(car.brakeHeat, 0, 1.2, dt);
     car.wheelSpinAccum = (coastFwd / 0.34) * dt;
 
     // Keep coasting DNF car safely inside circuit barriers
@@ -613,8 +616,22 @@ export function stepVehiclePhysics(
   car.suspensionRoll = THREE.MathUtils.damp(car.suspensionRoll, -car.gForceLat * 0.013, 12, dt);
   car.wheelSpinAccum = (forwardSpeed / 0.34) * dt;
 
-  // High-speed bottoming sparks on Spa/Suzuka compressions or curbs
-  if (speedKmh > 255 && (car.onCurb || Math.abs(sample.tangent.y) > 0.06)) {
+  // Carbon brake disc heating under heavy braking & aerodynamic airflow cooling
+  const brakeSpeedFactor = THREE.MathUtils.clamp(speedKmh / 240, 0, 1.3);
+  const brakeHeatGen =
+    inputs.brake > 0.04 && forwardSpeed > 1.5 ? inputs.brake * brakeSpeedFactor * 2.35 : 0;
+  const brakeCoolRate = 0.42 + speedKmh * 0.0046;
+  car.brakeHeat = THREE.MathUtils.clamp(
+    car.brakeHeat + (brakeHeatGen - car.brakeHeat * brakeCoolRate) * dt,
+    0,
+    1
+  );
+
+  // High-speed titanium skid-plank sparks on compressions, curbs, or heavy aero squat
+  if (
+    speedKmh > 220 &&
+    (car.onCurb || Math.abs(sample.tangent.y) > 0.042 || Math.abs(car.suspensionPitch) > 0.012)
+  ) {
     events.bottomingSparks = true;
   }
 

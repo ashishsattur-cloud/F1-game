@@ -1,6 +1,7 @@
 import { User } from 'firebase/auth';
 import {
   collection,
+  deleteDoc,
   doc,
   getDoc,
   limit,
@@ -21,7 +22,7 @@ import {
   DriverStandingEntry,
   PublicDriverProfile,
 } from '../types/game';
-import { RoomInviteDoc } from '../types/multiplayer';
+import { FriendSnapshot, FriendshipDoc, RoomInviteDoc } from '../types/multiplayer';
 import { CIRCUIT_ORDER, TEAMS } from '../data/teamsAndCircuits';
 import {
   buildInitialStandings,
@@ -433,6 +434,59 @@ export async function lookupDriverByFriendCode(
   };
 }
 
+export async function sendRoomInviteToUid(params: {
+  fromUid: string;
+  fromDriverName: string;
+  fromDriverCode: string;
+  fromFriendCode: string;
+  targetUid: string;
+  targetName: string;
+  targetCode: string;
+  roomCode: string;
+  circuitId: CircuitId;
+  laps: number;
+  fillWithAi: boolean;
+}): Promise<
+  | { ok: true; targetName: string; targetCode: string }
+  | { ok: false; message: string }
+> {
+  if (params.targetUid === params.fromUid) {
+    return { ok: false, message: 'Cannot invite your own account.' };
+  }
+
+  const cleanRoomCode = params.roomCode.trim().toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 6);
+  if (cleanRoomCode.length !== 6) {
+    return { ok: false, message: 'Invalid Room Code.' };
+  }
+
+  const inviteId = `inv_${cleanRoomCode}_${Date.now().toString(36)}`;
+  const path = `driverProfiles/${params.targetUid}/invites/${inviteId}`;
+  try {
+    await setDoc(doc(db, 'driverProfiles', params.targetUid, 'invites', inviteId), {
+      inviteId,
+      toUid: params.targetUid,
+      fromUid: params.fromUid,
+      fromDriverName: clampString(params.fromDriverName, 32, 'Driver'),
+      fromDriverCode: sanitizeDriverCode(params.fromDriverCode),
+      fromFriendCode: params.fromFriendCode,
+      roomCode: cleanRoomCode,
+      circuitId: params.circuitId,
+      laps: Math.max(1, Math.min(10, Math.round(params.laps))),
+      fillWithAi: Boolean(params.fillWithAi),
+      status: 'pending',
+      createdAt: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, path);
+  }
+
+  return {
+    ok: true,
+    targetName: params.targetName,
+    targetCode: params.targetCode,
+  };
+}
+
 export async function sendRoomInviteToFriendCode(params: {
   fromUid: string;
   fromDriverName: string;
@@ -451,41 +505,19 @@ export async function sendRoomInviteToFriendCode(params: {
   if (lookup.status !== 'found') {
     return { ok: false, message: 'No driver found with that Friend ID.' };
   }
-  if (lookup.profile.uid === params.fromUid) {
-    return { ok: false, message: 'Cannot invite your own account.' };
-  }
-
-  const cleanRoomCode = params.roomCode.trim().toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 6);
-  if (cleanRoomCode.length !== 6) {
-    return { ok: false, message: 'Invalid Room Code.' };
-  }
-
-  const inviteId = `inv_${cleanRoomCode}_${Date.now().toString(36)}`;
-  const path = `driverProfiles/${lookup.profile.uid}/invites/${inviteId}`;
-  try {
-    await setDoc(doc(db, 'driverProfiles', lookup.profile.uid, 'invites', inviteId), {
-      inviteId,
-      toUid: lookup.profile.uid,
-      fromUid: params.fromUid,
-      fromDriverName: clampString(params.fromDriverName, 32, 'Driver'),
-      fromDriverCode: sanitizeDriverCode(params.fromDriverCode),
-      fromFriendCode: params.fromFriendCode,
-      roomCode: cleanRoomCode,
-      circuitId: params.circuitId,
-      laps: Math.max(1, Math.min(10, Math.round(params.laps))),
-      fillWithAi: Boolean(params.fillWithAi),
-      status: 'pending',
-      createdAt: serverTimestamp(),
-    });
-  } catch (err) {
-    handleFirestoreError(err, OperationType.WRITE, path);
-  }
-
-  return {
-    ok: true,
+  return sendRoomInviteToUid({
+    fromUid: params.fromUid,
+    fromDriverName: params.fromDriverName,
+    fromDriverCode: params.fromDriverCode,
+    fromFriendCode: params.fromFriendCode,
+    targetUid: lookup.profile.uid,
     targetName: lookup.profile.driverName,
     targetCode: lookup.profile.driverCode,
-  };
+    roomCode: params.roomCode,
+    circuitId: params.circuitId,
+    laps: params.laps,
+    fillWithAi: params.fillWithAi,
+  });
 }
 
 export function subscribeToPendingInvites(
@@ -526,4 +558,178 @@ export async function respondToRoomInvite(
   } catch (err) {
     handleFirestoreError(err, OperationType.UPDATE, path);
   }
+}
+
+export function getFriendshipPairId(uidA: string, uidB: string): string {
+  const [u0, u1] = uidA < uidB ? [uidA, uidB] : [uidB, uidA];
+  return `${u0}__${u1}`;
+}
+
+function sanitizeFriendSnapshot(snap: FriendSnapshot): FriendSnapshot {
+  const cleanFriendCode = /^APEX-[A-Z0-9]{4,8}$/.test(snap.friendCode)
+    ? snap.friendCode
+    : generateFriendCode(snap.uid);
+  return {
+    uid: snap.uid,
+    driverName: clampString(snap.driverName, 32, 'Driver'),
+    driverCode: sanitizeDriverCode(snap.driverCode || 'DRV'),
+    driverNumber: Math.max(1, Math.min(99, Math.round(snap.driverNumber || 27))),
+    friendCode: cleanFriendCode,
+    teamId: clampString(snap.teamId, 40, 'emerald_aston'),
+  };
+}
+
+export async function sendFriendRequest(
+  mySnap: FriendSnapshot,
+  targetSnap: FriendSnapshot
+): Promise<{
+  ok: boolean;
+  status?: 'pending' | 'accepted';
+  message: string;
+}> {
+  if (!mySnap.uid || !targetSnap.uid) {
+    return { ok: false, message: 'Invalid driver identity.' };
+  }
+  if (mySnap.uid === targetSnap.uid) {
+    return { ok: false, message: 'You cannot add yourself as a friend.' };
+  }
+
+  const pairId = getFriendshipPairId(mySnap.uid, targetSnap.uid);
+  const path = `friendships/${pairId}`;
+  const docRef = doc(db, 'friendships', pairId);
+
+  let existingSnap;
+  try {
+    existingSnap = await getDoc(docRef);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.GET, path);
+  }
+
+  if (existingSnap.exists()) {
+    const existing = existingSnap.data() as FriendshipDoc;
+    if (existing.status === 'accepted') {
+      return {
+        ok: false,
+        status: 'accepted',
+        message: `${targetSnap.driverName} is already in your Friends List.`,
+      };
+    }
+    if (existing.toUid === mySnap.uid && existing.status === 'pending') {
+      try {
+        await updateDoc(docRef, {
+          status: 'accepted',
+          updatedAt: serverTimestamp(),
+        });
+        return {
+          ok: true,
+          status: 'accepted',
+          message: `Accepted ${targetSnap.driverName}'s friend request!`,
+        };
+      } catch (err) {
+        handleFirestoreError(err, OperationType.UPDATE, path);
+      }
+    }
+    return {
+      ok: false,
+      status: 'pending',
+      message: `Friend request already pending with ${targetSnap.driverName}.`,
+    };
+  }
+
+  const cleanMe = sanitizeFriendSnapshot(mySnap);
+  const cleanTarget = sanitizeFriendSnapshot(targetSnap);
+  const [u0, u1] = cleanMe.uid < cleanTarget.uid ? [cleanMe.uid, cleanTarget.uid] : [cleanTarget.uid, cleanMe.uid];
+  const [s0, s1] = cleanMe.uid < cleanTarget.uid ? [cleanMe, cleanTarget] : [cleanTarget, cleanMe];
+
+  try {
+    await setDoc(docRef, {
+      pairId,
+      memberUids: [u0, u1],
+      fromUid: cleanMe.uid,
+      toUid: cleanTarget.uid,
+      status: 'pending',
+      profiles: {
+        [u0]: s0,
+        [u1]: s1,
+      },
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, path);
+  }
+
+  return {
+    ok: true,
+    status: 'pending',
+    message: `Friend request sent to ${cleanTarget.driverName}.`,
+  };
+}
+
+export async function acceptFriendRequest(pairId: string): Promise<void> {
+  const path = `friendships/${pairId}`;
+  try {
+    await updateDoc(doc(db, 'friendships', pairId), {
+      status: 'accepted',
+      updatedAt: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, path);
+  }
+}
+
+export async function removeFriendship(pairId: string): Promise<void> {
+  const path = `friendships/${pairId}`;
+  try {
+    await deleteDoc(doc(db, 'friendships', pairId));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, path);
+  }
+}
+
+export function subscribeToFriendships(
+  uid: string,
+  onChange: (friendships: FriendshipDoc[]) => void
+): () => void {
+  const q = query(
+    collection(db, 'friendships'),
+    where('memberUids', 'array-contains', uid),
+    limit(50)
+  );
+  return onSnapshot(
+    q,
+    (snap) => {
+      const docs: FriendshipDoc[] = [];
+      snap.forEach((docSnap) => {
+        const d = docSnap.data() as FriendshipDoc;
+        if (d.status === 'pending' || d.status === 'accepted') {
+          docs.push(d);
+        }
+      });
+      onChange(docs);
+    },
+    (err) => {
+      console.warn('Friendships listener warning:', err);
+    }
+  );
+}
+
+export async function fetchFriendDriverProfiles(
+  uids: string[]
+): Promise<Record<string, PublicDriverProfile>> {
+  const uniqueUids = Array.from(new Set(uids.filter(Boolean))).slice(0, 25);
+  const result: Record<string, PublicDriverProfile> = {};
+  await Promise.all(
+    uniqueUids.map(async (uid) => {
+      try {
+        const snap = await getDoc(doc(db, 'driverProfiles', uid));
+        if (snap.exists()) {
+          result[uid] = snap.data() as PublicDriverProfile;
+        }
+      } catch (err) {
+        console.warn(`Friend profile fetch skipped for ${uid}:`, err);
+      }
+    })
+  );
+  return result;
 }

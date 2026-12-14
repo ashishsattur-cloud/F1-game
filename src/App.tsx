@@ -5,11 +5,12 @@ import {
   AssistSettings,
   CareerState,
   CloudAccountMeta,
+  PublicDriverProfile,
   RaceLaunchConfig,
   TelemetrySnapshot,
   TireCompound,
 } from './types/game';
-import { RoomInviteDoc } from './types/multiplayer';
+import { FriendSnapshot, FriendshipDoc, RoomInviteDoc } from './types/multiplayer';
 import {
   applyRaceResultToCareer,
   createNewCareer,
@@ -21,8 +22,13 @@ import {
   saveCareer,
 } from './store/careerStore';
 import {
+  acceptFriendRequest,
+  fetchFriendDriverProfiles,
   hydrateUserAccountAndCareer,
+  removeFriendship,
   respondToRoomInvite,
+  sendFriendRequest,
+  subscribeToFriendships,
   subscribeToPendingInvites,
   syncCareerToCloud,
 } from './store/cloudCareer';
@@ -30,8 +36,10 @@ import { multiplayerClient } from './store/multiplayerClient';
 import LoginScreen from './components/LoginScreen';
 import PaddockHub, { HubTab } from './components/PaddockHub';
 import RaceHUD from './components/RaceHUD';
+import { useFullscreen } from './utils/fullscreen';
 
 export default function App() {
+  useFullscreen(true);
   const [authReady, setAuthReady] = useState(false);
   const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
   const [hydratingAccount, setHydratingAccount] = useState(false);
@@ -44,6 +52,8 @@ export default function App() {
   const [activeRace, setActiveRace] = useState<RaceLaunchConfig | null>(null);
   const [raceSessionKey, setRaceSessionKey] = useState(0);
   const [pendingInvites, setPendingInvites] = useState<RoomInviteDoc[]>([]);
+  const [friendships, setFriendships] = useState<FriendshipDoc[]>([]);
+  const [friendProfiles, setFriendProfiles] = useState<Record<string, PublicDriverProfile>>({});
   const [paddockTab, setPaddockTab] = useState<HubTab | undefined>(undefined);
   const [lastCareerPayout, setLastCareerPayout] = useState<{
     creditsEarned: number;
@@ -73,6 +83,8 @@ export default function App() {
         setActiveRace(null);
         setLastCareerPayout(null);
         setPendingInvites([]);
+        setFriendships([]);
+        setFriendProfiles({});
         setPaddockTab(undefined);
         setHydratingAccount(false);
         setHydrationError(null);
@@ -162,6 +174,40 @@ export default function App() {
     }
     return subscribeToPendingInvites(accountMeta.uid, setPendingInvites);
   }, [accountMeta?.uid]);
+
+  // Listen to saved friendships and incoming/outgoing friend requests
+  useEffect(() => {
+    if (!accountMeta?.uid) {
+      setFriendships([]);
+      setFriendProfiles({});
+      return;
+    }
+    return subscribeToFriendships(accountMeta.uid, setFriendships);
+  }, [accountMeta?.uid]);
+
+  // Fetch live online status & team metadata for friends (bounded parallel read, refreshed periodically in paddock)
+  useEffect(() => {
+    const myUid = accountMeta?.uid;
+    if (!myUid) return;
+    const friendUids = friendships
+      .map((f) => f.memberUids.find((u) => u !== myUid) ?? '')
+      .filter(Boolean);
+    if (friendUids.length === 0) {
+      setFriendProfiles({});
+      return;
+    }
+    let active = true;
+    const loadProfiles = async () => {
+      const map = await fetchFriendDriverProfiles(friendUids);
+      if (active) setFriendProfiles(map);
+    };
+    void loadProfiles();
+    const timer = window.setInterval(() => void loadProfiles(), 30000);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [accountMeta?.uid, friendships]);
 
   // Launch 3D multiplayer race automatically when the room host starts the session
   useEffect(() => {
@@ -276,6 +322,30 @@ export default function App() {
     void respondToRoomInvite(meta.uid, invite.inviteId, 'declined');
   };
 
+  const handleSendFriendRequest = async (target: FriendSnapshot) => {
+    const meta = accountMetaRef.current;
+    if (!meta) {
+      return { ok: false, message: 'Sign in first to add friends.' };
+    }
+    const mySnap: FriendSnapshot = {
+      uid: meta.uid,
+      driverName: careerRef.current.driverName,
+      driverCode: careerRef.current.driverCode,
+      driverNumber: careerRef.current.driverNumber,
+      friendCode: meta.friendCode,
+      teamId: careerRef.current.teamId,
+    };
+    return sendFriendRequest(mySnap, target);
+  };
+
+  const handleAcceptFriendRequest = async (pairId: string) => {
+    await acceptFriendRequest(pairId);
+  };
+
+  const handleRemoveFriendship = async (pairId: string) => {
+    await removeFriendship(pairId);
+  };
+
   const handleExitRace = () => {
     setActiveRace(null);
     void persistCloudSnapshot(careerRef.current, assistsRef.current, 'in_paddock');
@@ -298,6 +368,8 @@ export default function App() {
     }
     multiplayerClient.disconnect();
     setPendingInvites([]);
+    setFriendships([]);
+    setFriendProfiles({});
     setPaddockTab(undefined);
     setActiveRace(null);
     setLastCareerPayout(null);
@@ -385,8 +457,13 @@ export default function App() {
         cloudSyncStatus={cloudSyncStatus}
         initialTab={paddockTab}
         pendingInvites={pendingInvites}
+        friendships={friendships}
+        friendProfiles={friendProfiles}
         onAcceptInvite={handleAcceptInvite}
         onDeclineInvite={handleDeclineInvite}
+        onSendFriendRequest={handleSendFriendRequest}
+        onAcceptFriendRequest={handleAcceptFriendRequest}
+        onRemoveFriendship={handleRemoveFriendship}
         onUpdateAssists={handleUpdateAssists}
         onUpdateCareer={handleUpdateCareer}
         onResetCareer={handleResetCareer}

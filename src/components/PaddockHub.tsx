@@ -7,10 +7,14 @@ import {
   Gamepad2,
   Gauge,
   LogOut,
+  Maximize2,
+  Minimize2,
   RotateCcw,
   Search,
+  Send,
   Trophy,
   UserCheck,
+  UserPlus,
   Users,
   Volume2,
   VolumeX,
@@ -28,7 +32,12 @@ import {
   TireCompound,
   WeatherPreset,
 } from '../types/game';
-import { MultiplayerRoomState, RoomInviteDoc } from '../types/multiplayer';
+import {
+  FriendSnapshot,
+  FriendshipDoc,
+  MultiplayerRoomState,
+  RoomInviteDoc,
+} from '../types/multiplayer';
 import {
   CIRCUIT_ORDER,
   CIRCUITS,
@@ -43,7 +52,11 @@ import {
   sanitizeDriverNumber,
   updateDriverProfile,
 } from '../store/careerStore';
-import { lookupDriverByFriendCode } from '../store/cloudCareer';
+import {
+  getFriendshipPairId,
+  lookupDriverByFriendCode,
+  sendRoomInviteToUid,
+} from '../store/cloudCareer';
 import { multiplayerClient } from '../store/multiplayerClient';
 import {
   listPhysicalGamepads,
@@ -52,6 +65,7 @@ import {
 } from '../engine/input';
 import GarageViewport from './GarageViewport';
 import MultiplayerLobbyPanel from './MultiplayerLobbyPanel';
+import { useFullscreen } from '../utils/fullscreen';
 
 export type HubTab = 'quick_gp' | 'career' | 'multiplayer' | 'standings' | 'profile';
 
@@ -62,8 +76,15 @@ interface PaddockHubProps {
   cloudSyncStatus: 'synced' | 'saving' | 'error';
   initialTab?: HubTab;
   pendingInvites: RoomInviteDoc[];
+  friendships: FriendshipDoc[];
+  friendProfiles: Record<string, PublicDriverProfile>;
   onAcceptInvite: (invite: RoomInviteDoc, startingCompound?: TireCompound) => void;
   onDeclineInvite: (invite: RoomInviteDoc) => void;
+  onSendFriendRequest: (
+    target: FriendSnapshot
+  ) => Promise<{ ok: boolean; status?: 'pending' | 'accepted'; message: string }>;
+  onAcceptFriendRequest: (pairId: string) => Promise<void>;
+  onRemoveFriendship: (pairId: string) => Promise<void>;
   onUpdateAssists: (next: AssistSettings) => void;
   onUpdateCareer: (next: CareerState) => void;
   onResetCareer: () => void;
@@ -116,8 +137,13 @@ export default function PaddockHub({
   cloudSyncStatus,
   initialTab,
   pendingInvites,
+  friendships,
+  friendProfiles,
   onAcceptInvite,
   onDeclineInvite,
+  onSendFriendRequest,
+  onAcceptFriendRequest,
+  onRemoveFriendship,
   onUpdateAssists,
   onUpdateCareer,
   onResetCareer,
@@ -129,6 +155,7 @@ export default function PaddockHub({
   const [profileSubTab, setProfileSubTab] = useState<'account' | 'controls'>('account');
   const [inspectCarOnly, setInspectCarOnly] = useState(false);
   const [mpRoom, setMpRoom] = useState<MultiplayerRoomState | null>(() => multiplayerClient.getRoom());
+  const { isFullscreen, supported: fullscreenSupported, toggleFullscreen } = useFullscreen(false);
   const [mpPreview, setMpPreview] = useState<{ teamId: string; compound: TireCompound }>({
     teamId: career.teamId,
     compound: 'medium',
@@ -146,7 +173,7 @@ export default function PaddockHub({
     });
   }, []);
 
-  // Friend ID Copy & Multiplayer Lookup Preview
+  // Friend ID Copy, Lookup & Mutual Friends List
   const [copiedFriendCode, setCopiedFriendCode] = useState(false);
   const [friendSearchInput, setFriendSearchInput] = useState('');
   const [friendSearchLoading, setFriendSearchLoading] = useState(false);
@@ -156,6 +183,62 @@ export default function PaddockHub({
     | { status: 'error'; message: string }
     | { status: 'found'; profile: PublicDriverProfile }
   >({ status: 'idle' });
+  const [friendActionFeedback, setFriendActionFeedback] = useState<{
+    ok: boolean;
+    text: string;
+  } | null>(null);
+  const [friendActionBusy, setFriendActionBusy] = useState<string | null>(null);
+
+  const friendshipByOtherUid = useMemo(() => {
+    const map = new Map<string, FriendshipDoc>();
+    friendships.forEach((f) => {
+      const otherUid = f.memberUids.find((u) => u !== accountMeta.uid);
+      if (otherUid) map.set(otherUid, f);
+    });
+    return map;
+  }, [friendships, accountMeta.uid]);
+
+  const incomingFriendRequests = useMemo(
+    () =>
+      friendships
+        .filter((f) => f.status === 'pending' && f.toUid === accountMeta.uid)
+        .map((f) => ({ pairId: f.pairId, from: f.profiles[f.fromUid] }))
+        .filter((item) => Boolean(item.from)),
+    [friendships, accountMeta.uid]
+  );
+
+  const outgoingFriendRequests = useMemo(
+    () =>
+      friendships
+        .filter((f) => f.status === 'pending' && f.fromUid === accountMeta.uid)
+        .map((f) => ({ pairId: f.pairId, to: f.profiles[f.toUid] }))
+        .filter((item) => Boolean(item.to)),
+    [friendships, accountMeta.uid]
+  );
+
+  const savedFriends = useMemo(
+    () =>
+      friendships
+        .filter((f) => f.status === 'accepted')
+        .map((f) => {
+          const otherUid = f.memberUids.find((u) => u !== accountMeta.uid) ?? '';
+          const snap = f.profiles[otherUid];
+          const live = friendProfiles[otherUid];
+          return {
+            pairId: f.pairId,
+            uid: otherUid,
+            driverName: live?.driverName ?? snap?.driverName ?? 'Driver',
+            driverCode: live?.driverCode ?? snap?.driverCode ?? 'DRV',
+            driverNumber: live?.driverNumber ?? snap?.driverNumber ?? 27,
+            friendCode: live?.friendCode ?? snap?.friendCode ?? '',
+            teamId: live?.teamId ?? snap?.teamId ?? 'emerald_aston',
+            onlineStatus: live?.onlineStatus ?? 'idle',
+          };
+        })
+        .filter((item) => Boolean(item.uid))
+        .sort((a, b) => a.driverName.localeCompare(b.driverName)),
+    [friendships, friendProfiles, accountMeta.uid]
+  );
 
   // Quick GP state
   const [quickCircuit, setQuickCircuit] = useState<CircuitId>('spa');
@@ -497,7 +580,13 @@ export default function PaddockHub({
                     : 'Multiplayer',
             },
             { id: 'standings', label: 'Standings' },
-            { id: 'profile', label: 'Driver Profile' },
+            {
+              id: 'profile',
+              label:
+                incomingFriendRequests.length > 0
+                  ? `Driver Profile (${incomingFriendRequests.length})`
+                  : 'Driver Profile',
+            },
           ].map((tab) => (
             <button
               key={tab.id}
@@ -516,8 +605,23 @@ export default function PaddockHub({
           ))}
         </nav>
 
-        {/* Zone 3: Single Primary Action */}
-        <div className="flex items-center gap-3 shrink-0">
+        {/* Zone 3: Fullscreen & Primary Action */}
+        <div className="flex items-center gap-2.5 shrink-0">
+          {fullscreenSupported && (
+            <button
+              onClick={toggleFullscreen}
+              className="px-3 py-2 text-xs font-medium bg-[#131720] hover:bg-[#1B202C] border border-white/15 text-slate-200 hover:text-white rounded-md transition-colors flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+              title={isFullscreen ? 'Restore Window Size (F)' : 'Enter Fullscreen (F)'}
+            >
+              {isFullscreen ? (
+                <Minimize2 className="w-3.5 h-3.5 text-cyan-400" />
+              ) : (
+                <Maximize2 className="w-3.5 h-3.5 text-slate-300" />
+              )}
+              <span>{isFullscreen ? 'Restore' : 'Fullscreen'}</span>
+              <span className="font-mono text-[10px] text-slate-400">F</span>
+            </button>
+          )}
           <button
             onClick={handlePrimaryLaunch}
             className="px-5 py-2 text-xs font-semibold tracking-wide uppercase bg-[#E10600] hover:bg-[#c50500] text-white rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
@@ -1172,8 +1276,13 @@ export default function PaddockHub({
                 career={career}
                 accountMeta={accountMeta}
                 pendingInvites={pendingInvites}
+                friendships={friendships}
+                friendProfiles={friendProfiles}
                 onAcceptInvite={onAcceptInvite}
                 onDeclineInvite={onDeclineInvite}
+                onSendFriendRequest={onSendFriendRequest}
+                onAcceptFriendRequest={onAcceptFriendRequest}
+                onRemoveFriendship={onRemoveFriendship}
                 onPreviewSetup={(teamId, compound) =>
                   setMpPreview((prev) =>
                     prev.teamId === teamId && prev.compound === compound
@@ -1778,12 +1887,12 @@ export default function PaddockHub({
                       <span className="font-mono">G / Q, E · RB / LB</span>
                     </div>
                     <div className="flex justify-between">
-                      <span className="text-slate-400">Camera / Tower</span>
-                      <span className="font-mono">C / X · Pad A / X</span>
+                      <span className="text-slate-400">Camera / Tower / Full</span>
+                      <span className="font-mono">C / X / F · Pad A / X</span>
                     </div>
                     <div className="flex justify-between">
                       <span className="text-slate-400">DRS / ERS / Pit</span>
-                      <span className="font-mono">F / Spc / P · Y / B / D-Up</span>
+                      <span className="font-mono">V / Spc / P · Y / B / D-Up</span>
                     </div>
                   </div>
                 </div>
@@ -1902,14 +2011,14 @@ export default function PaddockHub({
                   </div>
                 </div>
 
-                {/* Friend Lookup (Multiplayer-Ready Registry) */}
-                <div className="lg:col-span-6 space-y-4 border-t lg:border-t-0 lg:border-l border-white/10 pt-4 lg:pt-0 lg:pl-6">
+                {/* Saved Friends & Friend Lookup */}
+                <div className="lg:col-span-6 space-y-3.5 border-t lg:border-t-0 lg:border-l border-white/10 pt-4 lg:pt-0 lg:pl-6">
                   <div>
                     <h2 className="font-display text-lg font-bold text-white">
-                      Friend Lookup (Multiplayer Ready)
+                      Friends List &amp; Driver Lookup
                     </h2>
-                    <p className="text-xs text-slate-400 mt-1">
-                      Enter a friend&apos;s Friend ID (such as {accountMeta.friendCode}) to inspect their cloud-synced driver card and fastest records.
+                    <p className="text-xs text-slate-400 mt-0.5">
+                      Add drivers by Friend ID ({accountMeta.friendCode}) — mutual requests save them for 1-click room invites.
                     </p>
                   </div>
 
@@ -1918,6 +2027,7 @@ export default function PaddockHub({
                       e.preventDefault();
                       if (!friendSearchInput.trim()) return;
                       setFriendSearchLoading(true);
+                      setFriendActionFeedback(null);
                       try {
                         const res = await lookupDriverByFriendCode(friendSearchInput);
                         setFriendSearchResult(res);
@@ -1941,71 +2051,300 @@ export default function PaddockHub({
                         value={friendSearchInput}
                         onChange={(e) => setFriendSearchInput(e.target.value.toUpperCase())}
                         placeholder="APEX-XXXXXX"
-                        className="w-full h-10 bg-[#0B0D11] border border-white/15 rounded-md pl-9 pr-3 text-xs font-mono uppercase text-white placeholder:text-slate-500 focus:outline-none focus:border-[#E10600]"
+                        className="w-full h-9 bg-[#0B0D11] border border-white/15 rounded-md pl-9 pr-3 text-xs font-mono uppercase text-white placeholder:text-slate-500 focus:outline-none focus:border-[#E10600]"
                       />
                     </div>
                     <button
                       type="submit"
                       disabled={friendSearchLoading}
-                      className="h-10 px-4 text-xs font-semibold bg-[#E10600] hover:bg-[#c50500] disabled:opacity-60 text-white rounded-md cursor-pointer whitespace-nowrap"
+                      className="h-9 px-4 text-xs font-semibold bg-[#E10600] hover:bg-[#c50500] disabled:opacity-60 text-white rounded-md cursor-pointer whitespace-nowrap"
                     >
                       {friendSearchLoading ? 'Searching...' : 'Find Driver'}
                     </button>
                   </form>
 
-                  {friendSearchResult.status === 'found' && (
-                    <div className="bg-[#0B0D11]/75 border border-cyan-500/35 rounded-lg p-4 space-y-2.5">
-                      <div className="flex items-center justify-between">
-                        <div className="flex items-center gap-2">
-                          <UserCheck className="w-4 h-4 text-cyan-300" />
-                          <span className="font-display font-bold text-sm text-white">
-                            {friendSearchResult.profile.driverName} · #{friendSearchResult.profile.driverNumber} ({friendSearchResult.profile.driverCode})
+                  {friendSearchResult.status === 'found' && (() => {
+                    const target = friendSearchResult.profile;
+                    const isSelf = target.uid === accountMeta.uid;
+                    const relation = !isSelf ? friendshipByOtherUid.get(target.uid) : undefined;
+                    const pairId = !isSelf ? getFriendshipPairId(accountMeta.uid, target.uid) : '';
+                    return (
+                      <div className="bg-[#0B0D11]/75 border border-cyan-500/35 rounded-lg p-3.5 space-y-2">
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex items-center gap-2 min-w-0">
+                            <UserCheck className="w-4 h-4 text-cyan-300 shrink-0" />
+                            <span className="font-display font-bold text-sm text-white truncate">
+                              {target.driverName} · #{target.driverNumber} ({target.driverCode})
+                            </span>
+                          </div>
+                          {!isSelf && (
+                            relation?.status === 'accepted' ? (
+                              <span className="text-[11px] font-mono text-emerald-400 shrink-0">
+                                Saved Friend
+                              </span>
+                            ) : relation?.status === 'pending' && relation.toUid === accountMeta.uid ? (
+                              <button
+                                type="button"
+                                disabled={friendActionBusy === pairId}
+                                onClick={async () => {
+                                  setFriendActionBusy(pairId);
+                                  await onAcceptFriendRequest(pairId);
+                                  setFriendActionFeedback({
+                                    ok: true,
+                                    text: `${target.driverName} added to Saved Friends.`,
+                                  });
+                                  setFriendActionBusy(null);
+                                }}
+                                className="px-2.5 py-1 rounded bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-semibold cursor-pointer shrink-0"
+                              >
+                                Accept Request
+                              </button>
+                            ) : relation?.status === 'pending' ? (
+                              <span className="text-[11px] font-mono text-amber-300 shrink-0">
+                                Request Pending
+                              </span>
+                            ) : (
+                              <button
+                                type="button"
+                                disabled={friendActionBusy === pairId}
+                                onClick={async () => {
+                                  setFriendActionBusy(pairId);
+                                  const res = await onSendFriendRequest({
+                                    uid: target.uid,
+                                    driverName: target.driverName,
+                                    driverCode: target.driverCode,
+                                    driverNumber: target.driverNumber,
+                                    friendCode: target.friendCode,
+                                    teamId: target.teamId,
+                                  });
+                                  setFriendActionFeedback({ ok: res.ok, text: res.message });
+                                  setFriendActionBusy(null);
+                                }}
+                                className="px-3 py-1 rounded bg-[#E10600] hover:bg-[#c50500] disabled:opacity-50 text-white text-[11px] font-semibold flex items-center gap-1.5 cursor-pointer shrink-0"
+                              >
+                                <UserPlus className="w-3.5 h-3.5" />
+                                Add Friend
+                              </button>
+                            )
+                          )}
+                        </div>
+                        <div className="flex items-center justify-between text-xs text-slate-400">
+                          <span>
+                            {TEAMS.find((t) => t.id === target.teamId)?.name ?? target.teamId} · S{target.season}
                           </span>
+                          <span className="font-mono text-cyan-300">{target.friendCode}</span>
                         </div>
-                        <span className="font-mono text-xs text-cyan-300">
-                          {friendSearchResult.profile.friendCode}
-                        </span>
-                      </div>
-                      <div className="text-xs text-slate-400">
-                        Constructor:{' '}
-                        <span className="text-slate-200">
-                          {TEAMS.find((t) => t.id === friendSearchResult.profile.teamId)?.name ??
-                            friendSearchResult.profile.teamId}
-                        </span>{' '}
-                        · Season {friendSearchResult.profile.season}
-                      </div>
-                      <div className="grid grid-cols-4 gap-2 pt-2 border-t border-white/10 text-xs font-mono tabular-nums">
-                        <div>
-                          <span className="text-slate-400 block text-[10px]">PTS</span>
-                          <span className="text-white">{friendSearchResult.profile.careerPoints}</span>
-                        </div>
-                        <div>
-                          <span className="text-slate-400 block text-[10px]">WINS</span>
-                          <span className="text-white">{friendSearchResult.profile.wins}</span>
-                        </div>
-                        <div>
-                          <span className="text-slate-400 block text-[10px]">PODIUMS</span>
-                          <span className="text-white">{friendSearchResult.profile.podiums}</span>
-                        </div>
-                        <div>
-                          <span className="text-slate-400 block text-[10px]">RACES</span>
-                          <span className="text-white">{friendSearchResult.profile.racesCompleted}</span>
+                        <div className="grid grid-cols-4 gap-2 pt-2 border-t border-white/10 text-xs font-mono tabular-nums">
+                          <div>
+                            <span className="text-slate-400 block text-[10px]">PTS</span>
+                            <span className="text-white">{target.careerPoints}</span>
+                          </div>
+                          <div>
+                            <span className="text-slate-400 block text-[10px]">WINS</span>
+                            <span className="text-white">{target.wins}</span>
+                          </div>
+                          <div>
+                            <span className="text-slate-400 block text-[10px]">PODIUMS</span>
+                            <span className="text-white">{target.podiums}</span>
+                          </div>
+                          <div>
+                            <span className="text-slate-400 block text-[10px]">RACES</span>
+                            <span className="text-white">{target.racesCompleted}</span>
+                          </div>
                         </div>
                       </div>
-                    </div>
-                  )}
+                    );
+                  })()}
 
                   {friendSearchResult.status === 'not_found' && (
-                    <div className="bg-[#0B0D11]/75 border border-white/10 rounded-lg px-4 py-3 text-xs text-slate-400">
+                    <div className="bg-[#0B0D11]/75 border border-white/10 rounded-lg px-4 py-2.5 text-xs text-slate-400">
                       No driver profile found for that Friend ID. Ask your friend to sign in first, then enter their code.
                     </div>
                   )}
 
                   {friendSearchResult.status === 'error' && (
-                    <div className="bg-red-500/12 border border-red-500/35 rounded-lg px-4 py-3 text-xs text-red-200">
+                    <div className="bg-red-500/12 border border-red-500/35 rounded-lg px-4 py-2.5 text-xs text-red-200">
                       {friendSearchResult.message}
                     </div>
                   )}
+
+                  {friendActionFeedback && (
+                    <div
+                      className={`text-xs px-3 py-2 rounded border ${
+                        friendActionFeedback.ok
+                          ? 'bg-emerald-500/10 border-emerald-500/35 text-emerald-300'
+                          : 'bg-red-500/10 border-red-500/35 text-red-200'
+                      }`}
+                    >
+                      {friendActionFeedback.text}
+                    </div>
+                  )}
+
+                  {/* Saved Friends & Pending Requests */}
+                  <div className="bg-[#0B0D11]/75 border border-white/10 rounded-lg p-3.5 space-y-2.5">
+                    <div className="flex items-center justify-between text-xs">
+                      <span className="font-semibold text-white">
+                        Saved Friends ({savedFriends.length})
+                      </span>
+                      <span className="font-mono text-[11px] text-slate-400">
+                        {incomingFriendRequests.length > 0
+                          ? `${incomingFriendRequests.length} incoming`
+                          : outgoingFriendRequests.length > 0
+                            ? `${outgoingFriendRequests.length} sent`
+                            : 'Mutual Accept Required'}
+                      </span>
+                    </div>
+
+                    {incomingFriendRequests.map((req) => (
+                      <div
+                        key={req.pairId}
+                        className="px-3 py-2 rounded bg-[#131720] border border-emerald-500/40 flex items-center justify-between gap-2 text-xs"
+                      >
+                        <div className="min-w-0">
+                          <div className="font-semibold text-white truncate">
+                            {req.from.driverName} · #{req.from.driverNumber} ({req.from.driverCode})
+                          </div>
+                          <div className="text-[11px] font-mono text-emerald-300">
+                            Incoming Friend Request · {req.from.friendCode}
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => void onAcceptFriendRequest(req.pairId)}
+                            className="px-2.5 py-1 rounded bg-emerald-600 hover:bg-emerald-500 text-white font-semibold cursor-pointer"
+                          >
+                            Accept
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void onRemoveFriendship(req.pairId)}
+                            className="px-2 py-1 rounded bg-[#1B202C] hover:bg-[#252c3b] text-slate-300 cursor-pointer"
+                          >
+                            Decline
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+
+                    {savedFriends.length === 0 &&
+                    incomingFriendRequests.length === 0 &&
+                    outgoingFriendRequests.length === 0 ? (
+                      <div className="text-xs text-slate-400 py-2 text-center">
+                        No saved friends yet. Find a friend above and send a friend request.
+                      </div>
+                    ) : (
+                      <div className="space-y-1.5 max-h-40 overflow-y-auto pr-1">
+                        {savedFriends.map((friend) => {
+                          const team = TEAMS.find((t) => t.id === friend.teamId);
+                          return (
+                            <div
+                              key={friend.pairId}
+                              className="px-3 py-2 rounded bg-[#131720] border border-white/10 flex items-center justify-between gap-2 text-xs"
+                            >
+                              <div className="flex items-center gap-2.5 min-w-0">
+                                <span
+                                  className="w-1.5 h-4 rounded-sm shrink-0"
+                                  style={{ backgroundColor: team?.primaryColor ?? '#38BDF8' }}
+                                />
+                                <div className="min-w-0">
+                                  <div className="text-white font-medium truncate">
+                                    {friend.driverName}{' '}
+                                    <span className="font-mono text-[11px] text-slate-400">
+                                      #{friend.driverNumber} ({friend.driverCode})
+                                    </span>
+                                  </div>
+                                  <div className="flex items-center gap-2 text-[10px] font-mono">
+                                    <span className="text-slate-400">{friend.friendCode}</span>
+                                    <span
+                                      className={
+                                        friend.onlineStatus === 'in_race'
+                                          ? 'text-amber-300'
+                                          : friend.onlineStatus === 'in_paddock'
+                                            ? 'text-emerald-400'
+                                            : 'text-slate-500'
+                                      }
+                                    >
+                                      {friend.onlineStatus === 'in_race'
+                                        ? 'IN RACE'
+                                        : friend.onlineStatus === 'in_paddock'
+                                          ? 'IN PADDOCK'
+                                          : 'OFFLINE'}
+                                    </span>
+                                  </div>
+                                </div>
+                              </div>
+                              <div className="flex items-center gap-1.5 shrink-0">
+                                {mpRoom && (
+                                  <button
+                                    type="button"
+                                    disabled={friendActionBusy === friend.uid}
+                                    onClick={async () => {
+                                      setFriendActionBusy(friend.uid);
+                                      const res = await sendRoomInviteToUid({
+                                        fromUid: accountMeta.uid,
+                                        fromDriverName: career.driverName,
+                                        fromDriverCode: career.driverCode,
+                                        fromFriendCode: accountMeta.friendCode,
+                                        targetUid: friend.uid,
+                                        targetName: friend.driverName,
+                                        targetCode: friend.driverCode,
+                                        roomCode: mpRoom.roomCode,
+                                        circuitId: mpRoom.settings.circuitId,
+                                        laps: mpRoom.settings.laps,
+                                        fillWithAi: mpRoom.settings.fillWithAi,
+                                      });
+                                      setFriendActionFeedback({
+                                        ok: res.ok,
+                                        text: res.ok
+                                          ? `Room invite sent to ${res.targetName}.`
+                                          : res.message,
+                                      });
+                                      setFriendActionBusy(null);
+                                    }}
+                                    className="px-2 py-1 rounded bg-[#E10600] hover:bg-[#c50500] text-white text-[11px] font-semibold flex items-center gap-1 cursor-pointer"
+                                    title="Invite to active room"
+                                  >
+                                    <Send className="w-3 h-3" />
+                                    Invite
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  onClick={() => void onRemoveFriendship(friend.pairId)}
+                                  className="p-1.5 rounded bg-[#1B202C] hover:bg-red-900/60 text-slate-400 hover:text-red-200 cursor-pointer"
+                                  title="Remove friend"
+                                >
+                                  <X className="w-3.5 h-3.5" />
+                                </button>
+                              </div>
+                            </div>
+                          );
+                        })}
+
+                        {outgoingFriendRequests.map((req) => (
+                          <div
+                            key={req.pairId}
+                            className="px-3 py-1.5 rounded bg-[#131720]/70 border border-white/10 flex items-center justify-between gap-2 text-xs"
+                          >
+                            <div className="min-w-0 truncate text-slate-300">
+                              {req.to.driverName} ({req.to.driverCode}){' '}
+                              <span className="font-mono text-[10px] text-amber-300 ml-1">
+                                PENDING ACCEPT
+                              </span>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => void onRemoveFriendship(req.pairId)}
+                              className="text-[11px] text-slate-400 hover:text-white underline cursor-pointer shrink-0"
+                            >
+                              Cancel
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
                 </div>
               </div>
                 )}

@@ -142,7 +142,7 @@ export class InputManager {
 
     let shiftUp = this.justPressedKey(['KeyG', 'ShiftLeft', 'ShiftRight']);
     let shiftDown = this.justPressedKey(['KeyQ', 'KeyE', 'ControlLeft', 'ControlRight']);
-    let drsToggle = this.justPressedKey(['KeyF']);
+    let drsToggle = this.justPressedKey(['KeyV']);
     let ersHold = this.isAnyKeyDown(['Space']);
     let cameraCycle = this.justPressedKey(['KeyC']);
     let pitToggle = this.justPressedKey(['KeyP']);

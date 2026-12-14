@@ -6,6 +6,8 @@ export type WeatherPreset = 'dynamic' | 'clear' | 'overcast' | 'light_rain' | 'h
 
 export type TireCompound = 'soft' | 'medium' | 'hard' | 'inter' | 'wet';
 
+export type SectorStatus = 'none' | 'yellow' | 'green' | 'purple';
+
 export type CircuitId =
   | 'monaco'
   | 'spa'
@@ -160,6 +162,9 @@ export interface TelemetrySnapshot {
   fastestLapDriverCode: string | null;
   fastestLapTime: number | null;
   sectorProgress: number; // 0 - 1
+  playerSectors: [number | null, number | null, number | null];
+  playerSectorStates: [SectorStatus, SectorStatus, SectorStatus];
+  sessionBestSectors: [number | null, number | null, number | null];
   gapToLeader: number;
   weatherPhase: WeatherPhase;
   nextWeatherPhase: WeatherPhase | null;
@@ -193,6 +198,9 @@ export interface TelemetrySnapshot {
     pitStops: number;
     retired: boolean;
     dnfReason?: string | null;
+    compound: TireCompound;
+    drsActive: boolean;
+    sectors: [SectorStatus, SectorStatus, SectorStatus];
   }>;
   minimapCars: Array<{
     id: string;

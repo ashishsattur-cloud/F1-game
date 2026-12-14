@@ -545,7 +545,7 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
     group.add(boomGroup);
 
     // 3. Animated 3D Pit Crew wearing this team's suit & helmet colors
-    const crew = buildPitCrewRig(team.primaryColor, team.accentColor);
+    const crew = buildPitCrewRig(team.primaryColor, team.accentColor, textures.tireSidewalls);
     crew.group.position.set(boxPos.x, boxPos.y, boxPos.z);
     crew.group.rotation.y = yaw;
     group.add(crew.group);
@@ -937,16 +937,17 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
   });
 
   // 11. Multi-Grandstand Architecture + Instanced Spectators
-  const isNearTrack = (x: number, z: number, minDist: number) => {
+  const isNearTrack = (x: number, z: number, minDist: number, minPitDist?: number) => {
     const minDistSq = minDist * minDist;
-    const minPitSq = (minDist - halfWidth + 4.6) * (minDist - halfWidth + 4.6);
-    for (let i = 0; i < sampleCount; i += 2) {
+    const pitClear = minPitDist ?? Math.max(8.0, minDist - halfWidth + 4.8);
+    const minPitSq = pitClear * pitClear;
+    for (let i = 0; i < sampleCount; i++) {
       const s = samples[i];
       const p = s.point;
       const dx = p.x - x;
       const dz = p.z - z;
       if (dx * dx + dz * dz < minDistSq) return true;
-      if (s.inPitZone && Math.abs(s.pitOffset) > 0.5) {
+      if (s.inPitZone && Math.abs(s.pitOffset) > 0.45) {
         const px = p.x + s.right.x * s.pitOffset;
         const pz = p.z + s.right.z * s.pitOffset;
         const pdx = px - x;
@@ -1093,30 +1094,68 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
     { t: 0.86, side: 1 as const, length: 48, tiers: 5 },
   ];
 
-  grandstandSpecs.forEach((gs) => {
-    const sp = samples[Math.floor(gs.t * sampleCount) % sampleCount];
-    // Anchor front edge strictly outside barriers and step all tiers outward away from track
-    const dist = wallDist + 4.5;
-    const pos = sp.point.clone().addScaledVector(sp.right, gs.side * dist);
+  const placedStandBounds: Array<{ cx: number; cz: number; radius: number }> = [];
+
+  const canPlaceGrandstand = (
+    sp: TrackSample,
+    side: 1 | -1,
+    length: number,
+    tiers: number
+  ): { pos: THREE.Vector3; yaw: number } | null => {
+    // Never place a straight grandstand across the tight inside apex of a corner
+    if (sp.signedCurvature * side > 0.028) return null;
+
+    const dist = wallDist + 5.2;
+    const pos = sp.point.clone().addScaledVector(sp.right, side * dist);
     const yaw = Math.atan2(-sp.tangent.x, -sp.tangent.z);
 
-    // Check full grandstand footprint perimeter against ALL track & pit lane segments
-    let encroachesTrack = false;
-    const outerDepth = gs.side * (gs.tiers - 1) * 2.15;
-    for (const zFrac of [-0.48, -0.24, 0, 0.24, 0.48]) {
-      for (const localX of [0, outerDepth * 0.5, outerDepth]) {
-        const testPt = new THREE.Vector3(localX, 0, zFrac * gs.length)
-          .applyAxisAngle(worldUp, yaw)
-          .add(pos);
-        if (isNearTrack(testPt.x, testPt.z, wallDist + 1.8)) {
-          encroachesTrack = true;
-          break;
+    // Dense 2D grid check across FULL bleacher tiers + overhanging roof canopy + inner lip
+    const xInner = -side * 1.45;
+    const xOuter = side * ((tiers - 1) * 2.15 + 2.2);
+    const minXLocal = Math.min(xInner, xOuter);
+    const maxXLocal = Math.max(xInner, xOuter);
+    const halfZLocal = length * 0.5 + 1.2;
+
+    const xSteps = Math.max(4, Math.ceil((maxXLocal - minXLocal) / 2.2));
+    const zSteps = Math.max(10, Math.ceil((halfZLocal * 2) / 2.4));
+
+    for (let xi = 0; xi <= xSteps; xi++) {
+      const lx = minXLocal + ((maxXLocal - minXLocal) * xi) / xSteps;
+      for (let zi = 0; zi <= zSteps; zi++) {
+        const lz = -halfZLocal + ((halfZLocal * 2) * zi) / zSteps;
+        const testPt = new THREE.Vector3(lx, 0, lz).applyAxisAngle(worldUp, yaw).add(pos);
+        if (isNearTrack(testPt.x, testPt.z, wallDist + 2.8, 8.8)) {
+          return null;
         }
       }
-      if (encroachesTrack) break;
     }
-    if (encroachesTrack) return;
 
+    const midX = (minXLocal + maxXLocal) * 0.5;
+    const centerWorld = new THREE.Vector3(midX, 0, 0).applyAxisAngle(worldUp, yaw).add(pos);
+    const standRadius = Math.hypot((maxXLocal - minXLocal) * 0.5, halfZLocal) + 2.0;
+    for (const prev of placedStandBounds) {
+      const d = Math.hypot(centerWorld.x - prev.cx, centerWorld.z - prev.cz);
+      if (d < standRadius + prev.radius - 10) {
+        return null;
+      }
+    }
+
+    placedStandBounds.push({ cx: centerWorld.x, cz: centerWorld.z, radius: standRadius });
+    return { pos, yaw };
+  };
+
+  grandstandSpecs.forEach((gs) => {
+    const sp = samples[Math.floor(gs.t * sampleCount) % sampleCount];
+    // Try preferred side first, then opposite side (great for straights/outside bends without forcing inside clips)
+    let chosenSide: 1 | -1 = gs.side;
+    let placement = canPlaceGrandstand(sp, chosenSide, gs.length, gs.tiers);
+    if (!placement) {
+      chosenSide = (-gs.side) as 1 | -1;
+      placement = canPlaceGrandstand(sp, chosenSide, gs.length, gs.tiers);
+    }
+    if (!placement) return;
+
+    const { pos, yaw } = placement;
     const standGroup = new THREE.Group();
     standGroup.position.copy(pos);
     standGroup.rotation.y = yaw;
@@ -1126,7 +1165,7 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
         trackGeo(new THREE.BoxGeometry(2.2, 1.2 + tier * 1.05, gs.length)),
         standMat
       );
-      const stepX = gs.side * (tier * 2.15);
+      const stepX = chosenSide * (tier * 2.15);
       step.position.set(stepX, (1.2 + tier * 1.05) * 0.5, 0);
       step.castShadow = true;
       standGroup.add(step);
@@ -1141,7 +1180,7 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
         localPos.applyAxisAngle(worldUp, yaw).add(pos);
 
         const scaleY = 0.92 + Math.random() * 0.2;
-        const rotY = yaw + (gs.side > 0 ? -Math.PI / 2 : Math.PI / 2);
+        const rotY = yaw + (chosenSide > 0 ? -Math.PI / 2 : Math.PI / 2);
         const phase = Math.random() * Math.PI * 2;
         specBaseData.push({
           x: localPos.x,
@@ -1175,8 +1214,8 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
       trackGeo(new THREE.BoxGeometry(gs.tiers * 2.2 + 1.8, 0.35, gs.length + 1.5)),
       roofMat
     );
-    roof.position.set(gs.side * ((gs.tiers - 1) * 1.075), 1.8 + gs.tiers * 1.05 + 1.4, 0);
-    roof.rotation.z = gs.side * 0.12;
+    roof.position.set(chosenSide * ((gs.tiers - 1) * 1.075), 1.8 + gs.tiers * 1.05 + 1.4, 0);
+    roof.rotation.z = chosenSide * 0.12;
     standGroup.add(roof);
 
     group.add(standGroup);
