@@ -607,14 +607,32 @@ export function stepVehiclePhysics(
   // Visual Suspension Pitch/Roll & G-Forces (stiff F1 suspension without excessive center-axis roll)
   car.gForceLong = THREE.MathUtils.damp(car.gForceLong, netLongAccel / 9.81, 9, dt);
   car.gForceLat = THREE.MathUtils.damp(car.gForceLat, (car.angularVel * forwardSpeed) / 9.81, 9, dt);
+  car.wheelSpinAccum = (forwardSpeed / 0.34) * dt;
+  const speedShakeScale = THREE.MathUtils.clamp(speedKmh / 130, 0, 1);
+  const curbSpatialPhase = (car.position.x + car.position.z) * 2.2;
+  const curbBounce =
+    car.onCurb && speedKmh > 20
+      ? Math.sin(curbSpatialPhase) * 0.011 * speedShakeScale
+      : car.offTrack && speedKmh > 18
+        ? Math.sin(curbSpatialPhase * 1.4) * 0.015 * speedShakeScale
+        : 0;
+  const curbRollBounce =
+    car.onCurb && speedKmh > 20
+      ? Math.cos(curbSpatialPhase * 0.9) * 0.013 * speedShakeScale
+      : 0;
+
   car.suspensionPitch = THREE.MathUtils.damp(
     car.suspensionPitch,
-    car.gForceLong * 0.011 + (car.onCurb ? 0.004 : 0),
-    12,
+    car.gForceLong * 0.011 + (car.onCurb ? 0.004 : 0) + curbBounce,
+    18,
     dt
   );
-  car.suspensionRoll = THREE.MathUtils.damp(car.suspensionRoll, -car.gForceLat * 0.013, 12, dt);
-  car.wheelSpinAccum = (forwardSpeed / 0.34) * dt;
+  car.suspensionRoll = THREE.MathUtils.damp(
+    car.suspensionRoll,
+    -car.gForceLat * 0.013 + curbRollBounce,
+    18,
+    dt
+  );
 
   // Carbon brake disc heating under heavy braking & aerodynamic airflow cooling
   const brakeSpeedFactor = THREE.MathUtils.clamp(speedKmh / 240, 0, 1.3);

@@ -4,7 +4,12 @@ export class ProceduralF1Audio {
   private engineGain: GainNode | null = null;
   private oscPrimary: OscillatorNode | null = null;
   private oscHarmonic: OscillatorNode | null = null;
+  private oscSub: OscillatorNode | null = null;
   private engineFilter: BiquadFilterNode | null = null;
+  private turboOsc: OscillatorNode | null = null;
+  private turboGain: GainNode | null = null;
+  private curbGain: GainNode | null = null;
+  private curbFilter: BiquadFilterNode | null = null;
   private screechGain: GainNode | null = null;
   private rainGain: GainNode | null = null;
   private started = false;
@@ -27,13 +32,13 @@ export class ProceduralF1Audio {
       master.connect(ctx.destination);
       this.masterGain = master;
 
-      // V6 Turbo-Hybrid Engine Synth
+      // V6 Turbo-Hybrid Engine Synth (fundamental + 2nd harmonic + sub-octave exhaust growl)
       const engineGain = ctx.createGain();
       engineGain.gain.value = 0;
       const filter = ctx.createBiquadFilter();
       filter.type = 'lowpass';
-      filter.frequency.value = 480;
-      filter.Q.value = 3.2;
+      filter.frequency.value = 520;
+      filter.Q.value = 3.4;
 
       const osc1 = ctx.createOscillator();
       osc1.type = 'sawtooth';
@@ -44,23 +49,46 @@ export class ProceduralF1Audio {
       osc2.frequency.value = 190;
 
       const osc2Gain = ctx.createGain();
-      osc2Gain.gain.value = 0.45;
+      osc2Gain.gain.value = 0.48;
+
+      const oscSub = ctx.createOscillator();
+      oscSub.type = 'triangle';
+      oscSub.frequency.value = 48;
+
+      const oscSubGain = ctx.createGain();
+      oscSubGain.gain.value = 0.42;
 
       osc1.connect(filter);
       osc2.connect(osc2Gain);
       osc2Gain.connect(filter);
+      oscSub.connect(oscSubGain);
+      oscSubGain.connect(filter);
       filter.connect(engineGain);
       engineGain.connect(master);
 
       osc1.start();
       osc2.start();
+      oscSub.start();
+
+      // MGU-H Turbo Spool Whistle
+      const turboOsc = ctx.createOscillator();
+      turboOsc.type = 'sine';
+      turboOsc.frequency.value = 2600;
+      const turboGain = ctx.createGain();
+      turboGain.gain.value = 0;
+      turboOsc.connect(turboGain);
+      turboGain.connect(master);
+      turboOsc.start();
 
       this.oscPrimary = osc1;
       this.oscHarmonic = osc2;
+      this.oscSub = oscSub;
       this.engineFilter = filter;
       this.engineGain = engineGain;
+      this.turboOsc = turboOsc;
+      this.turboGain = turboGain;
 
-      // White noise buffer for tire screech & rain bed
+      // White noise buffer for tire screech, curb rumble & rain bed
       const bufSize = ctx.sampleRate * 2;
       const noiseBuf = ctx.createBuffer(1, bufSize, ctx.sampleRate);
       const data = noiseBuf.getChannelData(0);
@@ -82,6 +110,23 @@ export class ProceduralF1Audio {
       screechGain.connect(master);
       screechSrc.start();
       this.screechGain = screechGain;
+
+      // Textured Curb & Off-Track Rumble Bed
+      const curbSrc = ctx.createBufferSource();
+      curbSrc.buffer = noiseBuf;
+      curbSrc.loop = true;
+      const curbFilter = ctx.createBiquadFilter();
+      curbFilter.type = 'bandpass';
+      curbFilter.frequency.value = 78;
+      curbFilter.Q.value = 2.4;
+      const curbGain = ctx.createGain();
+      curbGain.gain.value = 0;
+      curbSrc.connect(curbFilter);
+      curbFilter.connect(curbGain);
+      curbGain.connect(master);
+      curbSrc.start();
+      this.curbFilter = curbFilter;
+      this.curbGain = curbGain;
 
       const rainSrc = ctx.createBufferSource();
       rainSrc.buffer = noiseBuf;
@@ -110,7 +155,10 @@ export class ProceduralF1Audio {
     rainIntensity: number,
     volume: number,
     muted: boolean,
-    isActive: boolean
+    isActive: boolean,
+    onCurb = false,
+    offTrack = false,
+    speedMs = 0
   ) {
     if (!this.started || !this.ctx || !this.masterGain) return;
     const now = this.ctx.currentTime;
@@ -121,15 +169,27 @@ export class ProceduralF1Audio {
 
     // F1 V6 RPM mapped to crisp high-rev harmonic frequencies
     const rpmNorm = Math.max(0, Math.min(1, (rpm - 3500) / 9200));
-    const baseFreq = 72 + rpmNorm * 245;
-    this.oscPrimary?.frequency.setTargetAtTime(baseFreq, now, 0.025);
-    this.oscHarmonic?.frequency.setTargetAtTime(baseFreq * 1.98, now, 0.025);
-    this.engineFilter?.frequency.setTargetAtTime(360 + rpmNorm * 1650 + throttle * 550, now, 0.04);
-    this.engineGain?.gain.setTargetAtTime(0.14 + throttle * 0.14 + rpmNorm * 0.08, now, 0.03);
+    const baseFreq = 72 + rpmNorm * 252;
+    this.oscPrimary?.frequency.setTargetAtTime(baseFreq, now, 0.022);
+    this.oscHarmonic?.frequency.setTargetAtTime(baseFreq * 1.99, now, 0.022);
+    this.oscSub?.frequency.setTargetAtTime(baseFreq * 0.502, now, 0.025);
+    this.engineFilter?.frequency.setTargetAtTime(380 + rpmNorm * 1850 + throttle * 620, now, 0.035);
+    this.engineGain?.gain.setTargetAtTime(0.14 + throttle * 0.14 + rpmNorm * 0.09, now, 0.028);
+
+    // Subtle MGU-H turbo spool whistle rising with boost load & high RPM
+    this.turboOsc?.frequency.setTargetAtTime(2200 + rpmNorm * 3900 + throttle * 450, now, 0.06);
+    this.turboGain?.gain.setTargetAtTime((0.008 + throttle * 0.024) * rpmNorm, now, 0.08);
 
     // Tire screech
     const screechLvl = Math.max(0, (lateralSlip - 0.14) * 0.25);
     this.screechGain?.gain.setTargetAtTime(Math.min(0.16, screechLvl), now, 0.05);
+
+    // Curb / Gravel Rumble proportional to car speed
+    const speedNorm = Math.max(0, Math.min(1, speedMs / 65));
+    const rumbleGain = offTrack ? 0.22 * speedNorm : onCurb ? 0.16 * speedNorm : 0;
+    const rumbleFreq = offTrack ? 58 + speedNorm * 28 : 74 + speedNorm * 46;
+    this.curbFilter?.frequency.setTargetAtTime(rumbleFreq, now, 0.04);
+    this.curbGain?.gain.setTargetAtTime(rumbleGain, now, 0.025);
 
     // Rain ambiance
     this.rainGain?.gain.setTargetAtTime(rainIntensity * 0.12, now, 0.2);
@@ -138,17 +198,31 @@ export class ProceduralF1Audio {
   public playGearShift(upshift: boolean) {
     if (!this.started || !this.ctx || !this.masterGain) return;
     const now = this.ctx.currentTime;
+    // Primary mechanical shift thunk
     const osc = this.ctx.createOscillator();
     const g = this.ctx.createGain();
     osc.type = 'triangle';
-    osc.frequency.setValueAtTime(upshift ? 320 : 210, now);
-    osc.frequency.exponentialRampToValueAtTime(upshift ? 110 : 340, now + 0.065);
-    g.gain.setValueAtTime(0.14, now);
-    g.gain.exponentialRampToValueAtTime(0.001, now + 0.07);
+    osc.frequency.setValueAtTime(upshift ? 340 : 210, now);
+    osc.frequency.exponentialRampToValueAtTime(upshift ? 95 : 375, now + 0.068);
+    g.gain.setValueAtTime(0.16, now);
+    g.gain.exponentialRampToValueAtTime(0.001, now + 0.072);
     osc.connect(g);
     g.connect(this.masterGain);
     osc.start(now);
-    osc.stop(now + 0.075);
+    osc.stop(now + 0.078);
+
+    // Upshift exhaust ignition-cut crack / downshift throttle blip
+    const pop = this.ctx.createOscillator();
+    const pg = this.ctx.createGain();
+    pop.type = 'sawtooth';
+    pop.frequency.setValueAtTime(upshift ? 165 : 290, now + 0.012);
+    pop.frequency.exponentialRampToValueAtTime(upshift ? 58 : 420, now + 0.055);
+    pg.gain.setValueAtTime(upshift ? 0.095 : 0.065, now + 0.012);
+    pg.gain.exponentialRampToValueAtTime(0.001, now + 0.06);
+    pop.connect(pg);
+    pg.connect(this.masterGain);
+    pop.start(now + 0.012);
+    pop.stop(now + 0.065);
   }
 
   public playImpact(intensity: number) {

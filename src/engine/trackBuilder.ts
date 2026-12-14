@@ -50,6 +50,11 @@ export interface BuiltTrack {
   };
   getPitLaneCenter: (sample: TrackSample, target: THREE.Vector3) => THREE.Vector3;
   updateSpectators: (timeSec: number, excitement: number) => void;
+  updateScenery: (
+    timeSec: number,
+    racePhase: 'countdown' | 'racing' | 'pitting' | 'finished' | 'dnf',
+    hasYellowFlag: boolean
+  ) => void;
   dispose: () => void;
 }
 
@@ -1497,6 +1502,780 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
     group.add(waterMesh);
   }
 
+  // ============================================================================
+  // 15. LIVING STARTING GRID (Pre-Race Mechanics, Tire Trolleys & TV Camera Jib)
+  // ============================================================================
+  const gridCrewsGroup = new THREE.Group();
+  const darkOverallMat = trackMat(
+    new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.72, metalness: 0.12 })
+  );
+  const fanAccentMat = trackMat(
+    new THREE.MeshStandardMaterial({ color: 0x38bdf8, emissive: new THREE.Color(0x0284c7), emissiveIntensity: 0.45, roughness: 0.4 })
+  );
+  const headsetMat = trackMat(
+    new THREE.MeshStandardMaterial({ color: 0x0f172a, roughness: 0.4, metalness: 0.5 })
+  );
+  const skinMat = trackMat(new THREE.MeshStandardMaterial({ color: 0xe6b89c, roughness: 0.75 }));
+  const tireStandMat = trackMat(
+    new THREE.MeshStandardMaterial({ map: textures.tireSidewalls.soft, roughness: 0.5 })
+  );
+  const tallyRedMat = trackMat(
+    new THREE.MeshStandardMaterial({
+      color: 0xff2222,
+      emissive: new THREE.Color(0xef4444),
+      emissiveIntensity: 2.0,
+      roughness: 0.2,
+    })
+  );
+
+  for (let slot = 0; slot < 6; slot++) {
+    const rowOffsetSamples = -(slot * 3 + 4);
+    const sIdx = (rowOffsetSamples + sampleCount * 4) % sampleCount;
+    const sp = samples[sIdx];
+    const sideOffset = slot % 2 === 0 ? -2.6 : 2.6;
+    const outerSign = sideOffset > 0 ? 1 : -1;
+    const crewPos = sp.point
+      .clone()
+      .addScaledVector(sp.right, sideOffset + outerSign * 1.48)
+      .addScaledVector(sp.tangent, -0.7);
+    const yaw = Math.atan2(-sp.tangent.x, -sp.tangent.z);
+
+    const mech = new THREE.Group();
+    mech.position.set(crewPos.x, crewPos.y, crewPos.z);
+    mech.rotation.y = yaw + outerSign * 1.1;
+
+    const torso = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.42, 0.78, 0.26)), darkOverallMat);
+    torso.position.y = 1.05;
+    mech.add(torso);
+
+    const legs = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.36, 0.72, 0.22)), darkOverallMat);
+    legs.position.y = 0.36;
+    mech.add(legs);
+
+    const head = new THREE.Mesh(trackGeo(new THREE.SphereGeometry(0.16, 10, 10)), skinMat);
+    head.position.y = 1.58;
+    mech.add(head);
+
+    const muffs = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.38, 0.14, 0.14)), headsetMat);
+    muffs.position.y = 1.58;
+    mech.add(muffs);
+
+    // Cooling blower / umbrella on alternating mechanics
+    if (slot % 2 === 0) {
+      const fanUnit = new THREE.Mesh(
+        trackGeo(new THREE.CylinderGeometry(0.18, 0.22, 0.48, 10)),
+        fanAccentMat
+      );
+      fanUnit.rotation.z = Math.PI / 2;
+      fanUnit.position.set(-outerSign * 0.28, 1.08, 0.26);
+      mech.add(fanUnit);
+    } else {
+      const pole = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(0.025, 0.025, 1.75, 6)), archSteelMat);
+      pole.position.set(0.22, 1.55, 0.15);
+      mech.add(pole);
+      const canopy = new THREE.Mesh(trackGeo(new THREE.ConeGeometry(0.78, 0.28, 8)), tallyRedMat);
+      canopy.position.set(0.22, 2.42, 0.15);
+      mech.add(canopy);
+    }
+
+    gridCrewsGroup.add(mech);
+
+    // Rolling grid tire trolley beside P1 and P2
+    if (slot < 2) {
+      const trolleyPos = sp.point
+        .clone()
+        .addScaledVector(sp.right, sideOffset + outerSign * 2.35)
+        .addScaledVector(sp.tangent, -2.1);
+      const trolley = new THREE.Group();
+      trolley.position.set(trolleyPos.x, trolleyPos.y, trolleyPos.z);
+      trolley.rotation.y = yaw;
+      const frame = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.75, 0.85, 1.15)), archSteelMat);
+      frame.position.y = 0.55;
+      trolley.add(frame);
+      for (let t = 0; t < 2; t++) {
+        const spare = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(0.34, 0.34, 0.36, 14)), tireStandMat);
+        spare.rotation.z = Math.PI / 2;
+        spare.position.set(0, 0.62, -0.26 + t * 0.52);
+        trolley.add(spare);
+      }
+      gridCrewsGroup.add(trolley);
+    }
+  }
+
+  // Overhead TV Camera Jib Boom cantilevered from side shoulder over P1/P2
+  {
+    const jibIdx = (sampleCount - 4) % sampleCount;
+    const js = samples[jibIdx];
+    const jibSide = -circuit.pitLaneRange.side as -1 | 1;
+    const jibBase = js.point.clone().addScaledVector(js.right, jibSide * (halfWidth + 2.4));
+    const jibYaw = Math.atan2(-js.tangent.x, -js.tangent.z);
+
+    const jib = new THREE.Group();
+    jib.position.set(jibBase.x, jibBase.y, jibBase.z);
+    jib.rotation.y = jibYaw;
+
+    const tripod = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(0.24, 0.52, 2.6, 8)), archSteelMat);
+    tripod.position.y = 1.3;
+    jib.add(tripod);
+
+    const boomArm = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(7.2, 0.22, 0.24)), archSteelMat);
+    boomArm.position.set(-jibSide * 3.1, 3.65, 0);
+    boomArm.rotation.z = -jibSide * 0.18;
+    jib.add(boomArm);
+
+    const camHead = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.55, 0.42, 0.72)), roofMat);
+    camHead.position.set(-jibSide * 6.2, 4.15, 0);
+    jib.add(camHead);
+
+    const tallyLamp = new THREE.Mesh(trackGeo(new THREE.SphereGeometry(0.11, 8, 8)), tallyRedMat);
+    tallyLamp.position.set(-jibSide * 6.2, 4.42, 0.28);
+    jib.add(tallyLamp);
+
+    gridCrewsGroup.add(jib);
+  }
+  group.add(gridCrewsGroup);
+
+  // ============================================================================
+  // 16. PIT WALL TELEMETRY STANDS & TRACKSIDE SPONSOR ARCH GANTRIES
+  // ============================================================================
+  const pitWallMonitorMat = trackMat(
+    new THREE.MeshStandardMaterial({
+      color: 0x0ea5e9,
+      emissive: new THREE.Color(0x0284c7),
+      emissiveIntensity: 1.45,
+      roughness: 0.25,
+    })
+  );
+  const pitWallCanopyMat = trackMat(
+    new THREE.MeshStandardMaterial({ color: 0x0f172a, roughness: 0.45, metalness: 0.65 })
+  );
+  const pitStandSamples: number[] = [];
+  for (let i = 0; i < sampleCount; i += 14) {
+    const sp = samples[i];
+    if (sp.inPitZone && Math.abs(sp.pitOffset) >= halfWidth + 6.9) {
+      pitStandSamples.push(i);
+    }
+  }
+  for (let idx = 0; idx < pitStandSamples.length; idx += 2) {
+    if (idx > 6) break;
+    const sp = samples[pitStandSamples[idx]];
+    const islandLat = circuit.pitLaneRange.side * (halfWidth + 1.85);
+    const pos = sp.point.clone().addScaledVector(sp.right, islandLat);
+    const yaw = Math.atan2(-sp.tangent.x, -sp.tangent.z);
+
+    const stand = new THREE.Group();
+    stand.position.set(pos.x, pos.y, pos.z);
+    stand.rotation.y = yaw;
+
+    const desk = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(1.15, 1.25, 5.2)), archSteelMat);
+    desk.position.y = 0.65;
+    stand.add(desk);
+
+    const roof = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(1.85, 0.16, 5.8)), pitWallCanopyMat);
+    roof.position.y = 2.65;
+    stand.add(roof);
+
+    [-2.35, 2.35].forEach((pz) => {
+      const post = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(0.06, 0.06, 2.65, 6)), archSteelMat);
+      post.position.set(0, 1.32, pz);
+      stand.add(post);
+    });
+
+    for (let m = -1; m <= 1; m++) {
+      const screen = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.12, 0.42, 0.95)), pitWallMonitorMat);
+      screen.position.set(-circuit.pitLaneRange.side * 0.45, 1.52, m * 1.45);
+      stand.add(screen);
+    }
+    group.add(stand);
+  }
+
+  // Trackside Apex Sponsor Arch Gantries (2-3 high-clearance overhead bridges on straights)
+  const makeSponsorBannerTex = (headline: string, subline: string, accentHex: string) => {
+    const c = document.createElement('canvas');
+    c.width = 512;
+    c.height = 128;
+    const ctx = c.getContext('2d')!;
+    ctx.fillStyle = '#090d14';
+    ctx.fillRect(0, 0, 512, 128);
+    ctx.fillStyle = accentHex;
+    ctx.fillRect(0, 0, 512, 16);
+    ctx.fillRect(0, 112, 512, 16);
+    ctx.fillStyle = '#ffffff';
+    ctx.font = 'bold 46px sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(headline, 256, 54);
+    ctx.fillStyle = accentHex;
+    ctx.font = 'bold 22px monospace';
+    ctx.fillText(subline, 256, 94);
+    const tex = new THREE.CanvasTexture(c);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    signTextures.push(tex);
+    return tex;
+  };
+
+  const sponsorArchSpecs = [
+    { t: 0.28, headline: 'APEX GRAND PRIX', subline: `${circuit.country.toUpperCase()} · HYBRID POWER`, accent: '#E10600' },
+    { t: 0.56, headline: 'PIRELLI P-ZERO', subline: 'OFFICIAL TIRE PARTNER', accent: '#FACC15' },
+    { t: 0.79, headline: 'MGU-H · DRS ZONE', subline: 'CARBON AERO TELEMETRY', accent: '#06B6D4' },
+  ];
+
+  sponsorArchSpecs.forEach((spec) => {
+    const idx = Math.floor(spec.t * sampleCount) % sampleCount;
+    const sp = samples[idx];
+    if (sp.curvature > 0.032 || sp.inPitZone) return;
+
+    const legLat = wallDist + 1.15;
+    const pL = sp.point.clone().addScaledVector(sp.right, -legLat);
+    const pR = sp.point.clone().addScaledVector(sp.right, legLat);
+    if (isNearTrack(pL.x, pL.z, halfWidth + 1.1) || isNearTrack(pR.x, pR.z, halfWidth + 1.1)) {
+      return;
+    }
+
+    const yaw = Math.atan2(-sp.tangent.x, -sp.tangent.z);
+    const spanWidth = legLat * 2;
+    const arch = new THREE.Group();
+    arch.position.copy(sp.point);
+    arch.rotation.y = yaw;
+
+    [-legLat, legLat].forEach((px) => {
+      const leg = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.6, 7.6, 0.6)), gantrySteelMat);
+      leg.position.set(px, 3.8, 0);
+      leg.castShadow = true;
+      arch.add(leg);
+    });
+
+    const tex = makeSponsorBannerTex(spec.headline, spec.subline, spec.accent);
+    const boardMat = trackMat(new THREE.MeshStandardMaterial({ map: tex, roughness: 0.35 }));
+    const truss = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(spanWidth + 1.2, 1.65, 0.55)), boardMat);
+    truss.position.set(0, 7.1, 0);
+    arch.add(truss);
+
+    group.add(arch);
+  });
+
+  // ============================================================================
+  // 17. CORNER MARSHAL POSTS + DYNAMIC DIGITAL LED FLAG PANELS
+  // ============================================================================
+  const marshalPanelMats: THREE.MeshStandardMaterial[] = [];
+  const marshalPostMat = trackMat(
+    new THREE.MeshStandardMaterial({ color: 0xf97316, roughness: 0.65 })
+  );
+  const marshalBaseMat = trackMat(
+    new THREE.MeshStandardMaterial({ color: 0x334155, roughness: 0.75, metalness: 0.3 })
+  );
+
+  for (let m = 0; m < 10; m++) {
+    const tTarget = (0.08 + m * 0.092) % 1;
+    const sp = samples[Math.floor(tTarget * sampleCount) % sampleCount];
+    const side: -1 | 1 = sp.signedCurvature >= 0 ? -1 : 1;
+    const pitExtra = getPitBarrierExtra(sp, side);
+    const mPos = sp.point.clone().addScaledVector(sp.right, side * (wallDist + pitExtra + 1.9));
+    if (isNearTrack(mPos.x, mPos.z, wallDist + 0.85, 8.5)) continue;
+
+    const yaw = Math.atan2(-sp.tangent.x, -sp.tangent.z);
+    const kiosk = new THREE.Group();
+    kiosk.position.set(mPos.x, mPos.y, mPos.z);
+    kiosk.rotation.y = yaw;
+
+    const booth = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(1.4, 1.6, 1.6)), marshalBaseMat);
+    booth.position.y = 0.8;
+    kiosk.add(booth);
+
+    // Two marshal figures inside/beside kiosk
+    [-0.38, 0.38].forEach((mz) => {
+      const mBody = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.42, 0.85, 0.32)), marshalPostMat);
+      mBody.position.set(0, 1.95, mz);
+      kiosk.add(mBody);
+      const mHead = new THREE.Mesh(trackGeo(new THREE.SphereGeometry(0.16, 8, 8)), roofMat);
+      mHead.position.set(0, 2.52, mz);
+      kiosk.add(mHead);
+    });
+
+    // Tall FIA LED Light Board facing oncoming cars
+    const boardPole = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(0.1, 0.12, 4.2, 8)), gantrySteelMat);
+    boardPole.position.set(-side * 0.35, 2.1, 0);
+    kiosk.add(boardPole);
+
+    const panelHousing = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(1.3, 1.1, 0.24)), gantrySteelMat);
+    panelHousing.position.set(-side * 0.65, 3.85, 0);
+    kiosk.add(panelHousing);
+
+    const ledPanelMat = trackMat(
+      new THREE.MeshStandardMaterial({
+        color: 0x10b981,
+        emissive: new THREE.Color(0x10b981),
+        emissiveIntensity: 0.9,
+        roughness: 0.2,
+      })
+    );
+    marshalPanelMats.push(ledPanelMat);
+
+    const ledFace = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(1.12, 0.92, 0.28)), ledPanelMat);
+    ledFace.position.set(-side * 0.65, 3.85, 0);
+    kiosk.add(ledFace);
+
+    group.add(kiosk);
+  }
+
+  // ============================================================================
+  // 18. SCULPTED SURROUNDING TERRAIN BERMS & CIRCUIT-SPECIFIC ICONIC LANDMARKS
+  // ============================================================================
+  const animatedFerrisWheels: THREE.Group[] = [];
+  const animatedYachts: Array<{ group: THREE.Group; baseY: number; phase: number }> = [];
+
+  // Rolling natural terrain mounds around non-street circuits (and outer valley ridges)
+  if (circuit.barrierStyle !== 'street_wall') {
+    const hillGeo = trackGeo(new THREE.ConeGeometry(1, 1, 7));
+    const hillColor = new THREE.Color(circuit.groundColor).lerp(new THREE.Color(0x1e291d), 0.35);
+    const hillMat = trackMat(
+      new THREE.MeshStandardMaterial({
+        color: hillColor,
+        roughness: 0.96,
+        metalness: 0.02,
+      })
+    );
+    const hillCount = 34;
+    const hills = new THREE.InstancedMesh(hillGeo, hillMat, hillCount);
+    const hDummy = new THREE.Object3D();
+    let hPlaced = 0;
+    let hTries = 0;
+    while (hPlaced < hillCount && hTries < 600) {
+      hTries++;
+      const s = samples[Math.floor(Math.random() * sampleCount)];
+      const side = Math.random() > 0.5 ? 1 : -1;
+      const rad = 32 + Math.random() * 58;
+      const height = 10 + Math.random() * 24;
+      const dist = wallDist + rad + 26 + Math.random() * 145;
+      const px = s.point.x + s.right.x * side * dist;
+      const pz = s.point.z + s.right.z * side * dist;
+      if (isNearTrack(px, pz, wallDist + rad + 16)) continue;
+
+      hDummy.position.set(px, height * 0.35 - 1.2, pz);
+      hDummy.rotation.set(0, Math.random() * Math.PI * 2, 0);
+      hDummy.scale.set(rad, height, rad * (0.75 + Math.random() * 0.45));
+      hDummy.updateMatrix();
+      hills.setMatrixAt(hPlaced++, hDummy.matrix);
+    }
+    hills.count = hPlaced;
+    hills.computeBoundingSphere();
+    group.add(hills);
+  }
+
+  // Helper to find a guaranteed-clear landmark placement along an outer candidate radial
+  const findSafeLandmarkSpot = (
+    prefX: number,
+    prefZ: number,
+    clearanceRadius: number
+  ): { x: number; z: number } => {
+    const cx = (minX + maxX) * 0.5;
+    const cz = (minZ + maxZ) * 0.5;
+    if (!isNearTrack(prefX, prefZ, clearanceRadius)) {
+      return { x: prefX, z: prefZ };
+    }
+    const dirX = prefX - cx || 1;
+    const dirZ = prefZ - cz || 0;
+    const len = Math.hypot(dirX, dirZ) || 1;
+    const nx = dirX / len;
+    const nz = dirZ / len;
+    for (let step = 1; step <= 14; step++) {
+      const tx = prefX + nx * step * 24;
+      const tz = prefZ + nz * step * 24;
+      if (!isNearTrack(tx, tz, clearanceRadius)) {
+        return { x: tx, z: tz };
+      }
+    }
+    return { x: maxX + clearanceRadius + 30, z: cz };
+  };
+
+  // Shared Ferris Wheel builder for Marina Bay & Suzuka
+  const buildFerrisWheelLandmark = (
+    x: number,
+    z: number,
+    wheelRadius: number,
+    rimHex: number,
+    spokeHex: number,
+    glowHex: number
+  ) => {
+    const landmark = new THREE.Group();
+    landmark.position.set(x, -0.4, z);
+    landmark.rotation.y = Math.PI * 0.22;
+
+    const hubY = wheelRadius + 10;
+    const legGeo = trackGeo(new THREE.CylinderGeometry(0.9, 1.6, hubY + 4, 8));
+    [-1, 1].forEach((lz) => {
+      [-1, 1].forEach((lx) => {
+        const leg = new THREE.Mesh(legGeo, gantrySteelMat);
+        leg.position.set(lx * 14, hubY * 0.5, lz * 5.2);
+        leg.rotation.z = lx * 0.24;
+        leg.rotation.x = lz * 0.08;
+        landmark.add(leg);
+      });
+    });
+
+    const wheelRotor = new THREE.Group();
+    wheelRotor.position.set(0, hubY, 0);
+
+    const rimMat = trackMat(
+      new THREE.MeshStandardMaterial({
+        color: rimHex,
+        emissive: new THREE.Color(glowHex),
+        emissiveIntensity: circuit.isNightRace ? 1.45 : 0.35,
+        roughness: 0.3,
+        metalness: 0.5,
+      })
+    );
+    const spokeMat = trackMat(
+      new THREE.MeshStandardMaterial({ color: spokeHex, roughness: 0.4, metalness: 0.65 })
+    );
+    const podMat = trackMat(
+      new THREE.MeshStandardMaterial({
+        color: 0xf8fafc,
+        emissive: new THREE.Color(glowHex),
+        emissiveIntensity: circuit.isNightRace ? 1.85 : 0.25,
+        roughness: 0.25,
+      })
+    );
+
+    [-2.4, 2.4].forEach((rz) => {
+      const rim = new THREE.Mesh(trackGeo(new THREE.TorusGeometry(wheelRadius, 0.72, 8, 42)), rimMat);
+      rim.position.z = rz;
+      wheelRotor.add(rim);
+    });
+
+    const spokeCount = 16;
+    const podCount = 24;
+    const spokeGeo = trackGeo(new THREE.CylinderGeometry(0.18, 0.18, wheelRadius * 2, 6));
+    for (let s = 0; s < spokeCount; s++) {
+      const spoke = new THREE.Mesh(spokeGeo, spokeMat);
+      spoke.rotation.z = (s / spokeCount) * Math.PI;
+      wheelRotor.add(spoke);
+    }
+
+    const podGeo = trackGeo(new THREE.BoxGeometry(2.8, 2.2, 4.2));
+    for (let p = 0; p < podCount; p++) {
+      const ang = (p / podCount) * Math.PI * 2;
+      const pod = new THREE.Mesh(podGeo, podMat);
+      pod.position.set(Math.cos(ang) * wheelRadius, Math.sin(ang) * wheelRadius, 0);
+      pod.rotation.z = ang;
+      wheelRotor.add(pod);
+    }
+
+    landmark.add(wheelRotor);
+    animatedFerrisWheels.push(wheelRotor);
+    group.add(landmark);
+  };
+
+  if (circuit.id === 'marina_bay') {
+    const fwSpot = findSafeLandmarkSpot(maxX + 90, 20, 76);
+    buildFerrisWheelLandmark(fwSpot.x, fwSpot.z, 44, 0x38bdf8, 0xcbd5e1, 0x22d3ee);
+
+    // Iconic Marina Triple-Tower SkyPark Hotel across the bay
+    const hotelSpot = findSafeLandmarkSpot(95, maxZ + 125, 72);
+    const hotel = new THREE.Group();
+    hotel.position.set(hotelSpot.x, -0.5, hotelSpot.z);
+    hotel.rotation.y = -0.35;
+    const towerMat = trackMat(
+      new THREE.MeshStandardMaterial({
+        color: 0x1e293b,
+        emissive: new THREE.Color(0xfef3c7),
+        emissiveIntensity: 0.38,
+        roughness: 0.32,
+        metalness: 0.65,
+      })
+    );
+    const skyDeckMat = trackMat(
+      new THREE.MeshStandardMaterial({
+        color: 0xe2e8f0,
+        emissive: new THREE.Color(0x38bdf8),
+        emissiveIntensity: 0.85,
+        roughness: 0.25,
+      })
+    );
+    [-26, 0, 26].forEach((tx) => {
+      const tMesh = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(16, 78, 12)), towerMat);
+      tMesh.position.set(tx, 39, 0);
+      hotel.add(tMesh);
+    });
+    const skyBoat = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(84, 5.2, 16)), skyDeckMat);
+    skyBoat.position.set(4, 80, 0);
+    hotel.add(skyBoat);
+    group.add(hotel);
+  } else if (circuit.id === 'suzuka') {
+    const fwSpot = findSafeLandmarkSpot(minX - 88, -45, 64);
+    buildFerrisWheelLandmark(fwSpot.x, fwSpot.z, 34, 0xf8fafc, 0xe10600, 0xf43f5e);
+  } else if (circuit.id === 'monaco') {
+    // Anchored Mediterranean Superyachts floating cleanly in Monaco harbor
+    const yachtHullMat = trackMat(
+      new THREE.MeshStandardMaterial({ color: 0xf8fafc, roughness: 0.28, metalness: 0.15 })
+    );
+    const yachtGlassMat = trackMat(
+      new THREE.MeshStandardMaterial({ color: 0x0f172a, roughness: 0.12, metalness: 0.85 })
+    );
+    const yachtDeckMat = trackMat(
+      new THREE.MeshStandardMaterial({ color: 0xb47d4e, roughness: 0.72 })
+    );
+
+    const yachtAnchors = [
+      { x: 185, z: 325, rot: -0.45, scale: 1.15 },
+      { x: 295, z: 355, rot: 0.28, scale: 1.32 },
+      { x: 395, z: 255, rot: -0.85, scale: 1.05 },
+      { x: 115, z: 365, rot: 0.15, scale: 0.95 },
+    ];
+    yachtAnchors.forEach((ya, idx) => {
+      const safe = findSafeLandmarkSpot(ya.x, ya.z, 30);
+      const yacht = new THREE.Group();
+      yacht.position.set(safe.x, -0.1, safe.z);
+      yacht.rotation.y = ya.rot;
+      yacht.scale.setScalar(ya.scale);
+
+      const hull = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(7.2, 2.4, 24)), yachtHullMat);
+      hull.position.y = 0.9;
+      yacht.add(hull);
+
+      const bow = new THREE.Mesh(trackGeo(new THREE.ConeGeometry(3.6, 8, 4)), yachtHullMat);
+      bow.rotation.x = -Math.PI / 2;
+      bow.rotation.y = Math.PI / 4;
+      bow.scale.set(1, 1, 0.34);
+      bow.position.set(0, 1.0, -14.8);
+      yacht.add(bow);
+
+      const teakDeck = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(6.6, 0.18, 22)), yachtDeckMat);
+      teakDeck.position.y = 2.15;
+      yacht.add(teakDeck);
+
+      const cabin1 = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(5.6, 2.1, 13.5)), yachtHullMat);
+      cabin1.position.set(0, 3.15, -1.2);
+      yacht.add(cabin1);
+
+      const bridgeGlass = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(5.75, 0.85, 11.8)), yachtGlassMat);
+      bridgeGlass.position.set(0, 3.35, -1.4);
+      yacht.add(bridgeGlass);
+
+      const topDeck = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(4.2, 1.4, 7.6)), yachtHullMat);
+      topDeck.position.set(0, 4.85, -0.5);
+      yacht.add(topDeck);
+
+      const radarMast = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(0.14, 0.25, 3.4, 6)), archSteelMat);
+      radarMast.position.set(0, 7.0, -0.8);
+      yacht.add(radarMast);
+
+      group.add(yacht);
+      animatedYachts.push({ group: yacht, baseY: -0.1, phase: idx * 1.6 });
+    });
+  } else if (circuit.id === 'silverstone') {
+    // Iconic Sweeping Silverstone Wing Paddock Pavilion behind pit garages
+    const wingSpot = findSafeLandmarkSpot(-28, -55, 28);
+    const wing = new THREE.Group();
+    wing.position.set(wingSpot.x, -0.4, wingSpot.z);
+    const wingWallMat = trackMat(
+      new THREE.MeshStandardMaterial({ color: 0x0f172a, roughness: 0.3, metalness: 0.75 })
+    );
+    const wingRoofMat = trackMat(
+      new THREE.MeshStandardMaterial({ color: 0xe2e8f0, roughness: 0.28, metalness: 0.65 })
+    );
+    const wingBody = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(16, 7.8, 62)), wingWallMat);
+    wingBody.position.y = 3.9;
+    wing.add(wingBody);
+    for (let w = -2; w <= 2; w++) {
+      const roofWave = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(22, 0.75, 13)), wingRoofMat);
+      roofWave.position.set(w % 2 === 0 ? -1.4 : 1.4, 8.2 + Math.abs(w) * 0.45, w * 12.2);
+      roofWave.rotation.z = (w % 2 === 0 ? 1 : -1) * 0.14;
+      wing.add(roofWave);
+    }
+    group.add(wing);
+  } else if (circuit.id === 'austin') {
+    // Iconic COTA Observation Spire Tower outside Turn 1 / Main Straight
+    const spireSpot = findSafeLandmarkSpot(-78, -90, 28);
+    const spire = new THREE.Group();
+    spire.position.set(spireSpot.x, -0.4, spireSpot.z);
+    const towerShaft = new THREE.Mesh(
+      trackGeo(new THREE.CylinderGeometry(2.1, 4.2, 52, 12)),
+      roofMat
+    );
+    towerShaft.position.y = 26;
+    spire.add(towerShaft);
+    const obsDeck = new THREE.Mesh(
+      trackGeo(new THREE.CylinderGeometry(8.5, 5.2, 4.5, 16)),
+      trackMat(new THREE.MeshStandardMaterial({ color: 0xe10600, roughness: 0.35, metalness: 0.4 }))
+    );
+    obsDeck.position.y = 48;
+    spire.add(obsDeck);
+    const spireNeedle = new THREE.Mesh(
+      trackGeo(new THREE.CylinderGeometry(0.15, 0.8, 16, 8)),
+      archSteelMat
+    );
+    spireNeedle.position.y = 58;
+    spire.add(spireNeedle);
+    group.add(spire);
+  } else {
+    // Circuit Race Control & Hospitality Timing Tower for Spa / Monza / Interlagos
+    const towerSpot = findSafeLandmarkSpot(
+      circuit.pitLaneRange.side * (wallDist + 32),
+      -35,
+      26
+    );
+    const tower = new THREE.Group();
+    tower.position.set(towerSpot.x, -0.4, towerSpot.z);
+    const core = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(9.5, 24, 9.5)), gantrySteelMat);
+    core.position.y = 12;
+    tower.add(core);
+    const glassBox = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(12.5, 4.2, 12.5)),
+      trackMat(
+        new THREE.MeshStandardMaterial({
+          color: 0x38bdf8,
+          emissive: new THREE.Color(0x0284c7),
+          emissiveIntensity: 0.6,
+          roughness: 0.2,
+        })
+      )
+    );
+    glassBox.position.y = 23.5;
+    tower.add(glassBox);
+    const cap = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(14, 1.1, 14)), tallyRedMat);
+    cap.position.y = 26.2;
+    tower.add(cap);
+    group.add(tower);
+  }
+
+  // ============================================================================
+  // 19. ANIMATED TV BROADCAST HELICOPTER
+  // ============================================================================
+  const heliGroup = new THREE.Group();
+  const heliBodyMat = trackMat(
+    new THREE.MeshStandardMaterial({ color: 0xf8fafc, roughness: 0.3, metalness: 0.35 })
+  );
+  const heliAccentMat = trackMat(
+    new THREE.MeshStandardMaterial({ color: 0xe10600, roughness: 0.35, metalness: 0.25 })
+  );
+  const heliGlassMat = trackMat(
+    new THREE.MeshStandardMaterial({ color: 0x0f172a, roughness: 0.12, metalness: 0.85 })
+  );
+
+  const fuselage = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(1.75, 1.55, 4.4)), heliBodyMat);
+  heliGroup.add(fuselage);
+
+  const canopy = new THREE.Mesh(trackGeo(new THREE.SphereGeometry(0.92, 12, 10)), heliGlassMat);
+  canopy.scale.set(0.95, 0.85, 1.35);
+  canopy.position.set(0, 0.08, -1.9);
+  heliGroup.add(canopy);
+
+  const stripe = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(1.82, 0.36, 4.1)), heliAccentMat);
+  stripe.position.set(0, -0.1, 0);
+  heliGroup.add(stripe);
+
+  const tailBoom = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.42, 0.45, 4.8)), heliBodyMat);
+  tailBoom.position.set(0, 0.25, 4.3);
+  heliGroup.add(tailBoom);
+
+  const tailFin = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.16, 1.45, 0.95)), heliAccentMat);
+  tailFin.position.set(0, 0.85, 6.4);
+  heliGroup.add(tailFin);
+
+  [-0.92, 0.92].forEach((sx) => {
+    const skid = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(0.06, 0.06, 3.6, 6)), archSteelMat);
+    skid.rotation.x = Math.PI / 2;
+    skid.position.set(sx, -1.12, -0.2);
+    heliGroup.add(skid);
+  });
+
+  const camGimbal = new THREE.Mesh(trackGeo(new THREE.SphereGeometry(0.32, 10, 10)), heliGlassMat);
+  camGimbal.position.set(0, -0.88, -2.05);
+  heliGroup.add(camGimbal);
+
+  const mainRotor = new THREE.Group();
+  mainRotor.position.set(0, 1.05, 0);
+  const rotorMast = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(0.12, 0.16, 0.55, 8)), archSteelMat);
+  rotorMast.position.y = -0.15;
+  mainRotor.add(rotorMast);
+  for (let b = 0; b < 2; b++) {
+    const blade = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(8.8, 0.04, 0.28)), archSteelMat);
+    blade.rotation.y = (b * Math.PI) / 2;
+    mainRotor.add(blade);
+  }
+  heliGroup.add(mainRotor);
+
+  const tailRotor = new THREE.Group();
+  tailRotor.position.set(0.24, 0.85, 6.45);
+  const tBlade = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.04, 1.65, 0.14)), archSteelMat);
+  tailRotor.add(tBlade);
+  heliGroup.add(tailRotor);
+
+  const heliStrobeMat = trackMat(
+    new THREE.MeshStandardMaterial({
+      color: 0xff2222,
+      emissive: new THREE.Color(0xef4444),
+      emissiveIntensity: 2.0,
+    })
+  );
+  const heliStrobe = new THREE.Mesh(trackGeo(new THREE.SphereGeometry(0.14, 6, 6)), heliStrobeMat);
+  heliStrobe.position.set(0, 1.62, 6.4);
+  heliGroup.add(heliStrobe);
+
+  heliGroup.scale.setScalar(1.35);
+  group.add(heliGroup);
+
+  const heliCenterX = (minX + maxX) * 0.5;
+  const heliCenterZ = (minZ + maxZ) * 0.5;
+  const heliRadX = Math.max(95, (maxX - minX) * 0.42);
+  const heliRadZ = Math.max(95, (maxZ - minZ) * 0.42);
+
+  const updateScenery = (
+    timeSec: number,
+    racePhase: 'countdown' | 'racing' | 'pitting' | 'finished' | 'dnf',
+    hasYellowFlag: boolean
+  ) => {
+    gridCrewsGroup.visible = racePhase === 'countdown';
+
+    // Update FIA corner marshal LED flag panels
+    for (let i = 0; i < marshalPanelMats.length; i++) {
+      const m = marshalPanelMats[i];
+      if (hasYellowFlag) {
+        m.color.setHex(0xfacc15);
+        m.emissive.setHex(0xfacc15);
+        m.emissiveIntensity = Math.sin(timeSec * 12 + i * 0.5) > 0 ? 3.2 : 0.3;
+      } else if (racePhase === 'countdown') {
+        m.color.setHex(0xf59e0b);
+        m.emissive.setHex(0xf59e0b);
+        m.emissiveIntensity = 1.25;
+      } else if (racePhase === 'finished') {
+        const alt = Math.sin(timeSec * 8 + i) > 0;
+        m.color.setHex(alt ? 0x10b981 : 0xf8fafc);
+        m.emissive.setHex(alt ? 0x10b981 : 0xf8fafc);
+        m.emissiveIntensity = 2.1;
+      } else {
+        m.color.setHex(0x10b981);
+        m.emissive.setHex(0x10b981);
+        m.emissiveIntensity = 0.85;
+      }
+    }
+
+    // Orbit TV broadcast helicopter & spin rotors
+    const orbitAng = timeSec * 0.085;
+    const hx = heliCenterX + Math.cos(orbitAng) * heliRadX;
+    const hz = heliCenterZ + Math.sin(orbitAng) * heliRadZ;
+    const hy = 46 + Math.sin(timeSec * 0.48) * 3.8;
+    const vx = -Math.sin(orbitAng) * heliRadX;
+    const vz = Math.cos(orbitAng) * heliRadZ;
+    heliGroup.position.set(hx, hy, hz);
+    heliGroup.rotation.set(0.08, Math.atan2(-vx, -vz), -0.14);
+    mainRotor.rotation.y = timeSec * 36;
+    tailRotor.rotation.x = timeSec * 48;
+    heliStrobeMat.emissiveIntensity = Math.sin(timeSec * 10) > 0.35 ? 3.0 : 0.1;
+
+    // Rotate Ferris wheels & gentle Monaco harbor swells
+    for (let i = 0; i < animatedFerrisWheels.length; i++) {
+      animatedFerrisWheels[i].rotation.z = timeSec * 0.065;
+    }
+    for (let i = 0; i < animatedYachts.length; i++) {
+      const yItem = animatedYachts[i];
+      yItem.group.position.y = yItem.baseY + Math.sin(timeSec * 1.1 + yItem.phase) * 0.14;
+      yItem.group.rotation.z = Math.sin(timeSec * 0.85 + yItem.phase) * 0.018;
+      yItem.group.rotation.x = Math.cos(timeSec * 0.72 + yItem.phase) * 0.012;
+    }
+  };
+
   const minimapPath: Array<{ x: number; z: number }> = [];
   for (let i = 0; i < sampleCount; i += 4) {
     minimapPath.push({ x: samples[i].point.x, z: samples[i].point.z });
@@ -1552,6 +2331,7 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
     findClosestSample,
     getPitLaneCenter,
     updateSpectators,
+    updateScenery,
     dispose: () => {
       asphaltTex.dispose();
       signTextures.forEach((t) => t.dispose());

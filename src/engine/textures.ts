@@ -13,6 +13,8 @@ export interface TextureBundle {
   brake100: THREE.CanvasTexture;
   brake50: THREE.CanvasTexture;
   drsBoard: THREE.CanvasTexture;
+  steeringDisplay: THREE.CanvasTexture;
+  aeroWheelCover: THREE.CanvasTexture;
   tireSidewalls: Record<TireCompound, THREE.CanvasTexture>;
   dispose: () => void;
 }
@@ -88,17 +90,19 @@ export function createProceduralTextures(maxAnisotropy: number): TextureBundle {
   curbCtx.fillRect(0, 0, 18, 256);
   const curb = finishTexture(curbC, aniso, 1, 1);
 
-  // 3. Carbon Fiber Weave
+  // 3. 2x2 Diagonal Carbon-Fiber Twill Weave
   const [carbC, carbCtx] = makeCanvas(128, 128);
-  carbCtx.fillStyle = '#14171d';
+  carbCtx.fillStyle = '#11141a';
   carbCtx.fillRect(0, 0, 128, 128);
   for (let y = 0; y < 128; y += 8) {
     for (let x = 0; x < 128; x += 8) {
-      carbCtx.fillStyle = (x + y) % 16 === 0 ? '#232833' : '#101217';
+      const phase = ((x + y) >> 3) % 4;
+      carbCtx.fillStyle =
+        phase === 0 ? '#2b3240' : phase === 1 ? '#1e232e' : phase === 2 ? '#12151c' : '#181c25';
       carbCtx.fillRect(x, y, 7, 7);
     }
   }
-  const carbon = finishTexture(carbC, aniso, 4, 4);
+  const carbon = finishTexture(carbC, aniso, 6, 6);
 
   // 4. Start/Finish Checkered Line & Grid Boxes
   const [sfC, sfCtx] = makeCanvas(512, 128);
@@ -163,7 +167,67 @@ export function createProceduralTextures(maxAnisotropy: number): TextureBundle {
   const brake50 = makeBoard('50', '#e10600', '#f8fafc');
   const drsBoard = makeBoard('DRS', '#064e3b', '#10b981');
 
-  // 8. Tire Sidewalls per Compound
+  // 8. Cockpit Steering Wheel Multi-LED OLED Display
+  const [swC, swCtx] = makeCanvas(256, 128);
+  swCtx.fillStyle = '#070a10';
+  swCtx.fillRect(0, 0, 256, 128);
+  swCtx.strokeStyle = '#334155';
+  swCtx.lineWidth = 4;
+  swCtx.strokeRect(4, 4, 248, 120);
+  // 15 Shift LEDs across top bar
+  for (let i = 0; i < 15; i++) {
+    swCtx.fillStyle = i < 5 ? '#10b981' : i < 10 ? '#ef4444' : '#38bdf8';
+    swCtx.fillRect(14 + i * 15.5, 10, 11, 11);
+  }
+  swCtx.fillStyle = '#10b981';
+  swCtx.font = 'bold 20px monospace';
+  swCtx.fillText('-0.14', 18, 52);
+  swCtx.fillStyle = '#38bdf8';
+  swCtx.fillText('ERS 88%', 156, 52);
+  swCtx.fillStyle = '#f8fafc';
+  swCtx.font = 'bold 54px monospace';
+  swCtx.textAlign = 'center';
+  swCtx.fillText('4', 128, 96);
+  swCtx.textAlign = 'left';
+  swCtx.fillStyle = '#f59e0b';
+  swCtx.font = 'bold 16px monospace';
+  swCtx.fillText('BB 56.5', 16, 112);
+  swCtx.fillText('STR 3', 176, 112);
+  const steeringDisplay = finishTexture(swC, aniso, 1, 1);
+  steeringDisplay.wrapS = THREE.ClampToEdgeWrapping;
+  steeringDisplay.wrapT = THREE.ClampToEdgeWrapping;
+
+  // 9. Sculpted F1 Aero Wheel Cover Texture (carbon disc + radial aero vanes)
+  const [wcC, wcCtx] = makeCanvas(256, 256);
+  wcCtx.fillStyle = '#141820';
+  wcCtx.fillRect(0, 0, 256, 256);
+  const wGrad = wcCtx.createRadialGradient(128, 128, 16, 128, 128, 124);
+  wGrad.addColorStop(0, '#2a303d');
+  wGrad.addColorStop(0.6, '#151922');
+  wGrad.addColorStop(1, '#0d1017');
+  wcCtx.fillStyle = wGrad;
+  wcCtx.beginPath();
+  wcCtx.arc(128, 128, 124, 0, Math.PI * 2);
+  wcCtx.fill();
+  wcCtx.strokeStyle = '#475569';
+  wcCtx.lineWidth = 4;
+  for (let i = 0; i < 10; i++) {
+    const a = (i / 10) * Math.PI * 2;
+    wcCtx.beginPath();
+    wcCtx.moveTo(128 + Math.cos(a) * 34, 128 + Math.sin(a) * 34);
+    wcCtx.lineTo(128 + Math.cos(a + 0.18) * 114, 128 + Math.sin(a + 0.18) * 114);
+    wcCtx.stroke();
+  }
+  wcCtx.strokeStyle = '#94a3b8';
+  wcCtx.lineWidth = 3;
+  wcCtx.beginPath();
+  wcCtx.arc(128, 128, 92, 0, Math.PI * 2);
+  wcCtx.stroke();
+  const aeroWheelCover = finishTexture(wcC, aniso, 1, 1);
+  aeroWheelCover.wrapS = THREE.ClampToEdgeWrapping;
+  aeroWheelCover.wrapT = THREE.ClampToEdgeWrapping;
+
+  // 10. Tire Sidewalls per Compound
   const tireSidewalls = {} as Record<TireCompound, THREE.CanvasTexture>;
   (Object.keys(TIRE_COMPOUND_SPECS) as TireCompound[]).forEach((comp) => {
     const spec = TIRE_COMPOUND_SPECS[comp];
@@ -171,32 +235,35 @@ export function createProceduralTextures(maxAnisotropy: number): TextureBundle {
     tctx.fillStyle = '#121316';
     tctx.fillRect(0, 0, 256, 256);
 
-    // Outer compound stripe ring
+    // Outer compound stripe ring (dual F1 Pirelli-style arcs)
     tctx.strokeStyle = spec.color;
     tctx.lineWidth = 14;
     tctx.beginPath();
-    tctx.arc(128, 128, 96, 0, Math.PI * 2);
+    tctx.arc(128, 128, 100, 0.18, Math.PI - 0.18);
+    tctx.stroke();
+    tctx.beginPath();
+    tctx.arc(128, 128, 100, Math.PI + 0.18, Math.PI * 2 - 0.18);
     tctx.stroke();
 
-    // Inner wheel hub dark metallic ring
-    tctx.fillStyle = '#1e222a';
+    // Inner aero rim ring
+    tctx.fillStyle = '#1a1e26';
     tctx.beginPath();
-    tctx.arc(128, 128, 64, 0, Math.PI * 2);
+    tctx.arc(128, 128, 72, 0, Math.PI * 2);
     tctx.fill();
 
-    // Spoke marks
-    tctx.strokeStyle = '#64748b';
-    tctx.lineWidth = 5;
-    for (let s = 0; s < 5; s++) {
-      const ang = (s / 5) * Math.PI * 2;
+    // Radial aero cover louvers
+    tctx.strokeStyle = '#475569';
+    tctx.lineWidth = 4;
+    for (let s = 0; s < 8; s++) {
+      const ang = (s / 8) * Math.PI * 2;
       tctx.beginPath();
-      tctx.moveTo(128 + Math.cos(ang) * 16, 128 + Math.sin(ang) * 16);
-      tctx.lineTo(128 + Math.cos(ang) * 58, 128 + Math.sin(ang) * 58);
+      tctx.moveTo(128 + Math.cos(ang) * 20, 128 + Math.sin(ang) * 20);
+      tctx.lineTo(128 + Math.cos(ang + 0.14) * 66, 128 + Math.sin(ang + 0.14) * 66);
       tctx.stroke();
     }
 
     // Center wheel nut
-    tctx.fillStyle = comp === 'soft' ? '#ef4444' : '#cbd5e1';
+    tctx.fillStyle = comp === 'soft' ? '#ef4444' : '#e2e8f0';
     tctx.beginPath();
     tctx.arc(128, 128, 14, 0, Math.PI * 2);
     tctx.fill();
@@ -218,6 +285,8 @@ export function createProceduralTextures(maxAnisotropy: number): TextureBundle {
     brake100,
     brake50,
     drsBoard,
+    steeringDisplay,
+    aeroWheelCover,
     tireSidewalls,
     dispose: () => {
       asphalt.dispose();
@@ -230,6 +299,8 @@ export function createProceduralTextures(maxAnisotropy: number): TextureBundle {
       brake100.dispose();
       brake50.dispose();
       drsBoard.dispose();
+      steeringDisplay.dispose();
+      aeroWheelCover.dispose();
       Object.values(tireSidewalls).forEach((t) => t.dispose());
     },
   };

@@ -875,7 +875,7 @@ export class MultiplayerRoomManager {
     room.snapshotAccum = 0;
     room.simTimer = setInterval(() => {
       this.stepRoomSimulation(room);
-    }, 33);
+    }, 25);
   }
 
   private returnRoomToLobby(client: AuthedClient) {
@@ -1056,7 +1056,7 @@ export class MultiplayerRoomManager {
     }
 
     room.snapshotAccum += dt;
-    if (room.snapshotAccum >= 0.048) {
+    if (room.snapshotAccum >= 0.032) {
       room.snapshotAccum = 0;
       this.broadcastRaceSnapshot(room);
     }

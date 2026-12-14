@@ -84,6 +84,17 @@ interface RacerAgent {
   targetSteer?: number;
   targetDrs?: boolean;
   targetErs?: boolean;
+  rxPos?: THREE.Vector3;
+  rxVel?: THREE.Vector3;
+  rxHeading?: number;
+  rxSteer?: number;
+  rxPacketAge?: number;
+  rxSampleHint?: number;
+  predPos?: THREE.Vector3;
+  predVel?: THREE.Vector3;
+  predHeading?: number;
+  visualOffset?: THREE.Vector3;
+  hasRemotePacket?: boolean;
 }
 
 interface DebrisParticle {
@@ -669,6 +680,17 @@ export class RaceEngine {
         targetSteer: 0,
         targetDrs: false,
         targetErs: false,
+        rxPos: startPos.clone(),
+        rxVel: new THREE.Vector3(),
+        rxHeading: heading,
+        rxSteer: 0,
+        rxPacketAge: 0,
+        rxSampleHint: sampleIdx,
+        predPos: startPos.clone(),
+        predVel: new THREE.Vector3(),
+        predHeading: heading,
+        visualOffset: new THREE.Vector3(),
+        hasRemotePacket: false,
       };
       this.racers.push(agent);
       if (entry.isPlayer) {
@@ -879,10 +901,57 @@ export class RaceEngine {
       if (!agent || agent.isPlayer) continue;
 
       const wasRetired = agent.car.retired;
-      agent.targetPos?.set(remote.x, remote.y, remote.z);
-      agent.targetVel?.set(remote.vx, 0, remote.vz);
-      agent.targetHeading = remote.heading;
-      agent.targetSteer = remote.steerAngle;
+
+      // Only reset remote prediction anchor when kinematics actually changed (prevents stale snapshot snap-backs!)
+      const rxP = agent.rxPos!;
+      const rxV = agent.rxVel!;
+      const posChanged =
+        Math.abs(remote.x - rxP.x) > 1e-3 ||
+        Math.abs(remote.z - rxP.z) > 1e-3 ||
+        Math.abs(remote.y - rxP.y) > 2e-3;
+      const velChanged =
+        Math.abs(remote.vx - rxV.x) > 1e-2 || Math.abs(remote.vz - rxV.z) > 1e-2;
+      const angChanged =
+        Math.abs(remote.heading - (agent.rxHeading ?? 0)) > 1e-3 ||
+        Math.abs(remote.steerAngle - (agent.rxSteer ?? 0)) > 2e-3;
+
+      if (!agent.hasRemotePacket || posChanged || velChanged || angChanged) {
+        rxP.set(remote.x, remote.y, remote.z);
+        rxV.set(remote.vx, 0, remote.vz);
+        agent.rxHeading = remote.heading;
+        agent.rxSteer = remote.steerAngle;
+        agent.rxPacketAge = 0;
+
+        agent.targetPos?.set(remote.x, remote.y, remote.z);
+        agent.targetVel?.set(remote.vx, 0, remote.vz);
+        agent.targetHeading = remote.heading;
+        agent.targetSteer = remote.steerAngle;
+
+        const predPos = agent.predPos!;
+        const predVel = agent.predVel!;
+        const visOff = agent.visualOffset!;
+
+        if (!agent.hasRemotePacket || agent.car.position.distanceToSquared(rxP) > 256) {
+          agent.hasRemotePacket = true;
+          predPos.copy(rxP);
+          predVel.copy(rxV);
+          agent.predHeading = remote.heading;
+          visOff.set(0, 0, 0);
+          agent.car.position.copy(rxP);
+          agent.car.velocity.copy(rxV);
+          agent.car.heading = remote.heading;
+        } else {
+          // Preserve current rendered location as error offset and decay it smoothly onto the new anchor
+          visOff.subVectors(agent.car.position, rxP);
+          if (visOff.lengthSq() > 100) {
+            visOff.setLength(10);
+          }
+          predPos.copy(rxP);
+          predVel.copy(rxV);
+          agent.predHeading = remote.heading;
+        }
+      }
+
       agent.targetDrs = remote.drsActive;
       agent.targetErs = remote.ersActive;
       agent.car.rpm = remote.rpm;
@@ -2272,34 +2341,62 @@ export class RaceEngine {
     const pCar = this.playerAgent.car;
     const sinH = Math.sin(pCar.heading);
     const cosH = Math.cos(pCar.heading);
-    const speedKmh = pCar.velocity.length() * 3.6;
+    const speedMs = pCar.velocity.length();
+    const speedKmh = speedMs * 3.6;
+
+    // Subtle speed-sense aero buffeting + realistic curb/gravel vibration (non-broadcast views only)
+    let shakeX = 0;
+    let shakeY = 0;
+    let shakeRoll = 0;
+    if (!this.paused && !pCar.retired && this.cameraMode !== 'broadcast' && speedKmh > 22) {
+      const spd01 = THREE.MathUtils.clamp(speedKmh / 310, 0, 1);
+      const t = performance.now() * 0.001;
+      if (pCar.offTrack) {
+        const amp = 0.052 * spd01;
+        shakeX = Math.sin(t * 47) * amp;
+        shakeY = Math.cos(t * 59) * amp * 1.15;
+        shakeRoll = Math.sin(t * 37) * 0.009 * spd01;
+      } else if (pCar.onCurb) {
+        const amp = 0.032 * spd01;
+        shakeX = Math.sin(t * 62) * amp * 0.65;
+        shakeY = Math.cos(t * 74) * amp;
+        shakeRoll = Math.sin(t * 53) * 0.006 * spd01;
+      } else if (speedKmh > 285) {
+        const aeroAmp = ((speedKmh - 285) / 80) * 0.012;
+        shakeX = Math.sin(t * 43) * aeroAmp;
+        shakeY = Math.cos(t * 51) * aeroAmp;
+      }
+    }
 
     // Hide helmet in Cockpit cam so view isn't occluded
     this.playerAgent.rig.helmetGroup.visible = this.cameraMode !== 'cockpit';
     if (this.cameraMode === 'cockpit') {
       _v1.set(-sinH, 0, -cosH); // fwd
-      _camPos.copy(pCar.position).add(new THREE.Vector3(sinH * -0.02, 0.71, cosH * -0.02));
+      _camPos.copy(pCar.position).add(_v2.set(sinH * -0.02 + shakeX * 0.45, 0.71 + shakeY * 0.55, cosH * -0.02));
       _camTarget.copy(_camPos).addScaledVector(_v1, 22);
       _camTarget.y -= 0.8;
-      this.currentCamFov = THREE.MathUtils.damp(this.currentCamFov, 74 + speedKmh * 0.03, 8, dt);
+      this.currentCamFov = THREE.MathUtils.damp(this.currentCamFov, 73 + (speedKmh / 350) * 14, 8, dt);
       this.camera.position.copy(_camPos);
       this.camera.lookAt(_camTarget);
+      if (shakeRoll !== 0) this.camera.rotateZ(shakeRoll);
     } else if (this.cameraMode === 'tcam') {
       _v1.set(-sinH, 0, -cosH);
-      _camPos.copy(pCar.position).add(new THREE.Vector3(sinH * 0.42, 1.24, cosH * 0.42));
+      _camPos.copy(pCar.position).add(_v2.set(sinH * 0.42 + shakeX * 0.6, 1.24 + shakeY * 0.7, cosH * 0.42));
       _camTarget.copy(pCar.position).addScaledVector(_v1, 24);
       _camTarget.y += 0.4;
-      this.currentCamFov = THREE.MathUtils.damp(this.currentCamFov, 70 + speedKmh * 0.035, 8, dt);
+      this.currentCamFov = THREE.MathUtils.damp(this.currentCamFov, 69 + (speedKmh / 350) * 15, 8, dt);
       this.camera.position.copy(_camPos);
       this.camera.lookAt(_camTarget);
+      if (shakeRoll !== 0) this.camera.rotateZ(shakeRoll);
     } else if (this.cameraMode === 'nose') {
       _v1.set(-sinH, 0, -cosH);
-      _camPos.copy(pCar.position).add(new THREE.Vector3(-sinH * 1.9, 0.44, -cosH * 1.9));
+      _camPos.copy(pCar.position).add(_v2.set(-sinH * 1.9 + shakeX * 0.5, 0.44 + shakeY * 0.55, -cosH * 1.9));
       _camTarget.copy(pCar.position).addScaledVector(_v1, 28);
       _camTarget.y += 0.25;
-      this.currentCamFov = THREE.MathUtils.damp(this.currentCamFov, 78 + speedKmh * 0.03, 8, dt);
+      this.currentCamFov = THREE.MathUtils.damp(this.currentCamFov, 77 + (speedKmh / 350) * 14, 8, dt);
       this.camera.position.copy(_camPos);
       this.camera.lookAt(_camTarget);
+      if (shakeRoll !== 0) this.camera.rotateZ(shakeRoll);
     } else if (this.cameraMode === 'broadcast') {
       if (Math.abs(pCar.lastSampleIdx - this.broadcastSampleIdx) > 48) {
         this.broadcastSampleIdx = pCar.lastSampleIdx;
@@ -2307,22 +2404,22 @@ export class RaceEngine {
         this.broadcastAnchor
           .copy(sp.point)
           .addScaledVector(sp.right, this.track.halfWidth + 14)
-          .add(new THREE.Vector3(0, 11, 0));
+          .add(_v2.set(0, 11, 0));
       }
       this.camera.position.lerp(this.broadcastAnchor, 1 - Math.exp(-4 * dt));
       this.currentCamFov = THREE.MathUtils.damp(this.currentCamFov, 44, 6, dt);
       this.camera.lookAt(pCar.position.x, pCar.position.y + 0.6, pCar.position.z);
     } else {
-      // Chase Cam with velocity-vector blend, smooth damping, speed FOV widening, and subtle turn banking
+      // Chase Cam with velocity-vector blend, smooth damping, speed FOV widening, curb shake & corner banking
       _v1.set(-sinH, 0, -cosH);
       const horizSpeedSq = pCar.velocity.x * pCar.velocity.x + pCar.velocity.z * pCar.velocity.z;
       if (horizSpeedSq > 144) {
         _v2.set(pCar.velocity.x, 0, pCar.velocity.z).normalize();
         _v1.lerp(_v2, 0.28).normalize();
       }
-      const trailDist = 6.2 + (speedKmh / 350) * 1.2;
+      const trailDist = 6.1 + (speedKmh / 350) * 1.35;
       _camPos.copy(pCar.position).addScaledVector(_v1, -trailDist);
-      _camPos.y += 2.35;
+      _camPos.y += 2.32;
 
       _camTarget.copy(pCar.position).addScaledVector(_v1, 9.5);
       _camTarget.y += 0.85;
@@ -2341,12 +2438,22 @@ export class RaceEngine {
         this.smoothCamLook.z = THREE.MathUtils.damp(this.smoothCamLook.z, _camTarget.z, 15, dt);
       }
 
-      this.currentCamFov = THREE.MathUtils.damp(this.currentCamFov, 62 + (speedKmh / 350) * 16, 6, dt);
-      this.currentCamRoll = THREE.MathUtils.damp(this.currentCamRoll, pCar.gForceLat * 0.016, 8, dt);
+      const drsBoostFov = pCar.drsActive ? 3.5 : 0;
+      this.currentCamFov = THREE.MathUtils.damp(
+        this.currentCamFov,
+        61 + (speedKmh / 350) * 18 + drsBoostFov,
+        6,
+        dt
+      );
+      this.currentCamRoll = THREE.MathUtils.damp(this.currentCamRoll, pCar.gForceLat * 0.017, 8, dt);
 
-      this.camera.position.copy(this.smoothCamPos);
+      this.camera.position.set(
+        this.smoothCamPos.x + shakeX,
+        this.smoothCamPos.y + shakeY,
+        this.smoothCamPos.z
+      );
       this.camera.lookAt(this.smoothCamLook);
-      this.camera.rotateZ(this.currentCamRoll);
+      this.camera.rotateZ(this.currentCamRoll + shakeRoll);
     }
 
     this.camera.fov = this.currentCamFov;
@@ -2661,12 +2768,24 @@ export class RaceEngine {
           }
         }
 
-        // Allow revving engine on grid!
+        // Allow revving engine on grid with live audio feedback!
         this.playerAgent.car.rpm = THREE.MathUtils.damp(
           this.playerAgent.car.rpm,
           4200 + activeInputs.throttle * 7800,
           14,
           dt
+        );
+        this.audio.update(
+          this.playerAgent.car.rpm,
+          this.paused ? 0 : activeInputs.throttle,
+          0,
+          this.rainIntensity,
+          this.assists.audioVolume,
+          this.assists.muted || this.paused,
+          !this.paused,
+          false,
+          false,
+          0
         );
       } else {
         if (!this.isMultiplayer) {
@@ -2855,7 +2974,10 @@ export class RaceEngine {
                 this.rainIntensity,
                 this.assists.audioVolume,
                 this.assists.muted || agent.car.retired || this.paused,
-                !agent.car.retired && !this.paused
+                !agent.car.retired && !this.paused,
+                agent.car.onCurb,
+                agent.car.offTrack,
+                agent.car.velocity.length()
               );
             } else if (events.wallImpactSpeed > 4.5 && events.impactWorldPos) {
               this.spawnDebris(
@@ -2879,17 +3001,71 @@ export class RaceEngine {
           this.resolveCarCollisions();
         }
 
-        // Smooth dead-reckoning & interpolation for remote multiplayer cars
+        // Smooth spline-guided prediction & error-decay interpolation for remote multiplayer cars
         if (this.isMultiplayer) {
           for (const agent of this.racers) {
-            if (agent.isPlayer || !agent.targetPos || !agent.targetVel) continue;
-            agent.targetPos.addScaledVector(agent.targetVel, dt);
-            agent.car.position.x = THREE.MathUtils.damp(agent.car.position.x, agent.targetPos.x, 18, dt);
-            agent.car.position.y = THREE.MathUtils.damp(agent.car.position.y, agent.targetPos.y, 18, dt);
-            agent.car.position.z = THREE.MathUtils.damp(agent.car.position.z, agent.targetPos.z, 18, dt);
-            agent.car.velocity.lerp(agent.targetVel, 1 - Math.exp(-16 * dt));
+            if (agent.isPlayer || !agent.predPos || !agent.predVel || !agent.visualOffset) continue;
 
-            // Estimate carbon brake glow for remote multiplayer opponents via deceleration delta
+            const age = (agent.rxPacketAge ?? 0) + dt;
+            agent.rxPacketAge = age;
+
+            const predPos = agent.predPos;
+            const predVel = agent.predVel;
+            const visOff = agent.visualOffset;
+            const predSpd = Math.hypot(predVel.x, predVel.z);
+
+            if (age < 0.45 && predSpd > 0.4) {
+              // Follow local track curvature softly so cars corner cleanly between Firestore/WS packets
+              const closest = this.track.findClosestSample(
+                predPos.x,
+                predPos.y,
+                predPos.z,
+                agent.rxSampleHint
+              );
+              agent.rxSampleHint = closest.sample.index;
+
+              // Gently align velocity & heading toward local track tangent when moving forward on track
+              const tDirX = closest.sample.tangent.x;
+              const tDirZ = closest.sample.tangent.z;
+              const velDotTrack = predVel.x * tDirX + predVel.z * tDirZ;
+              if (velDotTrack > predSpd * 0.45) {
+                const trackYaw = Math.atan2(-tDirX, -tDirZ);
+                let yawErr = trackYaw - (agent.predHeading ?? agent.car.heading);
+                while (yawErr > Math.PI) yawErr -= Math.PI * 2;
+                while (yawErr < -Math.PI) yawErr += Math.PI * 2;
+                const steerYawRate =
+                  -(agent.targetSteer ?? 0) * Math.min(1.6, predSpd * 0.032) + yawErr * 2.2;
+                const dYaw = THREE.MathUtils.clamp(steerYawRate, -2.6, 2.6) * dt;
+                agent.predHeading = (agent.predHeading ?? agent.car.heading) + dYaw;
+
+                // Rotate velocity vector gently with predicted cornering heading
+                const cosD = Math.cos(dYaw);
+                const sinD = Math.sin(dYaw);
+                const nvx = predVel.x * cosD + predVel.z * sinD;
+                const nvz = -predVel.x * sinD + predVel.z * cosD;
+                predVel.x = nvx;
+                predVel.z = nvz;
+              }
+
+              predPos.x += predVel.x * dt;
+              predPos.z += predVel.z * dt;
+              predPos.y = THREE.MathUtils.damp(predPos.y, closest.sample.point.y, 16, dt);
+            } else if (age >= 0.45) {
+              // Packet stalled: smoothly coast down rather than flying off-track
+              const coast = Math.exp(-3.5 * dt);
+              predVel.multiplyScalar(coast);
+              predPos.x += predVel.x * dt;
+              predPos.z += predVel.z * dt;
+            }
+
+            // Decay visual residual smoothly for jitter-free frame-to-frame motion
+            const decay = Math.exp(-12.5 * dt);
+            visOff.multiplyScalar(decay);
+
+            agent.car.position.copy(predPos).add(visOff);
+            agent.car.velocity.lerp(predVel, 1 - Math.exp(-16 * dt));
+
+            // Estimate carbon brake glow & suspension pitch/roll for remote cars
             const curSpd = agent.car.velocity.length();
             const decelRate = (agent.lastSpeedMs - curSpd) / Math.max(0.01, dt);
             agent.lastSpeedMs = curSpd;
@@ -2899,8 +3075,20 @@ export class RaceEngine {
               0,
               1
             );
+            agent.car.suspensionPitch = THREE.MathUtils.damp(
+              agent.car.suspensionPitch,
+              THREE.MathUtils.clamp(-decelRate * 0.0012, -0.025, 0.025),
+              12,
+              dt
+            );
+            agent.car.suspensionRoll = THREE.MathUtils.damp(
+              agent.car.suspensionRoll,
+              THREE.MathUtils.clamp((agent.targetSteer ?? 0) * (curSpd / 75) * 0.032, -0.035, 0.035),
+              10,
+              dt
+            );
 
-            let hDiff = (agent.targetHeading ?? agent.car.heading) - agent.car.heading;
+            let hDiff = (agent.predHeading ?? agent.targetHeading ?? agent.car.heading) - agent.car.heading;
             while (hDiff > Math.PI) hDiff -= Math.PI * 2;
             while (hDiff < -Math.PI) hDiff += Math.PI * 2;
             agent.car.heading += hDiff * (1 - Math.exp(-18 * dt));
@@ -2956,10 +3144,13 @@ export class RaceEngine {
       this.updateWeather(dt);
       this.updateCamera(dt);
 
-      // Animate Spectators, Pit-Entry Chevron Lights, 3D Pit Crew & Podium Ceremony
+      // Animate Spectators, Scenery (Helicopter, Marshal LED Flag Panels, Ferris Wheels, Yachts, Grid Crew)
       const crowdExcitement =
         this.podiumCeremonyMode !== 'none' ? 1.0 : this.racePhase === 'countdown' ? 0.6 : 0.25;
-      this.track.updateSpectators(this.raceElapsed, crowdExcitement);
+      const sceneryTime = this.racePhase === 'countdown' ? this.countdownTimer : this.raceElapsed;
+      const hasYellowFlag = this.racers.some((r) => r.car.retired);
+      this.track.updateSpectators(sceneryTime, crowdExcitement);
+      this.track.updateScenery(sceneryTime, this.racePhase, hasYellowFlag);
 
       if (this.podiumCeremonyMode !== 'none') {
         this.podiumElapsed += dt;
@@ -3049,7 +3240,7 @@ export class RaceEngine {
 
     if (this.isMultiplayer) {
       this.mpTelemetrySendAccum += dt;
-      if (this.mpTelemetrySendAccum >= 0.048) {
+      if (this.mpTelemetrySendAccum >= 0.032) {
         this.mpTelemetrySendAccum = 0;
         this.sendMultiplayerTelemetryNow();
       }

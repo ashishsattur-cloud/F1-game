@@ -105,6 +105,9 @@ export default function RaceHUD({
   const [showPodiumStandings, setShowPodiumStandings] = useState(false);
   const [showLeaderboard, setShowLeaderboard] = useState(true);
   const [towerGapMode, setTowerGapMode] = useState<'interval' | 'leader'>('interval');
+  const [lightsOutBanner, setLightsOutBanner] = useState(false);
+  const prevPhaseRef = useRef<string | null>(null);
+  const lightsOutTimerRef = useRef<number | null>(null);
   const { isFullscreen, supported: fullscreenSupported, toggleFullscreen } = useFullscreen(false);
   const [minimapPit, setMinimapPit] = useState<ReturnType<RaceEngine['getMinimapInfo']> | null>(
     null
@@ -179,6 +182,12 @@ export default function RaceHUD({
       assistsRef.current,
       (snap) => {
         setTelemetry(snap);
+        if (prevPhaseRef.current === 'countdown' && snap.racePhase === 'racing') {
+          setLightsOutBanner(true);
+          if (lightsOutTimerRef.current) window.clearTimeout(lightsOutTimerRef.current);
+          lightsOutTimerRef.current = window.setTimeout(() => setLightsOutBanner(false), 1850);
+        }
+        prevPhaseRef.current = snap.racePhase;
         if (snap.racePhase === 'dnf') {
           setDnfSummary(snap);
           setShowPitPanel(false);
@@ -230,6 +239,7 @@ export default function RaceHUD({
       : undefined;
 
     return () => {
+      if (lightsOutTimerRef.current) window.clearTimeout(lightsOutTimerRef.current);
       unsubscribeMp?.();
       engine.dispose();
       engineRef.current = null;
@@ -544,14 +554,14 @@ export default function RaceHUD({
       {telemetry && (
         <div className="pointer-events-none absolute top-4 left-1/2 -translate-x-1/2 z-10 flex flex-col items-center gap-2">
           {telemetry.racePhase === 'countdown' && (
-            <div className="bg-[#0B0D11]/95 border border-white/15 rounded-xl px-6 py-4 flex flex-col items-center gap-3">
+            <div className="bg-[#0B0D11]/95 border border-white/15 rounded-xl px-6 py-4 flex flex-col items-center gap-3 shadow-2xl transition-all duration-200">
               <div className="flex items-center gap-3">
                 {[0, 1, 2, 3, 4].map((idx) => (
                   <div
                     key={idx}
-                    className={`w-6 h-6 rounded-full border ${
+                    className={`w-6 h-6 rounded-full border transition-all duration-100 ${
                       idx < telemetry.countdownLights
-                        ? 'bg-[#E10600] border-red-300 shadow-[0_0_16px_rgba(225,6,0,0.85)]'
+                        ? 'bg-[#E10600] border-red-300 shadow-[0_0_18px_rgba(225,6,0,0.9)] scale-105'
                         : 'bg-[#1a0a0a] border-white/15'
                     }`}
                   />
@@ -559,6 +569,14 @@ export default function RaceHUD({
               </div>
               <div className="font-display text-xs uppercase tracking-widest text-slate-300">
                 Hold Throttle · Wait For Lights Out
+              </div>
+            </div>
+          )}
+
+          {lightsOutBanner && telemetry.racePhase === 'racing' && (
+            <div className="bg-[#0B0D11]/94 border border-emerald-400/80 rounded-lg px-6 py-2.5 shadow-2xl">
+              <div className="font-display text-sm font-bold uppercase tracking-widest text-emerald-400">
+                Lights Out &amp; Away We Go
               </div>
             </div>
           )}

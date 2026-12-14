@@ -695,8 +695,8 @@ export class FirestoreMultiplayerTransport {
       frame.finished || frame.retired
         ? 450
         : this.roomDoc.status === 'countdown'
-          ? 380
-          : 110;
+          ? 340
+          : 85;
 
     if (frame.finished || frame.retired || now - this.lastTelemetryUploadMs >= minIntervalMs) {
       void this.flushTelemetry();
@@ -933,6 +933,7 @@ export class FirestoreMultiplayerTransport {
         next.set(c.uid, c);
       });
       this.humanCars = next;
+      this.pumpSnapshot();
     });
 
     if (room.settings.fillWithAi && this.uid !== room.hostUid) {
@@ -940,6 +941,7 @@ export class FirestoreMultiplayerTransport {
         if (snap.exists()) {
           const pack = snap.data() as { cars?: MultiplayerCarNetState[] };
           this.remoteAiCars = Array.isArray(pack.cars) ? pack.cars : [];
+          this.pumpSnapshot();
         }
       });
     }
@@ -1232,11 +1234,11 @@ export class FirestoreMultiplayerTransport {
       }
     }
 
-    // Sync AI pack at ~8 Hz
+    // Sync AI pack at ~10 Hz
     if (
       room.settings.fillWithAi &&
       !this.hostAiWriting &&
-      now - this.hostLastAiWriteMs >= 120
+      now - this.hostLastAiWriteMs >= 95
     ) {
       this.hostLastAiWriteMs = now;
       this.hostAiWriting = true;
