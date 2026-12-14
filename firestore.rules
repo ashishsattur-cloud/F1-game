@@ -476,8 +476,6 @@ service cloud.firestore {
         && isValidPairId(pairId)
         && (resource == null || request.auth.uid in existing().memberUids);
       allow list: if isSignedIn()
-        && existing().memberUids is list
-        && existing().memberUids.size() == 2
         && request.auth.uid in existing().memberUids;
       allow create: if isSignedIn()
         && isValidPairId(pairId)

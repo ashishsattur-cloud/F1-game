@@ -776,11 +776,48 @@ export default function MultiplayerLobbyPanel({
                 <span className="text-[10px] font-mono text-slate-400">1-Click Invite</span>
               </div>
 
-              {acceptedFriends.length === 0 ? (
+              {incomingFriendRequests.length > 0 && (
+                <div className="space-y-1.5">
+                  {incomingFriendRequests.map((req) => (
+                    <div
+                      key={req.pairId}
+                      className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded bg-[#131720] border border-emerald-500/40 text-xs"
+                    >
+                      <div className="min-w-0">
+                        <div className="text-white font-semibold truncate">
+                          {req.from.driverName} ({req.from.driverCode})
+                        </div>
+                        <div className="text-[10px] font-mono text-emerald-300">
+                          Friend Request
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-1 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => void onAcceptFriendRequest(req.pairId)}
+                          className="px-2 py-0.5 rounded bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-semibold cursor-pointer"
+                        >
+                          Accept
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void onRemoveFriendship(req.pairId)}
+                          className="p-1 rounded bg-[#1B202C] hover:bg-[#252c3b] text-slate-300 cursor-pointer"
+                          title="Decline"
+                        >
+                          <X className="w-3 h-3" />
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {acceptedFriends.length === 0 && incomingFriendRequests.length === 0 ? (
                 <div className="text-[11px] text-slate-400 py-1">
                   No saved friends yet. Add friends via Driver Profile or from any room roster.
                 </div>
-              ) : (
+              ) : acceptedFriends.length > 0 ? (
                 <div className="space-y-1.5 max-h-28 overflow-y-auto pr-1">
                   {acceptedFriends.map((friend) => {
                     const alreadyInRoom = room.players.some((p) => p.uid === friend.uid);
@@ -836,7 +873,7 @@ export default function MultiplayerLobbyPanel({
                     );
                   })}
                 </div>
-              )}
+              ) : null}
 
               <div className="pt-2 border-t border-white/10 space-y-1.5">
                 <div className="text-[11px] text-slate-400">Or Invite via Friend ID</div>

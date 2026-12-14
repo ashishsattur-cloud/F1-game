@@ -2088,12 +2088,23 @@ export default function PaddockHub({
                                 disabled={friendActionBusy === pairId}
                                 onClick={async () => {
                                   setFriendActionBusy(pairId);
-                                  await onAcceptFriendRequest(pairId);
-                                  setFriendActionFeedback({
-                                    ok: true,
-                                    text: `${target.driverName} added to Saved Friends.`,
-                                  });
-                                  setFriendActionBusy(null);
+                                  try {
+                                    await onAcceptFriendRequest(pairId);
+                                    setFriendActionFeedback({
+                                      ok: true,
+                                      text: `${target.driverName} added to Saved Friends.`,
+                                    });
+                                  } catch (err) {
+                                    setFriendActionFeedback({
+                                      ok: false,
+                                      text:
+                                        err instanceof Error
+                                          ? err.message
+                                          : 'Could not accept friend request.',
+                                    });
+                                  } finally {
+                                    setFriendActionBusy(null);
+                                  }
                                 }}
                                 className="px-2.5 py-1 rounded bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-semibold cursor-pointer shrink-0"
                               >
@@ -2109,16 +2120,27 @@ export default function PaddockHub({
                                 disabled={friendActionBusy === pairId}
                                 onClick={async () => {
                                   setFriendActionBusy(pairId);
-                                  const res = await onSendFriendRequest({
-                                    uid: target.uid,
-                                    driverName: target.driverName,
-                                    driverCode: target.driverCode,
-                                    driverNumber: target.driverNumber,
-                                    friendCode: target.friendCode,
-                                    teamId: target.teamId,
-                                  });
-                                  setFriendActionFeedback({ ok: res.ok, text: res.message });
-                                  setFriendActionBusy(null);
+                                  try {
+                                    const res = await onSendFriendRequest({
+                                      uid: target.uid,
+                                      driverName: target.driverName,
+                                      driverCode: target.driverCode,
+                                      driverNumber: target.driverNumber,
+                                      friendCode: target.friendCode,
+                                      teamId: target.teamId,
+                                    });
+                                    setFriendActionFeedback({ ok: res.ok, text: res.message });
+                                  } catch (err) {
+                                    setFriendActionFeedback({
+                                      ok: false,
+                                      text:
+                                        err instanceof Error
+                                          ? err.message
+                                          : 'Unable to send friend request.',
+                                    });
+                                  } finally {
+                                    setFriendActionBusy(null);
+                                  }
                                 }}
                                 className="px-3 py-1 rounded bg-[#E10600] hover:bg-[#c50500] disabled:opacity-50 text-white text-[11px] font-semibold flex items-center gap-1.5 cursor-pointer shrink-0"
                               >
