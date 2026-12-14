@@ -33,6 +33,7 @@ import {
 } from './physics';
 import { InputManager } from './input';
 import { ProceduralF1Audio } from './audio';
+import { voiceMesh } from '../store/voiceMesh';
 
 export interface RaceEngineMultiplayerHooks {
   localUid: string;
@@ -2775,6 +2776,8 @@ export class RaceEngine {
           14,
           dt
         );
+        const duckFactor =
+          this.isMultiplayer && voiceMesh.isAnyoneSpeakingForDucking() ? 0.34 : 1.0;
         this.audio.update(
           this.playerAgent.car.rpm,
           this.paused ? 0 : activeInputs.throttle,
@@ -2785,7 +2788,8 @@ export class RaceEngine {
           !this.paused,
           false,
           false,
-          0
+          0,
+          duckFactor
         );
       } else {
         if (!this.isMultiplayer) {
@@ -2966,7 +2970,9 @@ export class RaceEngine {
                 this.offTrackAccum = Math.max(0, this.offTrackAccum - subDt * 0.5);
               }
 
-              // Audio continuous update (silenced engine when retired/DNF or paused)
+              // Audio continuous update (silenced engine when retired/DNF or paused, ducked on friend voice)
+              const duckFactor =
+                this.isMultiplayer && voiceMesh.isAnyoneSpeakingForDucking() ? 0.34 : 1.0;
               this.audio.update(
                 agent.car.rpm,
                 agent.car.retired || this.paused ? 0 : pInputs.throttle,
@@ -2977,7 +2983,8 @@ export class RaceEngine {
                 !agent.car.retired && !this.paused,
                 agent.car.onCurb,
                 agent.car.offTrack,
-                agent.car.velocity.length()
+                agent.car.velocity.length(),
+                duckFactor
               );
             } else if (events.wallImpactSpeed > 4.5 && events.impactWorldPos) {
               this.spawnDebris(

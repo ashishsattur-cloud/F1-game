@@ -28,6 +28,7 @@ import type {
   MultiplayerRoomState,
   MultiplayerServerMessage,
   MultiplayerStandingEntry,
+  VoiceSignalPayload,
 } from '../src/types/multiplayer.ts';
 
 const ROOM_CODE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
@@ -336,7 +337,61 @@ export class MultiplayerRoomManager {
       case 'race:telemetry':
         this.ingestTelemetry(client, msg.frame);
         return;
+
+      case 'voice:signal':
+        this.relayVoiceSignal(client, msg.targetUid, msg.payload);
+        return;
     }
+  }
+
+  private relayVoiceSignal(
+    client: AuthedClient,
+    targetUid: unknown,
+    rawPayload: unknown
+  ) {
+    if (!client.roomCode || typeof targetUid !== 'string' || !targetUid || targetUid === client.uid) {
+      return;
+    }
+    const room = this.rooms.get(client.roomCode);
+    if (!room || !room.players.has(client.uid)) return;
+    const targetPlayer = room.players.get(targetUid);
+    if (!targetPlayer || !targetPlayer.connected || !targetPlayer.ws) return;
+    if (!rawPayload || typeof rawPayload !== 'object') return;
+
+    const p = rawPayload as Record<string, unknown>;
+    let sanitized: VoiceSignalPayload | null = null;
+    if ((p.kind === 'offer' || p.kind === 'answer') && typeof p.sdp === 'string') {
+      if (p.sdp.length > 0 && p.sdp.length <= 24000) {
+        sanitized = { kind: p.kind, sdp: p.sdp };
+      }
+    } else if (p.kind === 'ice' && p.candidate && typeof p.candidate === 'object') {
+      const c = p.candidate as Record<string, unknown>;
+      if (typeof c.candidate === 'string' && c.candidate.length <= 2048) {
+        const cleanCand: RTCIceCandidateInit = {
+          candidate: c.candidate,
+          ...(typeof c.sdpMid === 'string' && c.sdpMid.length <= 64 ? { sdpMid: c.sdpMid } : {}),
+          ...(typeof c.sdpMLineIndex === 'number' &&
+          Number.isFinite(c.sdpMLineIndex) &&
+          c.sdpMLineIndex >= 0 &&
+          c.sdpMLineIndex <= 16
+            ? { sdpMLineIndex: Math.round(c.sdpMLineIndex) }
+            : {}),
+          ...(typeof c.usernameFragment === 'string' && c.usernameFragment.length <= 128
+            ? { usernameFragment: c.usernameFragment }
+            : {}),
+        };
+        sanitized = { kind: 'ice', candidate: cleanCand };
+      }
+    } else if (p.kind === 'mic_state') {
+      sanitized = { kind: 'mic_state', micActive: Boolean(p.micActive) };
+    }
+
+    if (!sanitized) return;
+    sendMsg(targetPlayer.ws, {
+      type: 'voice:signal',
+      fromUid: client.uid,
+      payload: sanitized,
+    });
   }
 
   private generateRoomCode(): string {

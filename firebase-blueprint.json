@@ -620,6 +620,47 @@
         }
       },
       "required": ["eventId", "roomCode", "hostUid", "seq", "event", "createdAt"]
+    },
+    "MultiplayerVoiceSignalDoc": {
+      "title": "MultiplayerVoiceSignalDoc",
+      "description": "Ephemeral room-scoped WebRTC signaling message (SDP offer/answer, ICE candidate, or mic state) exchanged strictly between joined members of a multiplayer room.",
+      "type": "object",
+      "properties": {
+        "signalId": {
+          "type": "string",
+          "maxLength": 96,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "roomCode": {
+          "type": "string",
+          "maxLength": 6,
+          "pattern": "^[A-Z0-9]{6}$"
+        },
+        "fromUid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "toUid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "kind": {
+          "type": "string",
+          "enum": ["offer", "answer", "ice", "mic_state"],
+          "maxLength": 16
+        },
+        "body": {
+          "type": "string",
+          "maxLength": 24576
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["signalId", "roomCode", "fromUid", "toUid", "kind", "body", "createdAt"]
     }
   },
   "firestore": {
@@ -688,6 +729,12 @@
         "$ref": "#/entities/MultiplayerCollisionEventDoc"
       },
       "description": "Host-emitted car-to-car physical bump and damage events for cloud multiplayer races."
+    },
+    "/multiplayerRooms/{roomCode}/voiceSignals/{signalId}": {
+      "schema": {
+        "$ref": "#/entities/MultiplayerVoiceSignalDoc"
+      },
+      "description": "Ephemeral room-scoped WebRTC voice signaling payloads exchanged strictly between active members of the same multiplayer room."
     }
   }
 }

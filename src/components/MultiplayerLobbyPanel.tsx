@@ -4,11 +4,15 @@ import {
   Copy,
   Flag,
   LogOut,
+  Mic,
+  MicOff,
   Send,
   Shield,
   UserCheck,
   UserPlus,
   Users,
+  Volume2,
+  VolumeX,
   Wifi,
   WifiOff,
   X,
@@ -39,6 +43,7 @@ import {
   sendRoomInviteToUid,
 } from '../store/cloudCareer';
 import { multiplayerClient } from '../store/multiplayerClient';
+import { voiceMesh, type VoiceMeshSnapshot } from '../store/voiceMesh';
 
 interface MultiplayerLobbyPanelProps {
   career: CareerState;
@@ -121,6 +126,11 @@ export default function MultiplayerLobbyPanel({
   const [invitingUid, setInvitingUid] = useState<string | null>(null);
   const [inviteFeedback, setInviteFeedback] = useState<{ ok: boolean; text: string } | null>(null);
   const [friendBusyPairId, setFriendBusyPairId] = useState<string | null>(null);
+  const [voice, setVoice] = useState<VoiceMeshSnapshot>(() => voiceMesh.getSnapshot());
+
+  useEffect(() => {
+    return voiceMesh.subscribe(setVoice);
+  }, []);
 
   useEffect(() => {
     return multiplayerClient.subscribe({
@@ -385,19 +395,54 @@ export default function MultiplayerLobbyPanel({
             </div>
           </div>
 
-          <button
-            onClick={() => multiplayerClient.leaveRoom()}
-            className="px-3.5 py-2 rounded-md bg-[#1B202C] hover:bg-[#252c3b] border border-white/15 text-xs font-semibold text-slate-200 flex items-center gap-1.5 cursor-pointer"
-          >
-            <LogOut className="w-3.5 h-3.5" />
-            Leave Room
-          </button>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              disabled={voice.localMicPending}
+              onClick={() => void voiceMesh.toggleMic()}
+              title={
+                voice.localMicActive
+                  ? 'Voice Mic Live (Encrypted) — Click to Mute'
+                  : 'Voice Mic Muted — Click to Talk'
+              }
+              aria-label={voice.localMicActive ? 'Mute Microphone' : 'Unmute Microphone'}
+              className={`p-2 rounded-md border transition-colors cursor-pointer flex items-center justify-center ${
+                voice.localMicPending
+                  ? 'bg-[#1B202C] border-amber-400/60 text-amber-300'
+                  : voice.localMicActive
+                    ? voice.localSpeaking
+                      ? 'bg-emerald-500/25 border-emerald-400 text-emerald-300 shadow-[0_0_12px_rgba(16,185,129,0.35)]'
+                      : 'bg-emerald-600/20 border-emerald-400/80 text-emerald-300 hover:bg-emerald-600/30'
+                    : 'bg-[#1B202C] border-red-500/45 text-red-400 hover:border-red-400 hover:text-red-300'
+              }`}
+            >
+              {voice.localMicActive ? (
+                <Mic className="w-4 h-4" />
+              ) : (
+                <MicOff className="w-4 h-4" />
+              )}
+            </button>
+
+            <button
+              onClick={() => multiplayerClient.leaveRoom()}
+              className="px-3.5 py-2 rounded-md bg-[#1B202C] hover:bg-[#252c3b] border border-white/15 text-xs font-semibold text-slate-200 flex items-center gap-1.5 cursor-pointer"
+            >
+              <LogOut className="w-3.5 h-3.5" />
+              Leave Room
+            </button>
+          </div>
         </div>
 
-        {errorMsg && (
+        {(errorMsg || voice.micError) && (
           <div className="px-3.5 py-2 rounded-lg bg-red-500/12 border border-red-500/35 text-xs text-red-200 flex items-center justify-between gap-2">
-            <span>{errorMsg}</span>
-            <button onClick={() => setErrorMsg(null)} className="text-red-300 hover:text-white cursor-pointer">
+            <span>{voice.micError || errorMsg}</span>
+            <button
+              onClick={() => {
+                setErrorMsg(null);
+                voiceMesh.clearError();
+              }}
+              className="text-red-300 hover:text-white cursor-pointer"
+            >
               <X className="w-3.5 h-3.5" />
             </button>
           </div>
@@ -536,11 +581,19 @@ export default function MultiplayerLobbyPanel({
                   const relation = !isMe ? friendshipByOtherUid.get(p.uid) : undefined;
                   const busy =
                     !isMe && friendBusyPairId === getFriendshipPairId(accountMeta.uid, p.uid);
+                  const peerVoice = !isMe ? voice.peers[p.uid] : undefined;
+                  const isSpeakingNow = isMe
+                    ? voice.localSpeaking
+                    : Boolean(peerVoice?.isSpeaking);
                   return (
                     <div
                       key={p.uid}
-                      className={`px-3.5 py-2 flex items-center justify-between gap-2 text-xs ${
-                        isMe ? 'bg-[#E10600]/12' : ''
+                      className={`px-3.5 py-2 flex items-center justify-between gap-2 text-xs transition-colors ${
+                        isSpeakingNow
+                          ? 'bg-emerald-500/12'
+                          : isMe
+                            ? 'bg-[#E10600]/12'
+                            : ''
                       }`}
                     >
                       <div className="flex items-center gap-2.5 min-w-0">
@@ -563,6 +616,49 @@ export default function MultiplayerLobbyPanel({
                         )}
                       </div>
                       <div className="flex items-center gap-2.5 font-mono text-[11px] shrink-0">
+                        {isMe ? (
+                          <span
+                            className={`flex items-center gap-1 ${
+                              voice.localSpeaking
+                                ? 'text-emerald-300'
+                                : voice.localMicActive
+                                  ? 'text-emerald-400/80'
+                                  : 'text-slate-500'
+                            }`}
+                            title={voice.localMicActive ? 'Your Mic is Live' : 'Your Mic is Muted'}
+                          >
+                            {voice.localMicActive ? (
+                              <Mic className="w-3.5 h-3.5" />
+                            ) : (
+                              <MicOff className="w-3.5 h-3.5" />
+                            )}
+                          </span>
+                        ) : (
+                          p.connected && (
+                            <button
+                              type="button"
+                              onClick={() => voiceMesh.togglePeerMute(p.uid)}
+                              title={
+                                peerVoice?.locallyMuted
+                                  ? `Unmute ${p.driverName}`
+                                  : `Mute ${p.driverName}`
+                              }
+                              className={`p-1 rounded border transition-colors cursor-pointer ${
+                                peerVoice?.locallyMuted
+                                  ? 'bg-red-500/15 border-red-500/45 text-red-400 hover:border-red-400'
+                                  : peerVoice?.isSpeaking
+                                    ? 'bg-emerald-500/20 border-emerald-400 text-emerald-300'
+                                    : 'bg-[#1B202C] border-white/10 text-slate-300 hover:border-white/30'
+                              }`}
+                            >
+                              {peerVoice?.locallyMuted ? (
+                                <VolumeX className="w-3.5 h-3.5" />
+                              ) : (
+                                <Volume2 className="w-3.5 h-3.5" />
+                              )}
+                            </button>
+                          )
+                        )}
                         {!isMe && (
                           relation?.status === 'accepted' ? (
                             <span className="text-[10px] text-cyan-300 flex items-center gap-1">

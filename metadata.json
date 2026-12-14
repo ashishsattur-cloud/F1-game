@@ -1,6 +1,6 @@
 {
   "name": "Apex Grid GP",
   "description": "3D Formula 1 racing game with realistic sim-cade physics, 8-speed gearbox, 5 camera modes, 4 iconic circuits, dynamic weather, component-level damage, gamepad support, and Career Mode.",
-  "requestFramePermissions": [],
+  "requestFramePermissions": ["microphone"],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

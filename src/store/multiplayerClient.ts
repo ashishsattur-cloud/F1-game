@@ -9,6 +9,7 @@ import type {
   MultiplayerRoomState,
   MultiplayerServerMessage,
   MultiplayerStandingEntry,
+  VoiceSignalPayload,
 } from '../types/multiplayer';
 import { FirestoreMultiplayerTransport } from './firestoreMultiplayer';
 
@@ -27,6 +28,7 @@ export interface MultiplayerSessionCallbacks {
     fastestLapDriverCode: string | null;
     fastestLapTime: number | null;
   }) => void;
+  onVoiceSignal?: (fromUid: string, payload: VoiceSignalPayload) => void;
   onError?: (message: string) => void;
 }
 
@@ -87,6 +89,12 @@ class MultiplayerSocketService {
         l.onRaceFinished?.(data);
       }
     },
+    onVoiceSignal: (fromUid, payload) => {
+      if (this.transport !== 'firestore') return;
+      for (const l of this.listeners) {
+        l.onVoiceSignal?.(fromUid, payload);
+      }
+    },
     onError: (msg) => {
       if (this.transport !== 'firestore') return;
       this.emitError(msg);
@@ -116,6 +124,19 @@ class MultiplayerSocketService {
 
   public getTransport(): MultiplayerTransportKind {
     return this.transport;
+  }
+
+  public getUid(): string | null {
+    return this.user?.uid ?? null;
+  }
+
+  public async getAuthToken(): Promise<string | null> {
+    if (!this.user) return null;
+    try {
+      return await this.user.getIdToken();
+    } catch {
+      return null;
+    }
   }
 
   public updateIdentity(
@@ -241,6 +262,9 @@ class MultiplayerSocketService {
         return;
       case 'race:telemetry':
         this.firestoreTransport.sendTelemetry(msg.frame);
+        return;
+      case 'voice:signal':
+        void this.firestoreTransport.sendVoiceSignal(msg.targetUid, msg.payload);
         return;
     }
   }
@@ -472,6 +496,12 @@ class MultiplayerSocketService {
           });
         }
         return;
+
+      case 'voice:signal':
+        for (const l of this.listeners) {
+          l.onVoiceSignal?.(msg.fromUid, msg.payload);
+        }
+        return;
     }
   }
 
@@ -544,6 +574,10 @@ class MultiplayerSocketService {
 
   public sendTelemetry(frame: ClientTelemetryFrame) {
     this.sendRaw({ type: 'race:telemetry', frame });
+  }
+
+  public sendVoiceSignal(targetUid: string, payload: VoiceSignalPayload) {
+    this.sendRaw({ type: 'voice:signal', targetUid, payload });
   }
 }
 

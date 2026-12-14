@@ -38,6 +38,58 @@ async function startServer() {
     res.json({ ok: true });
   });
 
+  app.get('/api/voice-ice', async (req, res) => {
+    const authHeader = req.headers.authorization;
+    if (!authHeader || !authHeader.startsWith('Bearer ')) {
+      res.status(401).json({ error: 'Authentication required.' });
+      return;
+    }
+    const idToken = authHeader.slice(7).trim();
+    if (!idToken) {
+      res.status(401).json({ error: 'Authentication required.' });
+      return;
+    }
+    try {
+      await adminAuth.verifyIdToken(idToken);
+    } catch {
+      res.status(401).json({ error: 'Invalid session token.' });
+      return;
+    }
+
+    const iceServers: Array<{
+      urls: string | string[];
+      username?: string;
+      credential?: string;
+    }> = [
+      {
+        urls: [
+          'stun:stun.l.google.com:19302',
+          'stun:stun1.l.google.com:19302',
+          'stun:stun.cloudflare.com:3478',
+        ],
+      },
+    ];
+
+    const turnUrlsRaw = (process.env.VOICE_TURN_URLS || '').trim();
+    const turnUser = (process.env.VOICE_TURN_USERNAME || '').trim();
+    const turnCred = (process.env.VOICE_TURN_CREDENTIAL || '').trim();
+    if (turnUrlsRaw) {
+      const urls = turnUrlsRaw
+        .split(',')
+        .map((u) => u.trim())
+        .filter(Boolean);
+      if (urls.length > 0) {
+        iceServers.push({
+          urls,
+          ...(turnUser ? { username: turnUser } : {}),
+          ...(turnCred ? { credential: turnCred } : {}),
+        });
+      }
+    }
+
+    res.json({ iceServers });
+  });
+
   if (!isProduction) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
@@ -57,7 +109,7 @@ async function startServer() {
   const wss = new WebSocketServer({
     server,
     path: '/ws',
-    maxPayload: 32 * 1024,
+    maxPayload: 64 * 1024,
   });
 
   const roomManager = new MultiplayerRoomManager();

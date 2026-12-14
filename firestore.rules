@@ -648,6 +648,50 @@ service cloud.firestore {
           && isValidId(eventId)
           && get(/databases/$(database)/documents/multiplayerRooms/$(roomCode)).data.hostUid == request.auth.uid;
       }
+
+      // Room-Scoped Encrypted WebRTC Voice Signaling (Direct peer-to-peer offers, answers, ICE & mic state)
+      match /voiceSignals/{signalId} {
+        allow get: if isSignedIn()
+          && isValidRoomCode(roomCode)
+          && isValidId(signalId)
+          && (resource.data.fromUid == request.auth.uid || resource.data.toUid == request.auth.uid)
+          && exists(/databases/$(database)/documents/multiplayerRooms/$(roomCode)/players/$(request.auth.uid));
+        allow list: if isSignedIn()
+          && isValidRoomCode(roomCode)
+          && resource.data.roomCode == roomCode
+          && resource.data.toUid == request.auth.uid
+          && exists(/databases/$(database)/documents/multiplayerRooms/$(roomCode)/players/$(request.auth.uid));
+        allow create: if isSignedIn()
+          && isValidRoomCode(roomCode)
+          && isValidId(signalId)
+          && incoming().keys().hasAll(['signalId', 'roomCode', 'fromUid', 'toUid', 'kind', 'body', 'createdAt'])
+          && incoming().keys().hasOnly(['signalId', 'roomCode', 'fromUid', 'toUid', 'kind', 'body', 'createdAt'])
+          && incoming().signalId is string
+          && incoming().signalId == signalId
+          && incoming().signalId.size() <= 96
+          && incoming().roomCode is string
+          && incoming().roomCode == roomCode
+          && isValidId(incoming().fromUid)
+          && incoming().fromUid == request.auth.uid
+          && isValidId(incoming().toUid)
+          && incoming().toUid != incoming().fromUid
+          && incoming().kind in ['offer', 'answer', 'ice', 'mic_state']
+          && incoming().body is string
+          && incoming().body.size() >= 1
+          && incoming().body.size() <= 24576
+          && incoming().createdAt == request.time
+          && exists(/databases/$(database)/documents/multiplayerRooms/$(roomCode)/players/$(request.auth.uid))
+          && exists(/databases/$(database)/documents/multiplayerRooms/$(roomCode)/players/$(incoming().toUid));
+        allow update: if false;
+        allow delete: if isSignedIn()
+          && isValidRoomCode(roomCode)
+          && isValidId(signalId)
+          && (
+            resource.data.toUid == request.auth.uid ||
+            resource.data.fromUid == request.auth.uid ||
+            get(/databases/$(database)/documents/multiplayerRooms/$(roomCode)).data.hostUid == request.auth.uid
+          );
+      }
     }
   }
 }

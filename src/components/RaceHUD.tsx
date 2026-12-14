@@ -7,6 +7,8 @@ import {
   Flag,
   Gamepad2,
   Maximize2,
+  Mic,
+  MicOff,
   Minimize2,
   Pause,
   Play,
@@ -18,6 +20,7 @@ import {
   VolumeX,
   Wifi,
   Wrench,
+  X,
 } from 'lucide-react';
 import {
   AssistSettings,
@@ -32,6 +35,7 @@ import { CIRCUITS, TIRE_COMPOUND_SPECS } from '../data/teamsAndCircuits';
 import { UpgradeMultipliers } from '../engine/physics';
 import { RaceEngine } from '../engine/RaceEngine';
 import { multiplayerClient } from '../store/multiplayerClient';
+import { voiceMesh, type VoiceMeshSnapshot } from '../store/voiceMesh';
 import { useFullscreen } from '../utils/fullscreen';
 
 interface RaceHUDProps {
@@ -109,9 +113,15 @@ export default function RaceHUD({
   const prevPhaseRef = useRef<string | null>(null);
   const lightsOutTimerRef = useRef<number | null>(null);
   const { isFullscreen, supported: fullscreenSupported, toggleFullscreen } = useFullscreen(false);
+  const [voice, setVoice] = useState<VoiceMeshSnapshot>(() => voiceMesh.getSnapshot());
   const [minimapPit, setMinimapPit] = useState<ReturnType<RaceEngine['getMinimapInfo']> | null>(
     null
   );
+
+  useEffect(() => {
+    if (!isMultiplayer) return;
+    return voiceMesh.subscribe(setVoice);
+  }, [isMultiplayer]);
 
   const assistsRef = useRef(assists);
   assistsRef.current = assists;
@@ -435,10 +445,14 @@ export default function RaceHUD({
               <div className="divide-y divide-white/[0.04]">
                 {telemetry.standings.map((s, idx) => {
                   const isFl = telemetry.fastestLapDriverId === s.id;
-                  const isRemoteHuman =
+                  const gridHuman = isMultiplayer
+                    ? config.multiplayer?.gridOrder.find((g) => g.id === s.id && g.isHuman)
+                    : undefined;
+                  const isRemoteHuman = Boolean(gridHuman && !s.isPlayer);
+                  const peerVoice = isRemoteHuman ? voice.peers[s.id] : undefined;
+                  const isSpeaking =
                     isMultiplayer &&
-                    !s.isPlayer &&
-                    config.multiplayer?.gridOrder.some((g) => g.id === s.id && g.isHuman);
+                    (s.isPlayer ? voice.localSpeaking : Boolean(peerVoice?.isSpeaking));
                   const prevDriver = idx > 0 ? telemetry.standings[idx - 1] : null;
                   const intervalSec =
                     idx === 0
@@ -452,11 +466,13 @@ export default function RaceHUD({
                     <div
                       key={s.id}
                       className={`flex items-center justify-between px-2 py-[3px] text-[10.5px] font-mono tabular-nums ${
-                        s.isPlayer
-                          ? 'bg-[#E10600]/28 text-white font-semibold'
-                          : s.retired
-                            ? 'text-slate-500 bg-[#0B0D11]/60'
-                            : 'text-slate-200'
+                        isSpeaking
+                          ? 'bg-emerald-500/24 text-white font-semibold'
+                          : s.isPlayer
+                            ? 'bg-[#E10600]/28 text-white font-semibold'
+                            : s.retired
+                              ? 'text-slate-500 bg-[#0B0D11]/60'
+                              : 'text-slate-200'
                       }`}
                     >
                       <div className="flex items-center gap-1.5 min-w-0">
@@ -477,6 +493,45 @@ export default function RaceHUD({
                           <span className="text-[8px] font-bold text-cyan-300 bg-cyan-950/80 px-1 rounded-[2px]">
                             FRD
                           </span>
+                        )}
+                        {isSpeaking && (
+                          <Volume2
+                            className="w-3 h-3 text-emerald-300 shrink-0"
+                            aria-label="Speaking"
+                          />
+                        )}
+                        {isRemoteHuman && (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              e.currentTarget.blur();
+                              voiceMesh.togglePeerMute(s.id);
+                            }}
+                            title={
+                              peerVoice?.locallyMuted
+                                ? `Unmute ${s.name}`
+                                : `Mute ${s.name}`
+                            }
+                            aria-label={
+                              peerVoice?.locallyMuted
+                                ? `Unmute ${s.name}`
+                                : `Mute ${s.name}`
+                            }
+                            className={`p-0.5 rounded transition-colors cursor-pointer shrink-0 ${
+                              peerVoice?.locallyMuted
+                                ? 'text-red-400 hover:text-red-300'
+                                : peerVoice?.isSpeaking
+                                  ? 'text-emerald-300'
+                                  : 'text-slate-400 hover:text-white'
+                            }`}
+                          >
+                            {peerVoice?.locallyMuted ? (
+                              <VolumeX className="w-3 h-3" />
+                            ) : (
+                              <Volume2 className="w-3 h-3 opacity-60 hover:opacity-100" />
+                            )}
+                          </button>
                         )}
                         {s.drsActive && !s.retired && (
                           <span className="text-[8px] font-bold text-emerald-300 bg-emerald-950/90 px-1 rounded-[2px]">
@@ -530,25 +585,6 @@ export default function RaceHUD({
         </div>
       )}
 
-      {/* Team Radio Transmission Card (Right-top below camera bar, zero collision with Left Timing Tower) */}
-      {telemetry && telemetry.podiumCeremonyMode === 'none' && telemetry.activeRadio && !showPitPanel && (
-        <div className="pointer-events-none absolute top-16 right-4 z-10 w-80 bg-[#0B0D11]/94 border border-white/15 rounded-md px-3.5 py-2.5 shadow-xl">
-          <div className="flex items-center justify-between text-[10px] font-mono uppercase tracking-wider mb-1">
-            <div className="flex items-center gap-1.5 text-white font-semibold">
-              <Radio className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
-              <span
-                className="inline-block w-2 h-2 rounded-[2px] shrink-0"
-                style={{ backgroundColor: telemetry.activeRadio.accentColor }}
-              />
-              <span>{telemetry.activeRadio.senderLabel}</span>
-            </div>
-            <span className="text-cyan-400">TEAM RADIO</span>
-          </div>
-          <div className="text-xs text-slate-100 leading-snug">
-            &ldquo;{telemetry.activeRadio.message}&rdquo;
-          </div>
-        </div>
-      )}
 
       {/* Top-Center: Lights-Out Gantry, In-Pit Tire Picker, DRS, Pit Limiter & Warnings */}
       {telemetry && (
@@ -731,6 +767,38 @@ export default function RaceHUD({
             Pit
           </button>
 
+          {isMultiplayer && (
+            <button
+              type="button"
+              disabled={voice.localMicPending}
+              onClick={(e) => {
+                e.currentTarget.blur();
+                void voiceMesh.toggleMic();
+              }}
+              className={`p-2 rounded-lg border transition-colors cursor-pointer ${
+                voice.localMicPending
+                  ? 'bg-[#0B0D11]/88 border-amber-400/60 text-amber-300'
+                  : voice.localMicActive
+                    ? voice.localSpeaking
+                      ? 'bg-emerald-500/25 border-emerald-400 text-emerald-300 shadow-[0_0_12px_rgba(16,185,129,0.4)]'
+                      : 'bg-emerald-600/25 border-emerald-400/80 text-emerald-300 hover:bg-emerald-600/35'
+                    : 'bg-[#0B0D11]/88 border-red-500/50 text-red-400 hover:border-red-400 hover:text-red-300'
+              }`}
+              title={
+                voice.localMicActive
+                  ? 'Voice Mic Live — Press to Mute'
+                  : 'Voice Mic Muted — Press to Talk'
+              }
+              aria-label={voice.localMicActive ? 'Mute Microphone' : 'Unmute Microphone'}
+            >
+              {voice.localMicActive ? (
+                <Mic className="w-4 h-4" />
+              ) : (
+                <MicOff className="w-4 h-4" />
+              )}
+            </button>
+          )}
+
           <button
             onClick={() => onUpdateAssists({ ...assists, muted: !assists.muted })}
             className="p-2 rounded-lg bg-[#0B0D11]/88 border border-white/12 text-slate-200 hover:text-white cursor-pointer"
@@ -761,6 +829,68 @@ export default function RaceHUD({
             {paused ? <Play className="w-4 h-4" /> : <Pause className="w-4 h-4" />}
           </button>
         </div>
+      )}
+
+      {/* Top-Right Stacked Cards below HUD controls: Voice Speakers, Mic Error & Team Radio (never overlap) */}
+      {(telemetry?.podiumCeremonyMode ?? 'none') === 'none' && !showPitPanel && (
+        (() => {
+          const activeSpeakers = isMultiplayer
+            ? (config.multiplayer?.gridOrder ?? [])
+                .filter((g) => {
+                  if (!g.isHuman || !g.uid) return false;
+                  if (g.uid === localUid) return voice.localSpeaking;
+                  return Boolean(voice.peers[g.uid]?.isSpeaking);
+                })
+                .map((g) => g.code)
+            : [];
+          const hasVoiceUi = isMultiplayer && (Boolean(voice.micError) || activeSpeakers.length > 0);
+          const hasRadio = Boolean(telemetry?.activeRadio);
+
+          if (!hasVoiceUi && !hasRadio) return null;
+
+          return (
+            <div className="pointer-events-none absolute top-16 right-4 z-10 flex flex-col items-end gap-2">
+              {isMultiplayer && activeSpeakers.length > 0 && (
+                <div className="bg-[#0B0D11]/92 border border-emerald-400/50 rounded-md px-2.5 py-1 flex items-center gap-1.5 text-[11px] font-mono text-emerald-300 shadow-lg">
+                  <Volume2 className="w-3.5 h-3.5 shrink-0" />
+                  <span>{activeSpeakers.join(' · ')}</span>
+                </div>
+              )}
+
+              {isMultiplayer && voice.micError && (
+                <div className="pointer-events-auto bg-[#0B0D11]/94 border border-red-500/50 rounded-md px-3 py-1.5 flex items-center gap-2 text-[11px] text-red-200 shadow-lg">
+                  <span>{voice.micError}</span>
+                  <button
+                    type="button"
+                    onClick={() => voiceMesh.clearError()}
+                    className="text-red-300 hover:text-white cursor-pointer"
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                </div>
+              )}
+
+              {telemetry?.activeRadio && (
+                <div className="w-80 bg-[#0B0D11]/94 border border-white/15 rounded-md px-3.5 py-2.5 shadow-xl">
+                  <div className="flex items-center justify-between text-[10px] font-mono uppercase tracking-wider mb-1">
+                    <div className="flex items-center gap-1.5 text-white font-semibold">
+                      <Radio className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
+                      <span
+                        className="inline-block w-2 h-2 rounded-[2px] shrink-0"
+                        style={{ backgroundColor: telemetry.activeRadio.accentColor }}
+                      />
+                      <span>{telemetry.activeRadio.senderLabel}</span>
+                    </div>
+                    <span className="text-cyan-400">TEAM RADIO</span>
+                  </div>
+                  <div className="text-xs text-slate-100 leading-snug">
+                    &ldquo;{telemetry.activeRadio.message}&rdquo;
+                  </div>
+                </div>
+              )}
+            </div>
+          );
+        })()
       )}
 
       {/* Broadcast timing tower is now docked cleanly on the left edge */}

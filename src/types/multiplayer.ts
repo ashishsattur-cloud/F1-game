@@ -183,6 +183,12 @@ export interface FriendshipDoc {
   profiles: Record<string, FriendSnapshot>;
 }
 
+export type VoiceSignalPayload =
+  | { kind: 'offer'; sdp: string }
+  | { kind: 'answer'; sdp: string }
+  | { kind: 'ice'; candidate: RTCIceCandidateInit }
+  | { kind: 'mic_state'; micActive: boolean };
+
 export type MultiplayerClientMessage =
   | {
       type: 'auth';
@@ -219,6 +225,7 @@ export type MultiplayerClientMessage =
   | { type: 'room:start' }
   | { type: 'room:return_lobby' }
   | { type: 'race:telemetry'; frame: ClientTelemetryFrame }
+  | { type: 'voice:signal'; targetUid: string; payload: VoiceSignalPayload }
   | { type: 'ping'; ts: number };
 
 export type MultiplayerServerMessage =
@@ -252,4 +259,5 @@ export type MultiplayerServerMessage =
       fastestLapDriverCode: string | null;
       fastestLapTime: number | null;
     }
+  | { type: 'voice:signal'; fromUid: string; payload: VoiceSignalPayload }
   | { type: 'pong'; ts: number; serverTime: number };

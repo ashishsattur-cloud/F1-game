@@ -45,6 +45,7 @@ import type {
   MultiplayerRoomState,
   MultiplayerServerMessage,
   MultiplayerStandingEntry,
+  VoiceSignalPayload,
 } from '../types/multiplayer';
 
 const ROOM_CODE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
@@ -130,6 +131,7 @@ export interface FirestoreMultiplayerCallbacks {
     fastestLapDriverCode: string | null;
     fastestLapTime: number | null;
   }) => void;
+  onVoiceSignal: (fromUid: string, payload: VoiceSignalPayload) => void;
   onError: (message: string) => void;
 }
 
@@ -199,9 +201,12 @@ export class FirestoreMultiplayerTransport {
 
   private unsubRoom: (() => void) | null = null;
   private unsubPlayers: (() => void) | null = null;
+  private unsubVoiceSignals: (() => void) | null = null;
   private unsubCars: (() => void) | null = null;
   private unsubAi: (() => void) | null = null;
   private unsubEvents: (() => void) | null = null;
+  private seenVoiceSignalIds = new Set<string>();
+  private voiceSignalSeq = 0;
 
   private snapshotPumpTimer: number | null = null;
   private telemetryFlushTimer: number | null = null;
@@ -709,6 +714,46 @@ export class FirestoreMultiplayerTransport {
     }
   }
 
+  public async sendVoiceSignal(targetUid: string, payload: VoiceSignalPayload) {
+    if (!this.roomCode || !this.uid || !targetUid || targetUid === this.uid) return;
+    if (!this.players.some((p) => p.uid === targetUid)) return;
+
+    let body = '';
+    try {
+      if (payload.kind === 'offer' || payload.kind === 'answer') {
+        if (typeof payload.sdp !== 'string' || !payload.sdp || payload.sdp.length > 24000) return;
+        body = payload.sdp;
+      } else if (payload.kind === 'ice') {
+        body = JSON.stringify(payload.candidate);
+        if (body.length > 4096) return;
+      } else if (payload.kind === 'mic_state') {
+        body = payload.micActive ? '1' : '0';
+      } else {
+        return;
+      }
+    } catch {
+      return;
+    }
+
+    const seq = ++this.voiceSignalSeq;
+    const rand = Math.random().toString(36).slice(2, 8);
+    const signalId = `vs_${Date.now()}_${seq}_${rand}`.slice(0, 64);
+
+    try {
+      await setDoc(doc(db, 'multiplayerRooms', this.roomCode, 'voiceSignals', signalId), {
+        signalId,
+        roomCode: this.roomCode,
+        fromUid: this.uid,
+        toUid: targetUid,
+        kind: payload.kind,
+        body,
+        createdAt: serverTimestamp(),
+      });
+    } catch {
+      // Transient drop if peer left room simultaneously
+    }
+  }
+
   private async flushTelemetry() {
     if (this.telemetryWriting || !this.pendingFrame || !this.roomCode || !this.uid) return;
     const frame = this.pendingFrame;
@@ -849,6 +894,61 @@ export class FirestoreMultiplayerTransport {
         console.warn('Firestore players listener warning:', err);
       }
     );
+
+    if (this.uid) {
+      const voiceQ = query(
+        collection(db, 'multiplayerRooms', code, 'voiceSignals'),
+        where('roomCode', '==', code),
+        where('toUid', '==', this.uid),
+        limit(50)
+      );
+      this.unsubVoiceSignals = onSnapshot(
+        voiceQ,
+        (snap) => {
+          snap.docChanges().forEach((change) => {
+            if (change.type !== 'added') return;
+            const id = change.doc.id;
+            if (this.seenVoiceSignalIds.has(id)) return;
+            this.seenVoiceSignalIds.add(id);
+
+            const data = change.doc.data() as {
+              fromUid?: string;
+              kind?: string;
+              body?: string;
+            };
+            void deleteDoc(change.doc.ref).catch(() => {});
+
+            if (!data.fromUid || !data.kind || typeof data.body !== 'string') return;
+            if (data.kind === 'offer' || data.kind === 'answer') {
+              this.callbacks.onVoiceSignal(data.fromUid, {
+                kind: data.kind,
+                sdp: data.body,
+              });
+            } else if (data.kind === 'ice') {
+              try {
+                const candidate = JSON.parse(data.body) as RTCIceCandidateInit;
+                if (candidate && typeof candidate === 'object') {
+                  this.callbacks.onVoiceSignal(data.fromUid, {
+                    kind: 'ice',
+                    candidate,
+                  });
+                }
+              } catch {
+                // Ignore malformed ICE candidate
+              }
+            } else if (data.kind === 'mic_state') {
+              this.callbacks.onVoiceSignal(data.fromUid, {
+                kind: 'mic_state',
+                micActive: data.body === '1',
+              });
+            }
+          });
+        },
+        (err) => {
+          console.warn('Firestore voice signaling warning:', err);
+        }
+      );
+    }
   }
 
   private onEnterRacePhase(room: FirestoreRoomDoc) {
@@ -2028,6 +2128,8 @@ export class FirestoreMultiplayerTransport {
     this.unsubRoom = null;
     this.unsubPlayers?.();
     this.unsubPlayers = null;
+    this.unsubVoiceSignals?.();
+    this.unsubVoiceSignals = null;
     this.stopRaceStreams();
   }
 
@@ -2039,6 +2141,7 @@ export class FirestoreMultiplayerTransport {
     this.humanCars.clear();
     this.remoteAiCars = [];
     this.seenEventIds.clear();
+    this.seenVoiceSignalIds.clear();
     this.lastRoomStatus = null;
   }
 }

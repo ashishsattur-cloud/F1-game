@@ -158,12 +158,14 @@ export class ProceduralF1Audio {
     isActive: boolean,
     onCurb = false,
     offTrack = false,
-    speedMs = 0
+    speedMs = 0,
+    voiceDuckFactor = 1.0
   ) {
     if (!this.started || !this.ctx || !this.masterGain) return;
     const now = this.ctx.currentTime;
-    const targetMaster = muted || !isActive ? 0 : volume * 0.5;
-    this.masterGain.gain.setTargetAtTime(targetMaster, now, 0.05);
+    const targetMaster = muted || !isActive ? 0 : volume * 0.5 * voiceDuckFactor;
+    const timeConst = voiceDuckFactor < 0.95 ? 0.08 : 0.22;
+    this.masterGain.gain.setTargetAtTime(targetMaster, now, timeConst);
 
     if (!isActive || muted) return;
 
