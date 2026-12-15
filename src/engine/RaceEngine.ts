@@ -2,14 +2,19 @@ import * as THREE from 'three';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import type {
   AssistSettings,
+  BenchmarkLapEntry,
   CameraMode,
   DamageState,
+  LapAnalyticsEntry,
+  RaceAnalyticsReport,
   RaceLaunchConfig,
   RadioTransmission,
   SectorStatus,
+  SpectateTargetInfo,
   TeamSpecs,
   TelemetrySnapshot,
   TireCompound,
+  TireStintEntry,
   WeatherPhase,
 } from '../types/game';
 import type {
@@ -26,6 +31,7 @@ import { buildPodiumCeremonyRig, PodiumCeremonyRig, PodiumWinnerInfo } from './p
 import {
   applyCollisionDamage,
   CarDynamicState,
+  computeTireWeatherGripMetrics,
   createInitialCarState,
   PhysicsInputs,
   stepVehiclePhysics,
@@ -46,6 +52,7 @@ interface RacerAgent {
   isHuman: boolean;
   name: string;
   code: string;
+  number: number;
   team: TeamSpecs;
   skill: number;
   isPlayer: boolean;
@@ -58,6 +65,7 @@ interface RacerAgent {
   currentLapStartTime: number;
   lastLapTime: number | null;
   bestLapTime: number | null;
+  lapHistory: BenchmarkLapEntry[];
   finished: boolean;
   finishTime: number | null;
   aiLaneOffset: number;
@@ -231,6 +239,7 @@ export class RaceEngine {
   private radioSeq = 0;
   private startRadioSent = false;
   private rainRadioSent = false;
+  private overheatRadioSent = false;
   private wearRadioSent = false;
   private damageRadioSent = false;
   private limpModeAlertSent = false;
@@ -239,6 +248,21 @@ export class RaceEngine {
   private mandatoryPitRadioSent = false;
   private pendingEngineerReplyTimer = 0;
   private pendingEngineerReplyText = '';
+
+  // DNF Spectator Target & Post-Race Telemetry Analytics
+  private spectateTargetId: string | null = null;
+  private playerSpeedAccum = 0;
+  private playerSpeedSamples = 0;
+  private playerTopSpeedKmh = 0;
+  private playerCurrentLapTopSpeedKmh = 0;
+  private playerPeakLatG = 0;
+  private playerPeakLongG = 0;
+  private playerOffTrackCount = 0;
+  private wasPlayerOffTrack = false;
+  private playerLapAnalytics: LapAnalyticsEntry[] = [];
+  private playerStints: TireStintEntry[] = [];
+  private weatherTimeline: Array<{ lap: number; phase: WeatherPhase; wetnessPct: number }> = [];
+  private lastWeatherRecordedPhase: WeatherPhase | null = null;
 
   // Fastest lap & sector tracking across all drivers
   private fastestLapDriverId: string | null = null;
@@ -722,6 +746,7 @@ export class RaceEngine {
         isHuman: entry.isHuman,
         name: entry.name,
         code: entry.code,
+        number: carNum,
         team: entry.team,
         skill: entry.skill,
         isPlayer: entry.isPlayer,
@@ -734,6 +759,7 @@ export class RaceEngine {
         currentLapStartTime: 0,
         lastLapTime: null,
         bestLapTime: null,
+        lapHistory: [],
         finished: false,
         finishTime: null,
         aiLaneOffset: sideOffset,
@@ -784,6 +810,26 @@ export class RaceEngine {
     if (playerBox) {
       playerBox.stopFrameMat.color.setHex(0xfacc15);
     }
+
+    // Initialize player's opening tire stint & weather timeline for Post-Race Analytics
+    this.playerStints = [
+      {
+        compound: this.playerAgent.car.tires.compound,
+        startLap: 1,
+        endLap: 1,
+        startWear: 0,
+        endWear: 0,
+        peakTemp: Math.round(this.playerAgent.car.tires.temp),
+      },
+    ];
+    this.weatherTimeline = [
+      {
+        lap: 1,
+        phase: this.weatherPhase,
+        wetnessPct: Math.round(this.trackWetness * 100),
+      },
+    ];
+    this.lastWeatherRecordedPhase = this.weatherPhase;
 
     if (isQuali) {
       // Flying start for Qualifying hotlap!
@@ -865,6 +911,47 @@ export class RaceEngine {
     return this.cameraMode;
   }
 
+  private getSortedRacers(): RacerAgent[] {
+    if (this.isMultiplayer && this.mpStandings && this.mpStandings.length > 0) {
+      const orderMap = new Map<string, number>();
+      this.mpStandings.forEach((s) => orderMap.set(s.id, s.position));
+      return [...this.racers].sort(
+        (a, b) => (orderMap.get(a.id) ?? 99) - (orderMap.get(b.id) ?? 99)
+      );
+    }
+    return [...this.racers].sort((a, b) => {
+      if (a.car.retired !== b.car.retired) return a.car.retired ? 1 : -1;
+      if (a.finished && b.finished) return (a.finishTime ?? 0) - (b.finishTime ?? 0);
+      if (a.finished) return -1;
+      if (b.finished) return 1;
+      return b.totalProgress - a.totalProgress;
+    });
+  }
+
+  public cycleSpectateTarget(delta: -1 | 1) {
+    if (this.racePhase !== 'dnf' || this.racers.length === 0) return;
+    const ordered = this.getSortedRacers();
+    const curIdx = ordered.findIndex((r) => r.id === this.spectateTargetId);
+    const startIdx = curIdx >= 0 ? curIdx : 0;
+    const nextIdx = (startIdx + delta + ordered.length) % ordered.length;
+    const nextAgent = ordered[nextIdx];
+    if (nextAgent && nextAgent.id !== this.spectateTargetId) {
+      this.spectateTargetId = nextAgent.id;
+      this.camInitialized = false;
+      this.broadcastSampleIdx = -999;
+    }
+  }
+
+  public setSpectateTarget(agentId: string) {
+    if (this.racePhase !== 'dnf') return;
+    const exists = this.racers.some((r) => r.id === agentId);
+    if (exists && agentId !== this.spectateTargetId) {
+      this.spectateTargetId = agentId;
+      this.camInitialized = false;
+      this.broadcastSampleIdx = -999;
+    }
+  }
+
   public getMinimapInfo() {
     const playerBox = this.track.pitBoxes[this.playerAgent.team.id];
     return {
@@ -930,6 +1017,7 @@ export class RaceEngine {
     this.pitRequested = false;
     this.pitGuidedStage = 'none';
     this.playerAgent.pitting = false;
+    this.spectateTargetId = this.playerAgent.id;
     this.pushRadio(
       'engineer',
       'RACE ENGINEER',
@@ -1041,6 +1129,8 @@ export class RaceEngine {
         }
       }
 
+      const prevLap = agent.lap;
+      const prevComp = agent.car.tires.compound;
       agent.targetDrs = remote.drsActive;
       agent.targetErs = remote.ersActive;
       agent.car.rpm = remote.rpm;
@@ -1059,6 +1149,25 @@ export class RaceEngine {
       agent.car.retired = remote.retired;
       agent.car.dnfReason = remote.dnfReason;
       agent.car.damage = { ...remote.damage };
+
+      if (
+        (remote.lap > prevLap || (!agent.finished && remote.finished)) &&
+        remote.lastLapTime &&
+        remote.lastLapTime > 12
+      ) {
+        const completedLap = remote.lap > prevLap ? prevLap : remote.lap;
+        if (!agent.lapHistory.some((l) => l.lap === completedLap)) {
+          const mpPos =
+            this.mpStandings?.find((s) => s.id === agent.id)?.position ??
+            this.getSortedRacers().findIndex((r) => r.id === agent.id) + 1;
+          agent.lapHistory.push({
+            lap: completedLap,
+            timeSec: remote.lastLapTime,
+            position: mpPos,
+            compound: prevComp,
+          });
+        }
+      }
 
       if (remote.compound !== agent.car.tires.compound) {
         agent.car.tires.compound = remote.compound;
@@ -1260,6 +1369,23 @@ export class RaceEngine {
       );
     }
 
+    if (
+      this.racePhase !== 'countdown' &&
+      this.weatherPhase !== this.lastWeatherRecordedPhase
+    ) {
+      this.lastWeatherRecordedPhase = this.weatherPhase;
+      this.weatherTimeline.push({
+        lap: Math.min(this.playerAgent?.lap ?? 1, this.config.laps),
+        phase: this.weatherPhase,
+        wetnessPct: Math.round(this.trackWetness * 100),
+      });
+      if (this.weatherPhase === 'clear' || this.weatherPhase === 'overcast') {
+        this.rainRadioSent = false;
+      } else {
+        this.overheatRadioSent = false;
+      }
+    }
+
     // Update sky, fog, lighting, and wet track specular reflection
     const circuitDef = CIRCUITS[this.config.circuitId];
     _skyColorA.set(circuitDef.skyColorClear);
@@ -1401,20 +1527,32 @@ export class RaceEngine {
 
     if (sampleCurvature < 0.022) return straightCapMs;
 
-    const spec = TIRE_COMPOUND_SPECS[agent.car.tires.compound];
-    const compGrip = THREE.MathUtils.lerp(spec.dryGrip, spec.wetGrip, this.trackWetness);
-    const wearFactor =
-      agent.car.tires.wear < 72
-        ? 1 - (agent.car.tires.wear / 100) * 0.14
-        : 0.74;
+    const speedKmh = agent.car.velocity.length() * 3.6;
+    const tireMetrics = computeTireWeatherGripMetrics(
+      agent.car.tires.compound,
+      agent.car.tires.wear,
+      agent.car.tires.temp,
+      this.trackWetness,
+      speedKmh
+    );
     const aeroFactor =
       agent.team.baseAero * agent.team.baseChassis * frontAeroDmg * rearAeroDmg * floorAeroDmg;
     const wetCaution = 1 - this.trackWetness * 0.16;
 
     const turnRadius = (5 * sampleDist) / Math.max(0.022, sampleCurvature);
     const baseLatAccel =
-      18.6 * compGrip * wearFactor * aeroFactor * wetCaution * suspDmg * (0.78 + 0.22 * frontAeroDmg);
-    const denom = Math.max(0.00285, 1 / turnRadius - 0.0027 * aeroFactor * compGrip);
+      18.6 *
+      tireMetrics.effectiveCompoundGrip *
+      tireMetrics.wearPenalty *
+      tireMetrics.tempPenalty *
+      aeroFactor *
+      wetCaution *
+      suspDmg *
+      (0.78 + 0.22 * frontAeroDmg);
+    const denom = Math.max(
+      0.00285,
+      1 / turnRadius - 0.0027 * aeroFactor * tireMetrics.effectiveCompoundGrip
+    );
     // Balanced F1 driver pace spread (~0.91 midfield backmarker .. ~0.98 championship contender)
     const paceSkill = 0.91 + (agent.skill - 0.94) * 0.75;
     const vCorner = Math.sqrt(baseLatAccel / denom) * paceSkill;
@@ -1460,12 +1598,12 @@ export class RaceEngine {
       car.tires.compound === 'medium' ||
       car.tires.compound === 'hard';
     const onWetTires = car.tires.compound === 'inter' || car.tires.compound === 'wet';
-    const needInter = this.trackWetness >= 0.34 && this.trackWetness < 0.68;
+    const needInter = this.trackWetness >= 0.30 && this.trackWetness < 0.68;
     const needFullWet = this.trackWetness >= 0.68;
 
     const wrongTireForWeather =
-      (onSlicks && this.trackWetness >= 0.34 && lapsRemaining >= 1) ||
-      (onWetTires && this.trackWetness < 0.18 && lapsRemaining >= 1) ||
+      (onSlicks && this.trackWetness >= 0.30 && lapsRemaining >= 1) ||
+      (onWetTires && this.trackWetness < 0.16 && lapsRemaining >= 1) ||
       (car.tires.compound === 'inter' && needFullWet && lapsRemaining >= 1) ||
       (car.tires.compound === 'wet' && needInter && lapsRemaining >= 2);
     const tireCliff = car.tires.wear >= 68 && lapsRemaining >= 1;
@@ -1481,10 +1619,11 @@ export class RaceEngine {
     const mandatoryStopReady =
       pitMandatory && agent.pitStops === 0 && agent.lap >= agent.aiPitTargetLap;
 
+    const canEmergencyPit = agent.lap >= 2 || (agent.lap >= 1 && this.raceElapsed > 18);
     const shouldPit =
-      agent.lap >= 2 &&
       this.config.mode !== 'qualifying' &&
-      (wrongTireForWeather || tireCliff || heavyDamage || mandatoryStopReady);
+      ((canEmergencyPit && (wrongTireForWeather || heavyDamage)) ||
+        (agent.lap >= 2 && (tireCliff || mandatoryStopReady)));
 
     const pitProg = curSample.inPitZone ? this.getPitZoneProgress(curSample.t) : 0;
 
@@ -1820,11 +1959,24 @@ export class RaceEngine {
     agent.aiSteer = THREE.MathUtils.damp(agent.aiSteer, rawSteer, 11, dt);
 
     // Distance-integrated braking & damage-matched corner limit solver
-    const spec = TIRE_COMPOUND_SPECS[car.tires.compound];
-    const compGrip = THREE.MathUtils.lerp(spec.dryGrip, spec.wetGrip, this.trackWetness);
-    const wearGrip = car.tires.wear < 72 ? 1 - (car.tires.wear / 100) * 0.14 : 0.74;
+    const aiTireMetrics = computeTireWeatherGripMetrics(
+      car.tires.compound,
+      car.tires.wear,
+      car.tires.temp,
+      this.trackWetness,
+      speedMs * 3.6
+    );
+    const slickStandingWater = onSlicks
+      ? THREE.MathUtils.clamp((this.trackWetness - 0.22) / 0.78, 0, 1)
+      : 0;
     const brakeDecelCap =
-      21.8 * compGrip * wearGrip * (1 - this.trackWetness * 0.18) * Math.min(frontAeroDmg, suspDmg);
+      21.8 *
+      aiTireMetrics.effectiveCompoundGrip *
+      aiTireMetrics.wearPenalty *
+      aiTireMetrics.tempPenalty *
+      (1 - this.trackWetness * 0.18) *
+      (1 - slickStandingWater * 0.3) *
+      Math.min(frontAeroDmg, suspDmg);
 
     let targetSpeedMs = this.computeAiCornerLimitMs(agent, curSample.curvature, sampleDist);
     for (let k = 1; k <= 36; k++) {
@@ -2089,19 +2241,49 @@ export class RaceEngine {
         this.playerAgent.pitTargetCompound = this.nextPitCompound;
       } else if (!this.playerAgent.pitMountedInBox) {
         this.playerAgent.pitMountedInBox = true;
+        const prevWear = Number(pCar.tires.wear.toFixed(1));
+        const activeStint = this.playerStints[this.playerStints.length - 1];
+        if (activeStint) {
+          activeStint.endLap = this.playerAgent.lap;
+          activeStint.endWear = prevWear;
+        }
         const mountedComp = this.playerAgent.pitTargetCompound;
         pCar.tires.compound = mountedComp;
         pCar.tires.wear = 0;
-        pCar.tires.temp = 82;
+        pCar.tires.temp = TIRE_COMPOUND_SPECS[mountedComp].optimalTemp - 8;
         this.playerAgent.rig.setTireCompound(mountedComp);
+        this.overheatRadioSent = false;
+        this.wearRadioSent = false;
+        this.playerStints.push({
+          compound: mountedComp,
+          startLap: this.playerAgent.lap,
+          endLap: this.playerAgent.lap,
+          startWear: 0,
+          endWear: 0,
+          peakTemp: Math.round(pCar.tires.temp),
+        });
       }
       if (this.pitServingTimer <= 0) {
         // Apply final tire & aero repairs on release
         if (!this.playerAgent.pitMountedInBox) {
+          const prevWear = Number(pCar.tires.wear.toFixed(1));
+          const activeStint = this.playerStints[this.playerStints.length - 1];
+          if (activeStint) {
+            activeStint.endLap = this.playerAgent.lap;
+            activeStint.endWear = prevWear;
+          }
           pCar.tires.compound = this.nextPitCompound;
           pCar.tires.wear = 0;
-          pCar.tires.temp = 82;
+          pCar.tires.temp = TIRE_COMPOUND_SPECS[this.nextPitCompound].optimalTemp - 8;
           this.playerAgent.rig.setTireCompound(this.nextPitCompound);
+          this.playerStints.push({
+            compound: this.nextPitCompound,
+            startLap: this.playerAgent.lap,
+            endLap: this.playerAgent.lap,
+            startWear: 0,
+            endWear: 0,
+            peakTemp: Math.round(pCar.tires.temp),
+          });
         }
         if (this.repairInPit) {
           pCar.damage.frontWingLeft = 100;
@@ -2311,6 +2493,42 @@ export class RaceEngine {
             this.fastestLapDriverId = agent.id;
             this.fastestLapDriverCode = agent.code;
           }
+
+          const currentPos = Math.max(
+            1,
+            this.getSortedRacers().findIndex((r) => r.id === agent.id) + 1
+          );
+          if (!agent.lapHistory.some((l) => l.lap === agent.lap)) {
+            agent.lapHistory.push({
+              lap: agent.lap,
+              timeSec: lapTime,
+              position: currentPos,
+              compound: agent.car.tires.compound,
+            });
+          }
+
+          if (agent.isPlayer && !this.playerLapAnalytics.some((l) => l.lap === agent.lap)) {
+            const s1 = agent.sectorTimes[0];
+            const s2 = agent.sectorTimes[1];
+            const s3 =
+              s1 !== null && s2 !== null ? Math.max(2.5, lapTime - s1 - s2) : agent.sectorTimes[2];
+            this.playerLapAnalytics.push({
+              lap: agent.lap,
+              timeSec: lapTime,
+              sector1: s1,
+              sector2: s2,
+              sector3: s3,
+              position: currentPos,
+              compound: agent.car.tires.compound,
+              wearEnd: Number(agent.car.tires.wear.toFixed(1)),
+              tempEnd: Math.round(agent.car.tires.temp),
+              topSpeedKmh: Math.round(
+                Math.max(this.playerCurrentLapTopSpeedKmh, agent.car.velocity.length() * 3.6)
+              ),
+              weatherPhase: this.weatherPhase,
+            });
+            this.playerCurrentLapTopSpeedKmh = 0;
+          }
         }
         agent.currentLapStartTime = this.raceElapsed;
         if (agent.lap >= this.config.laps && !agent.finished) {
@@ -2433,11 +2651,17 @@ export class RaceEngine {
       this.camera.lookAt(this.smoothCamLook);
       this.camera.fov = this.currentCamFov;
       this.camera.updateProjectionMatrix();
-      this.playerAgent.rig.helmetGroup.visible = true;
+      this.racers.forEach((r) => {
+        r.rig.helmetGroup.visible = true;
+      });
       return;
     }
 
-    const pCar = this.playerAgent.car;
+    const activeAgent =
+      this.racePhase === 'dnf' && this.spectateTargetId
+        ? (this.racers.find((r) => r.id === this.spectateTargetId) ?? this.playerAgent)
+        : this.playerAgent;
+    const pCar = activeAgent.car;
     const sinH = Math.sin(pCar.heading);
     const cosH = Math.cos(pCar.heading);
     const speedMs = pCar.velocity.length();
@@ -2467,8 +2691,10 @@ export class RaceEngine {
       }
     }
 
-    // Hide helmet in Cockpit cam so view isn't occluded
-    this.playerAgent.rig.helmetGroup.visible = this.cameraMode !== 'cockpit';
+    // Hide helmet only on the active car when in Cockpit cam so view isn't occluded
+    this.racers.forEach((r) => {
+      r.rig.helmetGroup.visible = r === activeAgent ? this.cameraMode !== 'cockpit' : true;
+    });
     if (this.cameraMode === 'cockpit') {
       _v1.set(-sinH, 0, -cosH); // fwd
       _camPos.copy(pCar.position).add(_v2.set(sinH * -0.02 + shakeX * 0.45, 0.71 + shakeY * 0.55, cosH * -0.02));
@@ -2567,14 +2793,41 @@ export class RaceEngine {
     this.sunLight.target.position.copy(pCar.position);
   }
 
+  private buildRaceAnalyticsReport(sorted: RacerAgent[]): RaceAnalyticsReport {
+    const winner = sorted[0] ?? this.playerAgent;
+    const avgSpeed =
+      this.playerSpeedSamples > 0 ? Math.round(this.playerSpeedAccum / this.playerSpeedSamples) : 0;
+    const pCar = this.playerAgent.car;
+
+    const stintsCopy = this.playerStints.map((st, idx) =>
+      idx === this.playerStints.length - 1
+        ? {
+            ...st,
+            endLap: Math.min(this.playerAgent.lap, this.config.laps),
+            endWear: Number(pCar.tires.wear.toFixed(1)),
+            peakTemp: Math.max(st.peakTemp, Math.round(pCar.tires.temp)),
+          }
+        : st
+    );
+
+    return {
+      totalRaceTimeSec: this.playerAgent.finishTime ?? this.raceElapsed + this.penaltiesSec,
+      topSpeedKmh: Math.round(this.playerTopSpeedKmh),
+      avgSpeedKmh: avgSpeed,
+      peakLatG: Number(this.playerPeakLatG.toFixed(2)),
+      peakLongG: Number(this.playerPeakLongG.toFixed(2)),
+      offTrackCount: this.playerOffTrackCount,
+      lapHistory: [...this.playerLapAnalytics],
+      winnerLapHistory: [...winner.lapHistory],
+      winnerName: winner.name,
+      winnerCode: winner.code,
+      stints: stintsCopy,
+      weatherTimeline: [...this.weatherTimeline],
+    };
+  }
+
   private emitTelemetry(polled: ReturnType<InputManager['poll']>) {
-    const sorted = [...this.racers].sort((a, b) => {
-      if (a.car.retired !== b.car.retired) return a.car.retired ? 1 : -1;
-      if (a.finished && b.finished) return (a.finishTime ?? 0) - (b.finishTime ?? 0);
-      if (a.finished) return -1;
-      if (b.finished) return 1;
-      return b.totalProgress - a.totalProgress;
-    });
+    const sorted = this.getSortedRacers();
 
     const pCar = this.playerAgent.car;
     const leader = sorted[0];
@@ -2652,8 +2905,54 @@ export class RaceEngine {
     const playerStandingPos =
       mappedStandings.find((s) => s.isPlayer)?.position ?? playerPosIdx + 1;
 
+    const pSpeedKmh = Math.round(pCar.velocity.length() * 3.6);
+    const pTireMetrics = computeTireWeatherGripMetrics(
+      pCar.tires.compound,
+      pCar.tires.wear,
+      pCar.tires.temp,
+      this.trackWetness,
+      pSpeedKmh
+    );
+    const pOptTemp = TIRE_COMPOUND_SPECS[pCar.tires.compound].optimalTemp;
+    const tireConditionWarning: TelemetrySnapshot['tireConditionWarning'] = pCar.retired
+      ? null
+      : pTireMetrics.isAquaplaning
+        ? 'aquaplaning'
+        : pTireMetrics.isOverheating
+          ? 'overheating'
+          : pCar.tires.temp < pOptTemp - 18
+            ? 'cold'
+            : null;
+
+    let spectateTarget: SpectateTargetInfo | null = null;
+    if (this.racePhase === 'dnf') {
+      const spIdx = sorted.findIndex((r) => r.id === this.spectateTargetId);
+      const spAgent = (spIdx >= 0 ? sorted[spIdx] : null) ?? this.playerAgent;
+      const spStanding = mappedStandings.find((s) => s.id === spAgent.id);
+      spectateTarget = {
+        id: spAgent.id,
+        name: spAgent.name,
+        code: spAgent.code,
+        number: spAgent.number,
+        teamName: spAgent.team.name,
+        teamColor: spAgent.team.primaryColor,
+        position: spStanding?.position ?? (spIdx >= 0 ? spIdx + 1 : playerStandingPos),
+        lap: Math.min(spAgent.lap, this.config.laps),
+        speedKmh: Math.round(spAgent.car.velocity.length() * 3.6),
+        gear: spAgent.car.gear,
+        compound: spAgent.car.tires.compound,
+        retired: spAgent.car.retired,
+        dnfReason: spAgent.car.dnfReason,
+      };
+    }
+
+    const analytics =
+      this.racePhase === 'finished' || this.racePhase === 'dnf'
+        ? this.buildRaceAnalyticsReport(sorted)
+        : undefined;
+
     const snap: TelemetrySnapshot = {
-      speedKmh: Math.round(pCar.velocity.length() * 3.6),
+      speedKmh: pSpeedKmh,
       gear: pCar.gear,
       rpm: Math.round(pCar.rpm),
       maxRpm: 12600,
@@ -2730,9 +3029,12 @@ export class RaceEngine {
       })),
       penaltiesSec: Math.round(this.penaltiesSec),
       offTrackWarning: pCar.offTrack,
+      tireConditionWarning,
       activeRadio: this.activeRadio,
       playerTeamShortName: this.playerAgent.team.shortName,
       playerTeamColor: this.playerAgent.team.primaryColor,
+      spectateTarget,
+      analytics,
       isMultiplayer: this.isMultiplayer,
       multiplayerPingMs: this.mpPingMs,
       waitingForFinishers: this.mpWaitingForFinishers,
@@ -3096,6 +3398,37 @@ export class RaceEngine {
                 );
               }
 
+              // Collect player telemetry analytics peaks & stint tracking
+              if (
+                s === subSteps - 1 &&
+                !agent.car.retired &&
+                (this.racePhase === 'racing' || this.racePhase === 'pitting')
+              ) {
+                const spdKmh = agent.car.velocity.length() * 3.6;
+                this.playerSpeedAccum += spdKmh;
+                this.playerSpeedSamples += 1;
+                if (spdKmh > this.playerTopSpeedKmh) this.playerTopSpeedKmh = spdKmh;
+                if (spdKmh > this.playerCurrentLapTopSpeedKmh) {
+                  this.playerCurrentLapTopSpeedKmh = spdKmh;
+                }
+                const absLatG = Math.abs(agent.car.gForceLat);
+                const absLongG = Math.abs(agent.car.gForceLong);
+                if (absLatG > this.playerPeakLatG) this.playerPeakLatG = absLatG;
+                if (absLongG > this.playerPeakLongG) this.playerPeakLongG = absLongG;
+
+                if (agent.car.offTrack && !this.wasPlayerOffTrack && spdKmh > 65) {
+                  this.playerOffTrackCount += 1;
+                }
+                this.wasPlayerOffTrack = agent.car.offTrack;
+
+                const curStint = this.playerStints[this.playerStints.length - 1];
+                if (curStint) {
+                  curStint.endLap = Math.max(curStint.endLap, this.playerAgent.lap);
+                  curStint.endWear = Number(agent.car.tires.wear.toFixed(1));
+                  curStint.peakTemp = Math.max(curStint.peakTemp, Math.round(agent.car.tires.temp));
+                }
+              }
+
               // Track limits penalty accumulator
               if (
                 !agent.car.retired &&
@@ -3111,20 +3444,31 @@ export class RaceEngine {
                 this.offTrackAccum = Math.max(0, this.offTrackAccum - subDt * 0.5);
               }
 
-              // Audio continuous update (silenced engine when retired/DNF or paused, ducked on friend voice)
+              // Audio continuous update (when retired/DNF, follow active spectator car audio if running)
               const duckFactor =
                 this.isMultiplayer && voiceMesh.isAnyoneSpeakingForDucking() ? 0.34 : 1.0;
+              const spectateAudioAgent =
+                this.racePhase === 'dnf' && this.spectateTargetId
+                  ? (this.racers.find((r) => r.id === this.spectateTargetId) ?? agent)
+                  : agent;
+              const audioCar = spectateAudioAgent.car;
+              const audioActive = !audioCar.retired && !this.paused;
+              const audioThrottle = audioCar.retired
+                ? 0
+                : spectateAudioAgent.isPlayer
+                  ? pInputs.throttle
+                  : THREE.MathUtils.clamp(audioCar.velocity.length() / 80, 0.15, 0.9);
               this.audio.update(
-                agent.car.rpm,
-                agent.car.retired || this.paused ? 0 : pInputs.throttle,
-                events.lateralSlipRatio,
+                audioCar.rpm,
+                this.paused ? 0 : audioThrottle,
+                spectateAudioAgent.isPlayer ? events.lateralSlipRatio : 0,
                 this.rainIntensity,
                 this.assists.audioVolume,
-                this.assists.muted || agent.car.retired || this.paused,
-                !agent.car.retired && !this.paused,
-                agent.car.onCurb,
-                agent.car.offTrack,
-                agent.car.velocity.length(),
+                this.assists.muted || !audioActive,
+                audioActive,
+                audioCar.onCurb,
+                audioCar.offTrack,
+                audioCar.velocity.length(),
                 duckFactor
               );
             } else if (events.wallImpactSpeed > 4.5 && events.impactWorldPos) {
@@ -3347,13 +3691,21 @@ export class RaceEngine {
         }
       });
 
-      // Automated Race Engineer Radio Alerts (weather, tire cliff, wing damage, mandatory pit)
+      // Automated Race Engineer Radio Alerts (weather, overheating, tire cliff, wing damage, mandatory pit)
       if (this.racePhase === 'racing' && this.radioTimer <= 0) {
         const pCar = this.playerAgent.car;
         const onSlicks =
           pCar.tires.compound === 'soft' ||
           pCar.tires.compound === 'medium' ||
           pCar.tires.compound === 'hard';
+        const onGroovedWet = pCar.tires.compound === 'inter' || pCar.tires.compound === 'wet';
+        const pMetrics = computeTireWeatherGripMetrics(
+          pCar.tires.compound,
+          pCar.tires.wear,
+          pCar.tires.temp,
+          this.trackWetness,
+          pCar.velocity.length() * 3.6
+        );
         const pitMandatory = this.config.mode !== 'qualifying' && this.config.laps >= 3;
 
         if (this.rainIntensity > 0.25 && onSlicks && !this.rainRadioSent) {
@@ -3361,7 +3713,14 @@ export class RaceEngine {
           this.pushRadio(
             'engineer',
             'RACE ENGINEER',
-            'Rain arriving on track! Consider Intermediate or Wet tires.'
+            'Rain arriving on track! Slicks are aquaplaning — box for Intermediate or Wet tires.'
+          );
+        } else if (onGroovedWet && pMetrics.isOverheating && !this.overheatRadioSent) {
+          this.overheatRadioSent = true;
+          this.pushRadio(
+            'engineer',
+            'RACE ENGINEER',
+            `Your ${TIRE_COMPOUND_SPECS[pCar.tires.compound].label}s are overheating on dry asphalt! Box for slicks before blistering.`
           );
         } else if (
           (pCar.damage.frontWingLeft < 60 ||

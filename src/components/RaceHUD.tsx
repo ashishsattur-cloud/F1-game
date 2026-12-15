@@ -1,8 +1,11 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Activity,
   AlertTriangle,
   Award,
   Camera,
+  ChevronLeft,
+  ChevronRight,
   CloudRain,
   Flag,
   Gamepad2,
@@ -37,6 +40,7 @@ import { RaceEngine } from '../engine/RaceEngine';
 import { multiplayerClient } from '../store/multiplayerClient';
 import { voiceMesh, type VoiceMeshSnapshot } from '../store/voiceMesh';
 import { useFullscreen } from '../utils/fullscreen';
+import PostRaceAnalytics from './PostRaceAnalytics';
 
 interface RaceHUDProps {
   config: RaceLaunchConfig;
@@ -107,6 +111,7 @@ export default function RaceHUD({
   const [dnfSummary, setDnfSummary] = useState<TelemetrySnapshot | null>(null);
   const [showDnfClassification, setShowDnfClassification] = useState(false);
   const [showPodiumStandings, setShowPodiumStandings] = useState(false);
+  const [showPostRaceAnalytics, setShowPostRaceAnalytics] = useState(false);
   const [showLeaderboard, setShowLeaderboard] = useState(true);
   const [towerGapMode, setTowerGapMode] = useState<'interval' | 'leader'>('interval');
   const [lightsOutBanner, setLightsOutBanner] = useState(false);
@@ -259,6 +264,30 @@ export default function RaceHUD({
   useEffect(() => {
     engineRef.current?.updateAssists(assists);
   }, [assists]);
+
+  // ArrowLeft / ArrowRight spectator car cycling after player DNF
+  const isDnfSpectating =
+    telemetry?.racePhase === 'dnf' &&
+    !paused &&
+    !showDnfClassification &&
+    !showPostRaceAnalytics &&
+    !finishSummary;
+
+  useEffect(() => {
+    if (!isDnfSpectating) return;
+    const onSpectateKeyDown = (e: KeyboardEvent) => {
+      if (document.activeElement?.tagName === 'INPUT') return;
+      if (e.code === 'ArrowLeft') {
+        e.preventDefault();
+        engineRef.current?.cycleSpectateTarget(-1);
+      } else if (e.code === 'ArrowRight') {
+        e.preventDefault();
+        engineRef.current?.cycleSpectateTarget(1);
+      }
+    };
+    window.addEventListener('keydown', onSpectateKeyDown);
+    return () => window.removeEventListener('keydown', onSpectateKeyDown);
+  }, [isDnfSpectating]);
 
   const togglePause = () => {
     setPaused((prev) => {
@@ -421,14 +450,17 @@ export default function RaceHUD({
             </div>
           )}
 
-          {/* Left-Edge F1 TV Broadcast Timing Tower (toggled via X / Tower button) */}
-          {showLeaderboard && !finishSummary && !dnfSummary && (
+          {/* Left-Edge F1 TV Broadcast Timing Tower (toggled via X / Tower button, clickable during DNF spectating) */}
+          {showLeaderboard &&
+            !finishSummary &&
+            !showDnfClassification &&
+            !showPostRaceAnalytics && (
             <div className="pointer-events-auto w-[278px] bg-[#0B0D11]/94 border border-white/15 rounded-md overflow-hidden shadow-xl">
               <div className="flex items-center justify-between px-2.5 py-1.5 bg-[#131720] border-b border-white/10">
                 <div className="flex items-center gap-2">
                   <span className="w-1 h-3 bg-[#E10600] inline-block" />
                   <span className="font-display text-[10px] font-bold uppercase tracking-wider text-white">
-                    Race Order
+                    {telemetry.racePhase === 'dnf' ? 'Spectate Grid' : 'Race Order'}
                   </span>
                   <span className="font-mono text-[9px] text-slate-400 tabular-nums">
                     L{telemetry.lap}/{telemetry.totalLaps}
@@ -453,6 +485,8 @@ export default function RaceHUD({
                   const isSpeaking =
                     isMultiplayer &&
                     (s.isPlayer ? voice.localSpeaking : Boolean(peerVoice?.isSpeaking));
+                  const isSpectated =
+                    telemetry.racePhase === 'dnf' && telemetry.spectateTarget?.id === s.id;
                   const prevDriver = idx > 0 ? telemetry.standings[idx - 1] : null;
                   const intervalSec =
                     idx === 0
@@ -465,14 +499,23 @@ export default function RaceHUD({
                   return (
                     <div
                       key={s.id}
+                      onClick={
+                        telemetry.racePhase === 'dnf'
+                          ? () => engineRef.current?.setSpectateTarget(s.id)
+                          : undefined
+                      }
                       className={`flex items-center justify-between px-2 py-[3px] text-[10.5px] font-mono tabular-nums ${
-                        isSpeaking
-                          ? 'bg-emerald-500/24 text-white font-semibold'
-                          : s.isPlayer
-                            ? 'bg-[#E10600]/28 text-white font-semibold'
-                            : s.retired
-                              ? 'text-slate-500 bg-[#0B0D11]/60'
-                              : 'text-slate-200'
+                        telemetry.racePhase === 'dnf' ? 'cursor-pointer hover:bg-white/[0.06]' : ''
+                      } ${
+                        isSpectated
+                          ? 'bg-cyan-500/28 text-white font-semibold'
+                          : isSpeaking
+                            ? 'bg-emerald-500/24 text-white font-semibold'
+                            : s.isPlayer
+                              ? 'bg-[#E10600]/28 text-white font-semibold'
+                              : s.retired
+                                ? 'text-slate-500 bg-[#0B0D11]/60'
+                                : 'text-slate-200'
                       }`}
                     >
                       <div className="flex items-center gap-1.5 min-w-0">
@@ -707,6 +750,16 @@ export default function RaceHUD({
             {telemetry.offTrackWarning && (
               <div className="bg-amber-950/90 border border-amber-400 text-amber-300 font-mono text-xs font-semibold px-3 py-1 rounded">
                 TRACK LIMITS · +{telemetry.penaltiesSec}s
+              </div>
+            )}
+            {telemetry.tireConditionWarning === 'aquaplaning' && (
+              <div className="bg-cyan-950/95 border border-cyan-400 text-cyan-200 font-mono text-xs font-bold px-3 py-1 rounded">
+                AQUAPLANING · SLICKS ON WET TRACK
+              </div>
+            )}
+            {telemetry.tireConditionWarning === 'overheating' && (
+              <div className="bg-red-950/95 border border-red-400 text-red-200 font-mono text-xs font-bold px-3 py-1 rounded">
+                TIRES OVERHEATING ({Math.round(telemetry.tires.temp)}°C)
               </div>
             )}
           </div>
@@ -970,7 +1023,7 @@ export default function RaceHUD({
       )}
 
       {/* Bottom-Left: Minimap + Live 5-Zone Damage Schematic + Tires */}
-      {telemetry && telemetry.podiumCeremonyMode === 'none' && (
+      {telemetry && telemetry.podiumCeremonyMode === 'none' && telemetry.racePhase !== 'dnf' && (
         <div className="pointer-events-none absolute bottom-4 left-4 z-10 flex items-end gap-3">
           {/* Track Minimap with Pit Lane Loop, Entry Gate & Team Pit Box */}
           <div className="bg-[#0B0D11]/88 border border-white/12 rounded-lg p-2">
@@ -1154,17 +1207,42 @@ export default function RaceHUD({
                 >
                   {TIRE_COMPOUND_SPECS[telemetry.tires.compound].short} TIRE
                 </span>
-                <span className="text-white">
+                <span
+                  className={
+                    telemetry.tireConditionWarning === 'overheating'
+                      ? 'text-red-400 font-bold'
+                      : telemetry.tireConditionWarning === 'aquaplaning'
+                        ? 'text-cyan-300 font-bold'
+                        : 'text-white'
+                  }
+                >
                   {Math.round(100 - telemetry.tires.wear)}% · {Math.round(telemetry.tires.temp)}°C
                 </span>
               </div>
+              {telemetry.tireConditionWarning && (
+                <div
+                  className={`text-[9.5px] font-bold tracking-wider uppercase ${
+                    telemetry.tireConditionWarning === 'aquaplaning'
+                      ? 'text-cyan-300'
+                      : telemetry.tireConditionWarning === 'overheating'
+                        ? 'text-red-400'
+                        : 'text-sky-300'
+                  }`}
+                >
+                  {telemetry.tireConditionWarning === 'aquaplaning'
+                    ? 'AQUAPLANING RISK'
+                    : telemetry.tireConditionWarning === 'overheating'
+                      ? 'BLISTERING · TOO HOT'
+                      : 'COLD RUBBER'}
+                </div>
+              )}
             </div>
           </div>
         </div>
       )}
 
       {/* Bottom-Right: RPM LED Shift Bar, Gear, Speedometer, ERS & Input Bars */}
-      {telemetry && telemetry.podiumCeremonyMode === 'none' && (
+      {telemetry && telemetry.podiumCeremonyMode === 'none' && telemetry.racePhase !== 'dnf' && (
         <div className="pointer-events-none absolute bottom-4 right-4 z-10 bg-[#0B0D11]/90 border border-white/12 rounded-xl px-5 py-3.5 w-80 space-y-2.5">
           {/* 15-LED Shift Light Bar */}
           <div className="flex items-center gap-1">
@@ -1329,62 +1407,166 @@ export default function RaceHUD({
         </div>
       )}
 
-      {/* Terminal Crash / DNF Retirement Dock */}
-      {dnfSummary && !finishSummary && !showDnfClassification && (
-        <div className="absolute inset-x-0 bottom-5 z-30 flex justify-center px-6">
-          <div className="w-full max-w-3xl bg-[#0B0D11]/95 border border-red-500/55 rounded-xl px-6 py-4 shadow-2xl flex flex-wrap items-center justify-between gap-4">
-            <div className="flex items-center gap-4">
-              <div className="w-11 h-11 rounded-lg bg-red-500/15 border border-red-500/40 flex items-center justify-center shrink-0">
-                <AlertTriangle className="w-6 h-6 text-red-400" />
+      {/* Terminal Crash / DNF Retirement + Live Grid Spectator Dock */}
+      {dnfSummary &&
+        !finishSummary &&
+        !showDnfClassification &&
+        !showPostRaceAnalytics && (
+        <div className="absolute inset-x-0 bottom-4 z-30 flex justify-center px-4">
+          <div className="w-full max-w-5xl bg-[#0B0D11]/95 border border-red-500/50 rounded-xl px-5 py-3.5 shadow-2xl space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-4">
+              <div className="flex items-center gap-3.5">
+                <div className="w-10 h-10 rounded-lg bg-red-500/15 border border-red-500/40 flex items-center justify-center shrink-0">
+                  <AlertTriangle className="w-5 h-5 text-red-400" />
+                </div>
+                <div>
+                  <div className="text-[11px] text-red-400 font-mono uppercase tracking-wider font-semibold">
+                    DNF · Retired From Race
+                  </div>
+                  <div className="font-display text-lg font-bold text-white">
+                    {dnfSummary.dnfReason ?? 'Terminal Crash Damage'} · Lap {dnfSummary.lap}/{dnfSummary.totalLaps}
+                  </div>
+                </div>
               </div>
-              <div>
-                <div className="text-xs text-red-400 font-mono uppercase tracking-wider font-semibold">
-                  DNF · Retired From Race
+
+              {/* Spectate Any Car On Grid (Left / Right Arrow Keys) */}
+              {telemetry?.spectateTarget && (
+                <div className="flex items-center gap-2 bg-[#131720] border border-white/12 rounded-lg px-2.5 py-1.5">
+                  <button
+                    type="button"
+                    onClick={() => engineRef.current?.cycleSpectateTarget(-1)}
+                    className="p-1.5 rounded bg-[#1B202C] hover:bg-[#252c3b] border border-white/10 text-white cursor-pointer"
+                    title="Previous Car (Left Arrow)"
+                    aria-label="Previous Car"
+                  >
+                    <ChevronLeft className="w-4 h-4" />
+                  </button>
+
+                  <div className="px-2 min-w-[220px]">
+                    <div className="flex items-center gap-2 text-xs">
+                      <span
+                        className="w-2 h-3 rounded-[2px] shrink-0"
+                        style={{ backgroundColor: telemetry.spectateTarget.teamColor }}
+                      />
+                      <span className="font-mono font-bold text-cyan-300 tabular-nums">
+                        P{telemetry.spectateTarget.position}
+                      </span>
+                      <span className="font-display font-bold text-white truncate">
+                        {telemetry.spectateTarget.name}
+                      </span>
+                      <span className="font-mono text-[10px] text-slate-400">
+                        #{telemetry.spectateTarget.number}
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-2 text-[10.5px] font-mono tabular-nums text-slate-300 mt-0.5">
+                      <span>{telemetry.spectateTarget.speedKmh} km/h</span>
+                      <span>·</span>
+                      <span>
+                        G
+                        {telemetry.spectateTarget.gear === -1
+                          ? 'R'
+                          : telemetry.spectateTarget.gear === 0
+                            ? 'N'
+                            : telemetry.spectateTarget.gear}
+                      </span>
+                      <span>·</span>
+                      <span
+                        style={{
+                          color: TIRE_COMPOUND_SPECS[telemetry.spectateTarget.compound].color,
+                        }}
+                      >
+                        {TIRE_COMPOUND_SPECS[telemetry.spectateTarget.compound].short}
+                      </span>
+                      <span>·</span>
+                      <span
+                        className={
+                          telemetry.spectateTarget.retired ? 'text-red-400 font-semibold' : 'text-emerald-400'
+                        }
+                      >
+                        {telemetry.spectateTarget.retired ? 'RETIRED' : `LAP ${telemetry.spectateTarget.lap}`}
+                      </span>
+                    </div>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => engineRef.current?.cycleSpectateTarget(1)}
+                    className="p-1.5 rounded bg-[#1B202C] hover:bg-[#252c3b] border border-white/10 text-white cursor-pointer"
+                    title="Next Car (Right Arrow)"
+                    aria-label="Next Car"
+                  >
+                    <ChevronRight className="w-4 h-4" />
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => engineRef.current?.cycleCameraMode()}
+                    className="px-2.5 py-1.5 rounded bg-[#1B202C] hover:bg-[#252c3b] border border-white/10 text-[11px] font-mono text-slate-200 flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                    title="Switch Camera View (C)"
+                  >
+                    <Camera className="w-3.5 h-3.5 text-cyan-400" />
+                    {CAMERA_LABELS[telemetry.cameraMode]}
+                  </button>
                 </div>
-                <div className="font-display text-xl font-bold text-white">
-                  {dnfSummary.dnfReason ?? 'Terminal Crash Damage'} · Lap {dnfSummary.lap}/{dnfSummary.totalLaps}
-                </div>
+              )}
+
+              <div className="flex flex-wrap items-center gap-2">
+                {!isMultiplayer && (
+                  <button
+                    onClick={onRestartRace}
+                    className="px-3.5 py-2 bg-[#E10600] hover:bg-[#c50500] text-white text-xs font-semibold uppercase tracking-wide rounded-md cursor-pointer flex items-center gap-1.5 whitespace-nowrap"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" />
+                    Restart
+                  </button>
+                )}
+                <button
+                  onClick={() => {
+                    commitDnfResultOnce();
+                    setShowPostRaceAnalytics(true);
+                  }}
+                  className="px-3.5 py-2 bg-[#1B202C] hover:bg-[#252c3b] border border-cyan-500/40 text-cyan-200 text-xs font-semibold uppercase tracking-wide rounded-md cursor-pointer flex items-center gap-1.5 whitespace-nowrap"
+                >
+                  <Activity className="w-3.5 h-3.5" />
+                  Race Analytics
+                </button>
+                <button
+                  onClick={handleOpenDnfClassification}
+                  className="px-3.5 py-2 bg-[#1B202C] hover:bg-[#252c3b] border border-white/15 text-white text-xs font-semibold uppercase tracking-wide rounded-md cursor-pointer whitespace-nowrap"
+                >
+                  Classification
+                </button>
+                <button
+                  onClick={() => {
+                    commitDnfResultOnce();
+                    if (isMultiplayer && onReturnToMultiplayerRoom) {
+                      onReturnToMultiplayerRoom();
+                    } else {
+                      handleDnfExitToPaddock();
+                    }
+                  }}
+                  className="px-3.5 py-2 bg-[#131720] hover:bg-[#1B202C] border border-white/15 text-slate-200 text-xs font-semibold uppercase tracking-wide rounded-md cursor-pointer whitespace-nowrap"
+                >
+                  {isMultiplayer ? 'Return to Room' : 'Paddock'}
+                </button>
               </div>
             </div>
 
-            <div className="flex items-center gap-2.5">
-              {!isMultiplayer && (
-                <button
-                  onClick={onRestartRace}
-                  className="px-4 py-2 bg-[#E10600] hover:bg-[#c50500] text-white text-xs font-semibold uppercase tracking-wide rounded-md cursor-pointer flex items-center gap-1.5 whitespace-nowrap"
-                >
-                  <RotateCcw className="w-3.5 h-3.5" />
-                  Restart Race
-                </button>
-              )}
-              <button
-                onClick={handleOpenDnfClassification}
-                className="px-4 py-2 bg-[#1B202C] hover:bg-[#252c3b] border border-white/15 text-white text-xs font-semibold uppercase tracking-wide rounded-md cursor-pointer whitespace-nowrap"
-              >
-                Race Classification
-              </button>
-              <button
-                onClick={() => {
-                  commitDnfResultOnce();
-                  if (isMultiplayer && onReturnToMultiplayerRoom) {
-                    onReturnToMultiplayerRoom();
-                  } else {
-                    handleDnfExitToPaddock();
-                  }
-                }}
-                className="px-4 py-2 bg-[#131720] hover:bg-[#1B202C] border border-white/15 text-slate-200 text-xs font-semibold uppercase tracking-wide rounded-md cursor-pointer whitespace-nowrap"
-              >
-                {isMultiplayer ? 'Return to Room' : 'Return to Paddock'}
-              </button>
+            <div className="text-[11px] font-mono text-slate-400 flex items-center justify-between border-t border-white/8 pt-2">
+              <span>Use Left / Right Arrow keys or click a driver in the Race Tower to switch spectator camera across all cars.</span>
+              <span>Press C to cycle Chase / T-Cam / Cockpit / Nose / TV views</span>
             </div>
           </div>
         </div>
       )}
 
       {/* Live 3D Podium Trophy Celebration Bottom Dock */}
-      {finishSummary && finishSummary.podiumCeremonyMode !== 'none' && !showPodiumStandings && (
+      {finishSummary &&
+        finishSummary.podiumCeremonyMode !== 'none' &&
+        !showPodiumStandings &&
+        !showPostRaceAnalytics && (
         <div className="absolute inset-x-0 bottom-5 z-30 flex justify-center px-6">
-          <div className="w-full max-w-3xl bg-[#0B0D11]/92 border border-amber-400/35 rounded-xl px-6 py-4 shadow-2xl flex flex-wrap items-center justify-between gap-4">
+          <div className="w-full max-w-4xl bg-[#0B0D11]/92 border border-amber-400/35 rounded-xl px-6 py-4 shadow-2xl flex flex-wrap items-center justify-between gap-4">
             <div className="flex items-center gap-4">
               <div className="w-11 h-11 rounded-lg bg-amber-500/15 border border-amber-400/40 flex items-center justify-center shrink-0">
                 {finishSummary.position === 1 ? (
@@ -1407,8 +1589,8 @@ export default function RaceHUD({
               </div>
             </div>
 
-            <div className="flex items-center gap-4 font-mono tabular-nums text-xs">
-              <div className="text-right">
+            <div className="flex flex-wrap items-center gap-2.5 font-mono tabular-nums text-xs">
+              <div className="text-right mr-2">
                 <div className="text-emerald-400 font-semibold">
                   Best {formatClock(finishSummary.bestLapTime)}
                 </div>
@@ -1416,6 +1598,13 @@ export default function RaceHUD({
                   Penalties +{finishSummary.penaltiesSec}s
                 </div>
               </div>
+              <button
+                onClick={() => setShowPostRaceAnalytics(true)}
+                className="px-4 py-2 bg-[#1B202C] hover:bg-[#252c3b] border border-cyan-500/40 text-cyan-200 text-xs font-semibold uppercase tracking-wide rounded-md cursor-pointer flex items-center gap-1.5 whitespace-nowrap"
+              >
+                <Activity className="w-3.5 h-3.5" />
+                Race Analytics
+              </button>
               <button
                 onClick={() => setShowPodiumStandings(true)}
                 className="px-4 py-2 bg-[#1B202C] hover:bg-[#252c3b] border border-white/15 text-white text-xs font-semibold uppercase tracking-wide rounded-md cursor-pointer whitespace-nowrap"
@@ -1435,6 +1624,7 @@ export default function RaceHUD({
 
       {/* Post-Race / DNF Classification Modal */}
       {(() => {
+        if (showPostRaceAnalytics) return null;
         const modalSummary =
           finishSummary && (finishSummary.podiumCeremonyMode === 'none' || showPodiumStandings)
             ? finishSummary
@@ -1550,11 +1740,18 @@ export default function RaceHUD({
                 </table>
               </div>
 
-              <div className="flex items-center justify-end gap-3 pt-1">
+              <div className="flex flex-wrap items-center justify-end gap-2.5 pt-1">
+                <button
+                  onClick={() => setShowPostRaceAnalytics(true)}
+                  className="px-4 py-2.5 bg-[#1B202C] hover:bg-[#252c3b] border border-cyan-500/40 text-cyan-200 text-xs font-semibold uppercase tracking-wide rounded-md cursor-pointer flex items-center gap-1.5 whitespace-nowrap"
+                >
+                  <Activity className="w-3.5 h-3.5" />
+                  Race Analytics
+                </button>
                 {finishSummary && finishSummary.podiumCeremonyMode !== 'none' && (
                   <button
                     onClick={() => setShowPodiumStandings(false)}
-                    className="px-5 py-2.5 bg-[#1B202C] hover:bg-[#252c3b] border border-white/15 text-white text-xs font-semibold uppercase tracking-wide rounded-md cursor-pointer"
+                    className="px-4 py-2.5 bg-[#1B202C] hover:bg-[#252c3b] border border-white/15 text-white text-xs font-semibold uppercase tracking-wide rounded-md cursor-pointer whitespace-nowrap"
                   >
                     Watch Trophy Celebration
                   </button>
@@ -1562,7 +1759,7 @@ export default function RaceHUD({
                 {isDnfModal && !isMultiplayer && (
                   <button
                     onClick={onRestartRace}
-                    className="px-5 py-2.5 bg-[#1B202C] hover:bg-[#252c3b] border border-white/15 text-white text-xs font-semibold uppercase tracking-wide rounded-md cursor-pointer flex items-center gap-1.5"
+                    className="px-4 py-2.5 bg-[#1B202C] hover:bg-[#252c3b] border border-white/15 text-white text-xs font-semibold uppercase tracking-wide rounded-md cursor-pointer flex items-center gap-1.5 whitespace-nowrap"
                   >
                     <RotateCcw className="w-3.5 h-3.5" />
                     Restart Race
@@ -1574,7 +1771,7 @@ export default function RaceHUD({
                       if (isDnfModal) commitDnfResultOnce();
                       onReturnToMultiplayerRoom();
                     }}
-                    className="px-6 py-2.5 bg-[#E10600] hover:bg-[#c50500] text-white text-xs font-semibold uppercase tracking-wide rounded-md cursor-pointer"
+                    className="px-5 py-2.5 bg-[#E10600] hover:bg-[#c50500] text-white text-xs font-semibold uppercase tracking-wide rounded-md cursor-pointer whitespace-nowrap"
                   >
                     Return to Room (Rematch / Track Pick)
                   </button>
@@ -1582,7 +1779,7 @@ export default function RaceHUD({
                 {!isMultiplayer && (
                   <button
                     onClick={isDnfModal ? handleDnfExitToPaddock : onExitToPaddock}
-                    className="px-6 py-2.5 bg-[#E10600] hover:bg-[#c50500] text-white text-xs font-semibold uppercase tracking-wide rounded-md cursor-pointer"
+                    className="px-5 py-2.5 bg-[#E10600] hover:bg-[#c50500] text-white text-xs font-semibold uppercase tracking-wide rounded-md cursor-pointer whitespace-nowrap"
                   >
                     Return to Paddock
                   </button>
@@ -1592,6 +1789,34 @@ export default function RaceHUD({
           </div>
         );
       })()}
+
+      {/* Separate Dedicated Post-Race Telemetry & Analytics Screen */}
+      {showPostRaceAnalytics && (finishSummary || dnfSummary) && (
+        <PostRaceAnalytics
+          summary={(finishSummary ?? dnfSummary)!}
+          config={config}
+          isMultiplayer={isMultiplayer}
+          onBackToClassification={() => {
+            setShowPostRaceAnalytics(false);
+            if (finishSummary) {
+              setShowPodiumStandings(true);
+            } else if (dnfSummary) {
+              setShowDnfClassification(true);
+            }
+          }}
+          onRestartRace={onRestartRace}
+          onExit={() => {
+            const active = finishSummary ?? dnfSummary;
+            const isDnf = Boolean(active?.playerRetired || active?.racePhase === 'dnf');
+            if (isDnf) commitDnfResultOnce();
+            if (isMultiplayer && onReturnToMultiplayerRoom) {
+              onReturnToMultiplayerRoom();
+            } else {
+              onExitToPaddock();
+            }
+          }}
+        />
+      )}
     </div>
   );
 }

@@ -133,6 +133,67 @@ export interface RadioTransmission {
   accentColor: string;
 }
 
+export interface SpectateTargetInfo {
+  id: string;
+  name: string;
+  code: string;
+  number: number;
+  teamName: string;
+  teamColor: string;
+  position: number;
+  lap: number;
+  speedKmh: number;
+  gear: number;
+  compound: TireCompound;
+  retired: boolean;
+  dnfReason: string | null;
+}
+
+export interface LapAnalyticsEntry {
+  lap: number;
+  timeSec: number;
+  sector1: number | null;
+  sector2: number | null;
+  sector3: number | null;
+  position: number;
+  compound: TireCompound;
+  wearEnd: number;
+  tempEnd: number;
+  topSpeedKmh: number;
+  weatherPhase: WeatherPhase;
+}
+
+export interface TireStintEntry {
+  compound: TireCompound;
+  startLap: number;
+  endLap: number;
+  startWear: number;
+  endWear: number;
+  peakTemp: number;
+}
+
+export interface BenchmarkLapEntry {
+  lap: number;
+  timeSec: number;
+  position: number;
+  compound: TireCompound;
+}
+
+export interface RaceAnalyticsReport {
+  totalRaceTimeSec: number;
+  topSpeedKmh: number;
+  avgSpeedKmh: number;
+  peakLatG: number;
+  peakLongG: number;
+  offTrackCount: number;
+  lapHistory: LapAnalyticsEntry[];
+  winnerLapHistory: BenchmarkLapEntry[];
+  winnerName: string;
+  winnerCode: string;
+  stints: TireStintEntry[];
+  weatherTimeline: Array<{ lap: number; phase: WeatherPhase; wetnessPct: number }>;
+}
+
 export interface TelemetrySnapshot {
   speedKmh: number;
   gear: number; // -1 = R, 0 = N, 1..8
@@ -215,9 +276,12 @@ export interface TelemetrySnapshot {
   }>;
   penaltiesSec: number;
   offTrackWarning: boolean;
+  tireConditionWarning?: 'aquaplaning' | 'overheating' | 'cold' | null;
   activeRadio: RadioTransmission | null;
   playerTeamShortName: string;
   playerTeamColor: string;
+  spectateTarget?: SpectateTargetInfo | null;
+  analytics?: RaceAnalyticsReport;
   isMultiplayer?: boolean;
   multiplayerPingMs?: number;
   waitingForFinishers?: boolean;

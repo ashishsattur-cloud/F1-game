@@ -139,17 +139,17 @@ export class InputManager {
 
     const speedKmh = speedMs * 3.6;
     const speed01 = THREE.MathUtils.clamp((speedKmh - 90) / 245, 0, 1);
-    // Speed-sensitive max steering envelope prevents high-speed digital snap into barriers
+    // Equal steering authority to gamepad (smooth ramp only when Keyboard Assist is enabled)
     const maxKeySteer =
       rawKeySteer === 0
         ? 0
         : rawKeySteer *
-          THREE.MathUtils.lerp(1.0, assists.keyboardAssist ? 0.56 : 0.64, speed01);
+          (assists.keyboardAssist ? THREE.MathUtils.lerp(1.0, 0.86, speed01) : 1.0);
 
     let steerDampRate: number;
     if (rawKeySteer === 0) {
       // Snap back cleanly when key is released
-      steerDampRate = assists.keyboardAssist ? 17.5 : 14.5;
+      steerDampRate = assists.keyboardAssist ? 17.0 : 20.0;
     } else if (
       Math.sign(rawKeySteer) !== Math.sign(this.smoothKeySteer) &&
       Math.abs(this.smoothKeySteer) > 0.06
@@ -157,8 +157,10 @@ export class InputManager {
       // Responsive counter-steering when catching a slide
       steerDampRate = 18.0;
     } else {
-      // Progressive turn-in scaled by speed
-      steerDampRate = THREE.MathUtils.lerp(11.2, assists.keyboardAssist ? 5.6 : 6.8, speed01);
+      // Progressive turn-in ramp when Keyboard Assist is on vs direct digital turn-in when off
+      steerDampRate = assists.keyboardAssist
+        ? THREE.MathUtils.lerp(10.8, 6.8, speed01)
+        : 18.0;
     }
 
     this.smoothKeySteer = THREE.MathUtils.damp(this.smoothKeySteer, maxKeySteer, steerDampRate, dt);
@@ -171,7 +173,7 @@ export class InputManager {
     this.smoothKeyBrake = THREE.MathUtils.damp(
       this.smoothKeyBrake,
       keyBrakeTarget,
-      keyBrakeTarget > this.smoothKeyBrake ? (assists.keyboardAssist ? 17 : 22) : 26,
+      keyBrakeTarget > this.smoothKeyBrake ? 22 : 26,
       dt
     );
 

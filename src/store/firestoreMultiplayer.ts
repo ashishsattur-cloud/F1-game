@@ -18,6 +18,7 @@ import { db } from '../firebase';
 import { CIRCUITS, TEAMS, TIRE_COMPOUND_SPECS } from '../data/teamsAndCircuits';
 import {
   applyCollisionDamage,
+  computeTireWeatherGripMetrics,
   createInitialCarState,
   stepVehiclePhysics,
   type CarDynamicState,
@@ -1525,10 +1526,14 @@ export class FirestoreMultiplayerTransport {
 
     if (sampleCurvature < 0.022) return straightCapMs;
 
-    const spec = TIRE_COMPOUND_SPECS[agent.car.tires.compound];
-    const compGrip = THREE.MathUtils.lerp(spec.dryGrip, spec.wetGrip, this.hostWetness);
-    const wearFactor =
-      agent.car.tires.wear < 72 ? 1 - (agent.car.tires.wear / 100) * 0.14 : 0.74;
+    const speedKmh = agent.car.velocity.length() * 3.6;
+    const tireMetrics = computeTireWeatherGripMetrics(
+      agent.car.tires.compound,
+      agent.car.tires.wear,
+      agent.car.tires.temp,
+      this.hostWetness,
+      speedKmh
+    );
     const aeroFactor =
       agent.team.baseAero * agent.team.baseChassis * frontAeroDmg * rearAeroDmg * floorAeroDmg;
     const wetCaution = 1 - this.hostWetness * 0.16;
@@ -1536,13 +1541,17 @@ export class FirestoreMultiplayerTransport {
     const turnRadius = (5 * sampleDist) / Math.max(0.022, sampleCurvature);
     const baseLatAccel =
       18.6 *
-      compGrip *
-      wearFactor *
+      tireMetrics.effectiveCompoundGrip *
+      tireMetrics.wearPenalty *
+      tireMetrics.tempPenalty *
       aeroFactor *
       wetCaution *
       suspDmg *
       (0.78 + 0.22 * frontAeroDmg);
-    const denom = Math.max(0.00285, 1 / turnRadius - 0.0027 * aeroFactor * compGrip);
+    const denom = Math.max(
+      0.00285,
+      1 / turnRadius - 0.0027 * aeroFactor * tireMetrics.effectiveCompoundGrip
+    );
     const paceSkill = 0.91 + (agent.skill - 0.94) * 0.75;
     const vCorner = Math.sqrt(baseLatAccel / denom) * paceSkill;
     return THREE.MathUtils.clamp(vCorner, 19, straightCapMs);
@@ -1704,11 +1713,28 @@ export class FirestoreMultiplayerTransport {
     const rawSteer = THREE.MathUtils.clamp(-angleDiff * 1.9, -1, 1);
     agent.aiSteer = THREE.MathUtils.damp(agent.aiSteer, rawSteer, 11, dt);
 
-    const spec = TIRE_COMPOUND_SPECS[car.tires.compound];
-    const compGrip = THREE.MathUtils.lerp(spec.dryGrip, spec.wetGrip, this.hostWetness);
-    const wearGrip = car.tires.wear < 72 ? 1 - (car.tires.wear / 100) * 0.14 : 0.74;
+    const tireMetrics = computeTireWeatherGripMetrics(
+      car.tires.compound,
+      car.tires.wear,
+      car.tires.temp,
+      this.hostWetness,
+      speedMs * 3.6
+    );
+    const onSlicks =
+      car.tires.compound === 'soft' ||
+      car.tires.compound === 'medium' ||
+      car.tires.compound === 'hard';
+    const slickStandingWater = onSlicks
+      ? THREE.MathUtils.clamp((this.hostWetness - 0.22) / 0.78, 0, 1)
+      : 0;
     const brakeDecelCap =
-      21.8 * compGrip * wearGrip * (1 - this.hostWetness * 0.18) * Math.min(frontAeroDmg, suspDmg);
+      21.8 *
+      tireMetrics.effectiveCompoundGrip *
+      tireMetrics.wearPenalty *
+      tireMetrics.tempPenalty *
+      (1 - this.hostWetness * 0.18) *
+      (1 - slickStandingWater * 0.3) *
+      Math.min(frontAeroDmg, suspDmg);
 
     let targetSpeedMs = this.computeAiCornerLimitMs(agent, curSample.curvature, sampleDist);
     for (let k = 1; k <= 36; k++) {

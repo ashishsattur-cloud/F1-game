@@ -1571,7 +1571,7 @@ export default function PaddockHub({
                         {
                           key: 'keyboardAssist',
                           label: 'Keyboard Assist',
-                          onText: 'Smooth + Speed Curve',
+                          onText: 'Smooth Steering Ramp',
                           offText: 'Raw Digital Input',
                         },
                         {
