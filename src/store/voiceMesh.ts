@@ -31,6 +31,8 @@ interface InternalPeer {
   pendingIce: RTCIceCandidateInit[];
   remoteStream: MediaStream | null;
   audioEl: HTMLAudioElement | null;
+  gainNode: GainNode | null;
+  webAudioRouted: boolean;
   analyser: AnalyserNode | null;
   analyserSource: MediaStreamAudioSourceNode | null;
   analyserBuf: Uint8Array<ArrayBuffer> | null;
@@ -79,6 +81,24 @@ class VoiceMeshService {
   private initialized = false;
   private currentRoom: MultiplayerRoomState | null = null;
   private autoPromptedMic = false;
+  private audioHostEl: HTMLDivElement | null = null;
+
+  private ensureAudioHost(): HTMLDivElement | null {
+    if (typeof document === 'undefined' || !document.body) return null;
+    if (!this.audioHostEl || !this.audioHostEl.isConnected) {
+      const host = document.createElement('div');
+      host.setAttribute('aria-hidden', 'true');
+      host.style.position = 'fixed';
+      host.style.width = '0';
+      host.style.height = '0';
+      host.style.overflow = 'hidden';
+      host.style.pointerEvents = 'none';
+      host.style.opacity = '0';
+      document.body.appendChild(host);
+      this.audioHostEl = host;
+    }
+    return this.audioHostEl;
+  }
 
   private ensureInitialized() {
     if (this.initialized) return;
@@ -255,10 +275,21 @@ class VoiceMeshService {
       this.locallyMutedUids.add(peerUid);
     }
     const peer = this.peers.get(peerUid);
-    if (peer?.audioEl) {
+    if (peer) {
       const muted = this.locallyMutedUids.has(peerUid);
-      peer.audioEl.muted = muted;
-      peer.audioEl.volume = muted ? 0 : 1;
+      if (peer.gainNode && this.audioCtx) {
+        peer.gainNode.gain.setTargetAtTime(muted ? 0 : 1, this.audioCtx.currentTime, 0.015);
+      }
+      if (peer.audioEl) {
+        // Keep DOM audio muted whenever Web Audio is driving speaker output to prevent doubling
+        if (peer.webAudioRouted) {
+          peer.audioEl.muted = true;
+          peer.audioEl.volume = 0;
+        } else {
+          peer.audioEl.muted = muted;
+          peer.audioEl.volume = muted ? 0 : 1;
+        }
+      }
     }
     this.emitSnapshot();
   }
@@ -413,6 +444,8 @@ class VoiceMeshService {
       pendingIce: [],
       remoteStream: null,
       audioEl: null,
+      gainNode: null,
+      webAudioRouted: false,
       analyser: null,
       analyserSource: null,
       analyserBuf: null,
@@ -469,21 +502,50 @@ class VoiceMeshService {
       const stream = ev.streams[0] ?? new MediaStream([ev.track]);
       peer.remoteStream = stream;
 
-      if (!peer.audioEl && typeof Audio !== 'undefined') {
-        const audio = new Audio();
+      if (!peer.audioEl && typeof document !== 'undefined') {
+        const audio = document.createElement('audio');
         audio.autoplay = true;
         audio.setAttribute('playsinline', 'true');
+        const host = this.ensureAudioHost();
+        if (host) {
+          host.appendChild(audio);
+        }
         peer.audioEl = audio;
-      }
-      if (peer.audioEl) {
-        const muted = this.locallyMutedUids.has(peerUid);
-        peer.audioEl.srcObject = stream;
-        peer.audioEl.muted = muted;
-        peer.audioEl.volume = muted ? 0 : 1;
-        void peer.audioEl.play().catch(() => {});
       }
 
       this.attachRemoteAnalyser(peer, stream);
+
+      if (peer.audioEl) {
+        const muted = this.locallyMutedUids.has(peerUid);
+        peer.audioEl.srcObject = stream;
+        if (peer.webAudioRouted) {
+          // Keep DOM sink muted so Chromium decodes WebRTC RTP continuously without doubling Web Audio output
+          peer.audioEl.muted = true;
+          peer.audioEl.volume = 0;
+        } else {
+          peer.audioEl.muted = muted;
+          peer.audioEl.volume = muted ? 0 : 1;
+        }
+        void peer.audioEl.play().catch(() => {});
+      }
+
+      ev.track.onunmute = () => {
+        if (this.peers.get(peerUid) !== peer) return;
+        this.ensureAudioContext();
+        if (peer.audioEl && peer.remoteStream) {
+          void peer.audioEl.play().catch(() => {});
+        }
+        this.emitSnapshot();
+      };
+
+      stream.onaddtrack = () => {
+        if (this.peers.get(peerUid) !== peer) return;
+        this.attachRemoteAnalyser(peer, stream);
+        if (peer.audioEl) {
+          void peer.audioEl.play().catch(() => {});
+        }
+      };
+
       this.emitSnapshot();
     };
 
@@ -622,18 +684,34 @@ class VoiceMeshService {
 
   private attachRemoteAnalyser(peer: InternalPeer, stream: MediaStream) {
     const ctx = this.ensureAudioContext();
-    if (!ctx) return;
+    if (!ctx) {
+      peer.webAudioRouted = false;
+      return;
+    }
     try {
       peer.analyserSource?.disconnect();
+      peer.gainNode?.disconnect();
+      peer.analyser?.disconnect();
+
       const source = ctx.createMediaStreamSource(stream);
+      const gainNode = ctx.createGain();
+      const locallyMuted = this.locallyMutedUids.has(peer.uid);
+      gainNode.gain.value = locallyMuted ? 0 : 1;
+
       const analyser = ctx.createAnalyser();
       analyser.fftSize = 256;
-      source.connect(analyser);
+
+      source.connect(gainNode);
+      gainNode.connect(analyser);
+      analyser.connect(ctx.destination);
+
       peer.analyserSource = source;
+      peer.gainNode = gainNode;
       peer.analyser = analyser;
       peer.analyserBuf = new Uint8Array(new ArrayBuffer(analyser.fftSize));
+      peer.webAudioRouted = true;
     } catch {
-      // Ignore Web Audio analyser errors
+      peer.webAudioRouted = false;
     }
   }
 
@@ -709,6 +787,8 @@ class VoiceMeshService {
 
     try {
       peer.analyserSource?.disconnect();
+      peer.gainNode?.disconnect();
+      peer.analyser?.disconnect();
     } catch {
       // Ignore
     }
@@ -716,9 +796,11 @@ class VoiceMeshService {
       try {
         peer.audioEl.pause();
         peer.audioEl.srcObject = null;
+        peer.audioEl.remove();
       } catch {
         // Ignore
       }
+      peer.audioEl = null;
     }
     try {
       peer.pc.close();
@@ -731,6 +813,15 @@ class VoiceMeshService {
     this.stopVadLoop();
     for (const uid of Array.from(this.peers.keys())) {
       this.closePeer(uid);
+    }
+
+    if (this.audioHostEl) {
+      try {
+        this.audioHostEl.remove();
+      } catch {
+        // Ignore
+      }
+      this.audioHostEl = null;
     }
 
     if (this.localStream) {

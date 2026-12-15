@@ -46,6 +46,8 @@ const DEFAULT_ASSISTS = {
   tractionControl: true,
   autoGearbox: true,
   racingLine: false,
+  keyboardAssist: false,
+  graphicsQuality: 'auto' as const,
   steeringSensitivity: 1.0,
   gamepadDeadzone: 0.08,
   audioVolume: 0.7,

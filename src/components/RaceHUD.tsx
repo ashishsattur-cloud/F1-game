@@ -1265,6 +1265,7 @@ export default function RaceHUD({
                   { key: 'tractionControl', label: 'Traction Control' },
                   { key: 'abs', label: 'ABS Brakes' },
                   { key: 'racingLine', label: 'Racing Line' },
+                  { key: 'keyboardAssist', label: 'Keyboard Assist' },
                 ] as const
               ).map((item) => (
                 <button
@@ -1279,6 +1280,27 @@ export default function RaceHUD({
                   {item.label}: {assists[item.key] ? 'ON' : 'OFF'}
                 </button>
               ))}
+            </div>
+
+            <div className="space-y-1.5">
+              <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+                Graphics Quality
+              </div>
+              <div className="grid grid-cols-4 gap-2 text-xs">
+                {(['auto', 'high', 'medium', 'low'] as const).map((preset) => (
+                  <button
+                    key={preset}
+                    onClick={() => onUpdateAssists({ ...assists, graphicsQuality: preset })}
+                    className={`py-1.5 px-2 rounded border capitalize cursor-pointer font-semibold ${
+                      assists.graphicsQuality === preset
+                        ? 'bg-[#1B202C] border-[#E10600] text-white'
+                        : 'bg-[#0B0D11] border-white/10 text-slate-400 hover:text-white'
+                    }`}
+                  >
+                    {preset}
+                  </button>
+                ))}
+              </div>
             </div>
 
             <div className="flex items-center gap-3 pt-2">

@@ -27,6 +27,7 @@ import {
   CircuitId,
   CloudAccountMeta,
   GamepadInputSource,
+  GraphicsQualityPreset,
   PublicDriverProfile,
   RaceLaunchConfig,
   TireCompound,
@@ -53,6 +54,7 @@ import {
   updateDriverProfile,
 } from '../store/careerStore';
 import {
+  getEffectiveOnlineStatus,
   getFriendshipPairId,
   lookupDriverByFriendCode,
   sendRoomInviteToUid,
@@ -72,12 +74,15 @@ export type HubTab = 'quick_gp' | 'career' | 'multiplayer' | 'standings' | 'prof
 interface PaddockHubProps {
   career: CareerState;
   assists: AssistSettings;
-  accountMeta: CloudAccountMeta;
+  accountMeta: CloudAccountMeta | null;
+  isGuest?: boolean;
   cloudSyncStatus: 'synced' | 'saving' | 'error';
   initialTab?: HubTab;
   pendingInvites: RoomInviteDoc[];
   friendships: FriendshipDoc[];
   friendProfiles: Record<string, PublicDriverProfile>;
+  onActiveTabChange?: (tab: HubTab) => void;
+  onRequestSignIn?: () => void;
   onAcceptInvite: (invite: RoomInviteDoc, startingCompound?: TireCompound) => void;
   onDeclineInvite: (invite: RoomInviteDoc) => void;
   onSendFriendRequest: (
@@ -134,11 +139,14 @@ export default function PaddockHub({
   career,
   assists,
   accountMeta,
+  isGuest = false,
   cloudSyncStatus,
   initialTab,
   pendingInvites,
   friendships,
   friendProfiles,
+  onActiveTabChange,
+  onRequestSignIn,
   onAcceptInvite,
   onDeclineInvite,
   onSendFriendRequest,
@@ -168,6 +176,10 @@ export default function PaddockHub({
   }, [initialTab]);
 
   useEffect(() => {
+    onActiveTabChange?.(activeTab);
+  }, [activeTab, onActiveTabChange]);
+
+  useEffect(() => {
     return multiplayerClient.subscribe({
       onRoomState: (room) => setMpRoom(room),
     });
@@ -189,55 +201,64 @@ export default function PaddockHub({
   } | null>(null);
   const [friendActionBusy, setFriendActionBusy] = useState<string | null>(null);
 
+  const myUid = accountMeta?.uid ?? '';
+
   const friendshipByOtherUid = useMemo(() => {
     const map = new Map<string, FriendshipDoc>();
+    if (!myUid) return map;
     friendships.forEach((f) => {
-      const otherUid = f.memberUids.find((u) => u !== accountMeta.uid);
+      const otherUid = f.memberUids.find((u) => u !== myUid);
       if (otherUid) map.set(otherUid, f);
     });
     return map;
-  }, [friendships, accountMeta.uid]);
+  }, [friendships, myUid]);
 
   const incomingFriendRequests = useMemo(
     () =>
-      friendships
-        .filter((f) => f.status === 'pending' && f.toUid === accountMeta.uid)
-        .map((f) => ({ pairId: f.pairId, from: f.profiles[f.fromUid] }))
-        .filter((item) => Boolean(item.from)),
-    [friendships, accountMeta.uid]
+      myUid
+        ? friendships
+            .filter((f) => f.status === 'pending' && f.toUid === myUid)
+            .map((f) => ({ pairId: f.pairId, from: f.profiles[f.fromUid] }))
+            .filter((item) => Boolean(item.from))
+        : [],
+    [friendships, myUid]
   );
 
   const outgoingFriendRequests = useMemo(
     () =>
-      friendships
-        .filter((f) => f.status === 'pending' && f.fromUid === accountMeta.uid)
-        .map((f) => ({ pairId: f.pairId, to: f.profiles[f.toUid] }))
-        .filter((item) => Boolean(item.to)),
-    [friendships, accountMeta.uid]
+      myUid
+        ? friendships
+            .filter((f) => f.status === 'pending' && f.fromUid === myUid)
+            .map((f) => ({ pairId: f.pairId, to: f.profiles[f.toUid] }))
+            .filter((item) => Boolean(item.to))
+        : [],
+    [friendships, myUid]
   );
 
   const savedFriends = useMemo(
     () =>
-      friendships
-        .filter((f) => f.status === 'accepted')
-        .map((f) => {
-          const otherUid = f.memberUids.find((u) => u !== accountMeta.uid) ?? '';
-          const snap = f.profiles[otherUid];
-          const live = friendProfiles[otherUid];
-          return {
-            pairId: f.pairId,
-            uid: otherUid,
-            driverName: live?.driverName ?? snap?.driverName ?? 'Driver',
-            driverCode: live?.driverCode ?? snap?.driverCode ?? 'DRV',
-            driverNumber: live?.driverNumber ?? snap?.driverNumber ?? 27,
-            friendCode: live?.friendCode ?? snap?.friendCode ?? '',
-            teamId: live?.teamId ?? snap?.teamId ?? 'emerald_aston',
-            onlineStatus: live?.onlineStatus ?? 'idle',
-          };
-        })
-        .filter((item) => Boolean(item.uid))
-        .sort((a, b) => a.driverName.localeCompare(b.driverName)),
-    [friendships, friendProfiles, accountMeta.uid]
+      myUid
+        ? friendships
+            .filter((f) => f.status === 'accepted')
+            .map((f) => {
+              const otherUid = f.memberUids.find((u) => u !== myUid) ?? '';
+              const snap = f.profiles[otherUid];
+              const live = friendProfiles[otherUid];
+              return {
+                pairId: f.pairId,
+                uid: otherUid,
+                driverName: live?.driverName ?? snap?.driverName ?? 'Driver',
+                driverCode: live?.driverCode ?? snap?.driverCode ?? 'DRV',
+                driverNumber: live?.driverNumber ?? snap?.driverNumber ?? 27,
+                friendCode: live?.friendCode ?? snap?.friendCode ?? '',
+                teamId: live?.teamId ?? snap?.teamId ?? 'emerald_aston',
+                onlineStatus: getEffectiveOnlineStatus(live),
+              };
+            })
+            .filter((item) => Boolean(item.uid))
+            .sort((a, b) => a.driverName.localeCompare(b.driverName))
+        : [],
+    [friendships, friendProfiles, myUid]
   );
 
   // Quick GP state
@@ -268,6 +289,13 @@ export default function PaddockHub({
     const cleanNum = Number.isFinite(parsedNum) ? sanitizeDriverNumber(parsedNum) : career.driverNumber;
     const cleanCode = sanitizeDriverCode(nextCode);
     const cleanName = nextName.trim() || 'Alex Mercer';
+    if (
+      cleanName === career.driverName &&
+      cleanCode === career.driverCode &&
+      cleanNum === career.driverNumber
+    ) {
+      return;
+    }
     onUpdateCareer(updateDriverProfile(career, cleanName, cleanCode, cleanNum));
   };
 
@@ -462,11 +490,15 @@ export default function PaddockHub({
     return map;
   }, []);
 
-  const mpIsHost = mpRoom ? mpRoom.hostUid === accountMeta.uid : false;
-  const mpMe = mpRoom?.players.find((p) => p.uid === accountMeta.uid) ?? null;
+  const mpIsHost = mpRoom && accountMeta ? mpRoom.hostUid === accountMeta.uid : false;
+  const mpMe = accountMeta ? mpRoom?.players.find((p) => p.uid === accountMeta.uid) ?? null : null;
 
   const handlePrimaryLaunch = () => {
     if (activeTab === 'multiplayer') {
+      if (isGuest || !accountMeta) {
+        onRequestSignIn?.();
+        return;
+      }
       if (mpRoom) {
         if (mpIsHost) {
           multiplayerClient.startRace();
@@ -627,13 +659,15 @@ export default function PaddockHub({
             className="px-5 py-2 text-xs font-semibold tracking-wide uppercase bg-[#E10600] hover:bg-[#c50500] text-white rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
           >
             {activeTab === 'multiplayer'
-              ? mpRoom
-                ? mpIsHost
-                  ? 'Start Online Race'
-                  : mpMe?.ready
-                    ? 'Cancel Ready'
-                    : 'Mark Ready'
-                : 'Host Private Room'
+              ? isGuest || !accountMeta
+                ? 'Sign In to Race Online'
+                : mpRoom
+                  ? mpIsHost
+                    ? 'Start Online Race'
+                    : mpMe?.ready
+                      ? 'Cancel Ready'
+                      : 'Mark Ready'
+                  : 'Host Private Room'
               : activeTab === 'career' || activeTab === 'standings'
                 ? `Start Round ${career.roundIndex + 1}`
                 : 'Launch Grand Prix'}
@@ -778,13 +812,13 @@ export default function PaddockHub({
                         type="text"
                         maxLength={22}
                         value={nameDraft}
-                        onChange={(e) => {
-                          setNameDraft(e.target.value);
-                          if (e.target.value.trim()) {
-                            commitDriverIdentity(e.target.value, codeDraft, numDraft);
+                        onChange={(e) => setNameDraft(e.target.value)}
+                        onBlur={() => commitDriverIdentity(nameDraft, codeDraft, numDraft)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            e.currentTarget.blur();
                           }
                         }}
-                        onBlur={() => commitDriverIdentity(nameDraft, codeDraft, numDraft)}
                         placeholder="Alex Mercer"
                         className="w-full bg-[#0B0D11] border border-white/15 rounded-md px-2.5 py-1.5 text-xs text-white focus:outline-none focus:border-[#E10600]"
                       />
@@ -800,11 +834,13 @@ export default function PaddockHub({
                         onChange={(e) => {
                           const v = e.target.value.replace(/[^a-zA-Z0-9]/g, '').toUpperCase().slice(0, 3);
                           setCodeDraft(v);
-                          if (v.length > 0) {
-                            commitDriverIdentity(nameDraft, v, numDraft);
-                          }
                         }}
                         onBlur={() => commitDriverIdentity(nameDraft, codeDraft, numDraft)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            e.currentTarget.blur();
+                          }
+                        }}
                         placeholder="MER"
                         className="w-full bg-[#0B0D11] border border-white/15 rounded-md px-2 py-1.5 text-xs font-mono uppercase text-white text-center focus:outline-none focus:border-[#E10600]"
                       />
@@ -818,14 +854,13 @@ export default function PaddockHub({
                         min={1}
                         max={99}
                         value={numDraft}
-                        onChange={(e) => {
-                          setNumDraft(e.target.value);
-                          const n = Number.parseInt(e.target.value, 10);
-                          if (Number.isFinite(n) && n >= 1 && n <= 99) {
-                            commitDriverIdentity(nameDraft, codeDraft, e.target.value);
+                        onChange={(e) => setNumDraft(e.target.value)}
+                        onBlur={() => commitDriverIdentity(nameDraft, codeDraft, numDraft)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            e.currentTarget.blur();
                           }
                         }}
-                        onBlur={() => commitDriverIdentity(nameDraft, codeDraft, numDraft)}
                         className="w-full bg-[#0B0D11] border border-white/15 rounded-md px-2 py-1.5 text-xs font-mono tabular-nums text-white text-center focus:outline-none focus:border-[#E10600]"
                       />
                     </div>
@@ -1039,13 +1074,13 @@ export default function PaddockHub({
                           type="text"
                           maxLength={22}
                           value={nameDraft}
-                          onChange={(e) => {
-                            setNameDraft(e.target.value);
-                            if (e.target.value.trim()) {
-                              commitDriverIdentity(e.target.value, codeDraft, numDraft);
+                          onChange={(e) => setNameDraft(e.target.value)}
+                          onBlur={() => commitDriverIdentity(nameDraft, codeDraft, numDraft)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') {
+                              e.currentTarget.blur();
                             }
                           }}
-                          onBlur={() => commitDriverIdentity(nameDraft, codeDraft, numDraft)}
                           className="w-full bg-[#0B0D11] border border-white/15 rounded-md px-2.5 py-1.5 text-xs text-white focus:outline-none focus:border-[#E10600]"
                         />
                       </div>
@@ -1058,11 +1093,13 @@ export default function PaddockHub({
                           onChange={(e) => {
                             const v = e.target.value.replace(/[^a-zA-Z0-9]/g, '').toUpperCase().slice(0, 3);
                             setCodeDraft(v);
-                            if (v.length > 0) {
-                              commitDriverIdentity(nameDraft, v, numDraft);
-                            }
                           }}
                           onBlur={() => commitDriverIdentity(nameDraft, codeDraft, numDraft)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') {
+                              e.currentTarget.blur();
+                            }
+                          }}
                           className="w-full bg-[#0B0D11] border border-white/15 rounded-md px-2 py-1.5 text-xs font-mono uppercase text-white text-center focus:outline-none focus:border-[#E10600]"
                         />
                       </div>
@@ -1073,14 +1110,13 @@ export default function PaddockHub({
                           min={1}
                           max={99}
                           value={numDraft}
-                          onChange={(e) => {
-                            setNumDraft(e.target.value);
-                            const n = Number.parseInt(e.target.value, 10);
-                            if (Number.isFinite(n) && n >= 1 && n <= 99) {
-                              commitDriverIdentity(nameDraft, codeDraft, e.target.value);
+                          onChange={(e) => setNumDraft(e.target.value)}
+                          onBlur={() => commitDriverIdentity(nameDraft, codeDraft, numDraft)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') {
+                              e.currentTarget.blur();
                             }
                           }}
-                          onBlur={() => commitDriverIdentity(nameDraft, codeDraft, numDraft)}
                           className="w-full bg-[#0B0D11] border border-white/15 rounded-md px-2 py-1.5 text-xs font-mono tabular-nums text-white text-center focus:outline-none focus:border-[#E10600]"
                         />
                       </div>
@@ -1272,25 +1308,50 @@ export default function PaddockHub({
 
             {/* TAB 3: ONLINE MULTIPLAYER */}
             {activeTab === 'multiplayer' && (
-              <MultiplayerLobbyPanel
-                career={career}
-                accountMeta={accountMeta}
-                pendingInvites={pendingInvites}
-                friendships={friendships}
-                friendProfiles={friendProfiles}
-                onAcceptInvite={onAcceptInvite}
-                onDeclineInvite={onDeclineInvite}
-                onSendFriendRequest={onSendFriendRequest}
-                onAcceptFriendRequest={onAcceptFriendRequest}
-                onRemoveFriendship={onRemoveFriendship}
-                onPreviewSetup={(teamId, compound) =>
-                  setMpPreview((prev) =>
-                    prev.teamId === teamId && prev.compound === compound
-                      ? prev
-                      : { teamId, compound }
-                  )
-                }
-              />
+              isGuest || !accountMeta ? (
+                <div className="py-10 px-6 flex flex-col items-center justify-center text-center space-y-4">
+                  <div className="w-12 h-12 rounded-xl bg-[#1B202C] border border-white/15 flex items-center justify-center">
+                    <Users className="w-6 h-6 text-cyan-400" />
+                  </div>
+                  <div className="max-w-md space-y-1.5">
+                    <h2 className="font-display text-xl font-bold text-white">
+                      Sign In Required for Online Multiplayer
+                    </h2>
+                    <p className="text-xs text-slate-400 leading-relaxed">
+                      You are currently playing in offline Guest Mode. Quick Grand Prix and
+                      Championship saves stay stored locally on this device. Sign in to host rooms,
+                      join friends, and use live voice radio.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={onRequestSignIn}
+                    className="px-6 py-2.5 bg-[#E10600] hover:bg-[#c50500] text-white text-xs font-semibold uppercase tracking-wide rounded-md transition-colors cursor-pointer"
+                  >
+                    Sign In or Create Account
+                  </button>
+                </div>
+              ) : (
+                <MultiplayerLobbyPanel
+                  career={career}
+                  accountMeta={accountMeta}
+                  pendingInvites={pendingInvites}
+                  friendships={friendships}
+                  friendProfiles={friendProfiles}
+                  onAcceptInvite={onAcceptInvite}
+                  onDeclineInvite={onDeclineInvite}
+                  onSendFriendRequest={onSendFriendRequest}
+                  onAcceptFriendRequest={onAcceptFriendRequest}
+                  onRemoveFriendship={onRemoveFriendship}
+                  onPreviewSetup={(teamId, compound) =>
+                    setMpPreview((prev) =>
+                      prev.teamId === teamId && prev.compound === compound
+                        ? prev
+                        : { teamId, compound }
+                    )
+                  }
+                />
+              )
             )}
 
             {/* TAB 4: CHAMPIONSHIP STANDINGS */}
@@ -1492,7 +1553,7 @@ export default function PaddockHub({
                     </button>
                   </div>
                   <span className="text-xs font-mono text-slate-400 hidden sm:inline">
-                    {accountMeta.friendCode}
+                    {accountMeta ? accountMeta.friendCode : 'GUEST · LOCAL SAVE'}
                   </span>
                 </div>
 
@@ -1501,12 +1562,18 @@ export default function PaddockHub({
                 <div className="lg:col-span-6 space-y-4">
                   <h2 className="font-display text-lg font-bold text-white flex items-center gap-2">
                     <Gauge className="w-4 h-4 text-[#E10600]" />
-                    Driving Physics Assists & Gearbox
+                    Driving Physics Assists &amp; Graphics
                   </h2>
 
-                  <div className="grid grid-cols-2 gap-3">
+                  <div className="grid grid-cols-2 gap-2.5">
                     {(
                       [
+                        {
+                          key: 'keyboardAssist',
+                          label: 'Keyboard Assist',
+                          onText: 'Smooth + Speed Curve',
+                          offText: 'Raw Digital Input',
+                        },
                         {
                           key: 'autoGearbox',
                           label: 'Gearbox Mode',
@@ -1540,19 +1607,40 @@ export default function PaddockHub({
                           onClick={() =>
                             onUpdateAssists({ ...assists, [item.key]: !active })
                           }
-                          className={`p-3 rounded-lg border text-left transition-colors cursor-pointer ${
+                          className={`p-2.5 rounded-lg border text-left transition-colors cursor-pointer ${
                             active
                               ? 'bg-[#1B202C] border-emerald-500/60'
                               : 'bg-[#0B0D11]/70 border-white/10'
                           }`}
                         >
-                          <div className="text-xs text-slate-400">{item.label}</div>
-                          <div className="text-xs font-semibold text-white mt-1">
+                          <div className="text-[11px] text-slate-400">{item.label}</div>
+                          <div className="text-xs font-semibold text-white mt-0.5">
                             {active ? item.onText : item.offText}
                           </div>
                         </button>
                       );
                     })}
+
+                    <div className="p-2.5 rounded-lg border bg-[#0B0D11]/70 border-white/10">
+                      <label className="block text-[11px] text-slate-400 mb-1">
+                        Graphics Quality
+                      </label>
+                      <select
+                        value={assists.graphicsQuality}
+                        onChange={(e) =>
+                          onUpdateAssists({
+                            ...assists,
+                            graphicsQuality: e.target.value as GraphicsQualityPreset,
+                          })
+                        }
+                        className="w-full bg-[#131720] border border-white/15 rounded px-2 py-1 text-xs font-semibold text-white focus:outline-none focus:border-[#E10600]"
+                      >
+                        <option value="auto">Auto (Adaptive FPS)</option>
+                        <option value="high">High</option>
+                        <option value="medium">Medium</option>
+                        <option value="low">Low (Max FPS)</option>
+                      </select>
+                    </div>
                   </div>
 
                   <div className="space-y-3 pt-1">
@@ -1900,6 +1988,88 @@ export default function PaddockHub({
                 )}
 
                 {profileSubTab === 'account' && (
+              isGuest || !accountMeta ? (
+                <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+                  <div className="lg:col-span-6 space-y-4">
+                    <div className="flex items-center justify-between">
+                      <h2 className="font-display text-lg font-bold text-white">
+                        Guest Driver Profile (Local Save)
+                      </h2>
+                      <span className="text-xs font-mono text-slate-400">
+                        Device Storage Only
+                      </span>
+                    </div>
+
+                    <div className="bg-[#0B0D11]/75 border border-white/10 rounded-lg p-4 space-y-3">
+                      <div className="flex items-center justify-between gap-4">
+                        <div className="min-w-0">
+                          <div className="font-display text-base font-bold text-white truncate">
+                            {career.driverName} · #{career.driverNumber} ({career.driverCode})
+                          </div>
+                          <div className="text-xs text-slate-400 truncate mt-0.5">
+                            Offline Guest Mode · Zero cloud reads or writes
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={onRequestSignIn}
+                          className="px-3.5 py-2 text-xs font-semibold bg-[#E10600] hover:bg-[#c50500] rounded-md text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                        >
+                          Sign In
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-4 gap-2.5 text-center">
+                      {[
+                        { label: 'Season', value: `S${career.season}` },
+                        {
+                          label: 'Points',
+                          value: String(
+                            career.driverStandings.find((d) => d.isPlayer)?.points ?? 0
+                          ),
+                        },
+                        {
+                          label: 'Wins',
+                          value: String(
+                            career.driverStandings.find((d) => d.isPlayer)?.wins ?? 0
+                          ),
+                        },
+                        { label: 'Races', value: String(career.raceHistory.length) },
+                      ].map((stat) => (
+                        <div
+                          key={stat.label}
+                          className="bg-[#0B0D11]/75 border border-white/10 rounded-lg py-2.5 px-2"
+                        >
+                          <div className="text-[11px] text-slate-400">{stat.label}</div>
+                          <div className="font-mono text-base font-bold text-white tabular-nums mt-0.5">
+                            {stat.value}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="lg:col-span-6 space-y-3.5 border-t lg:border-t-0 lg:border-l border-white/10 pt-4 lg:pt-0 lg:pl-6 flex flex-col justify-center">
+                    <h3 className="font-display text-base font-bold text-white">
+                      Online Multiplayer &amp; Friends List
+                    </h3>
+                    <p className="text-xs text-slate-400 leading-relaxed">
+                      Sign in with your driver account to get a personal Friend ID, add friends,
+                      sync Championship progress across devices, and race together online.
+                    </p>
+                    <div>
+                      <button
+                        type="button"
+                        onClick={onRequestSignIn}
+                        className="px-4 py-2 bg-[#1B202C] hover:bg-[#232938] border border-white/15 rounded-md text-xs font-semibold text-white cursor-pointer"
+                      >
+                        Go to Sign In Screen
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              ) : (
               <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
                 {/* Account & Cloud Sync Panel */}
                 <div className="lg:col-span-6 space-y-4">
@@ -2369,6 +2539,7 @@ export default function PaddockHub({
                   </div>
                 </div>
               </div>
+              )
                 )}
               </div>
             )}

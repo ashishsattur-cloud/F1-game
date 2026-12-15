@@ -160,8 +160,20 @@ export class RaceEngine {
   private cameraMode: CameraMode = 'chase';
   private paused = false;
   private disposed = false;
+  private contextLost = false;
   private frameId = 0;
   private lastFrameMs = 0;
+
+  // Adaptive Graphics Quality & Frame Pacing Governor (0 = low, 1 = medium, 2 = high)
+  private resolvedQuality: 0 | 1 | 2 = 2;
+  private activeRainCount = 900;
+  private perfFrameAccumMs = 0;
+  private perfFrameCount = 0;
+  private perfGoodSeconds = 0;
+  private perfCooldownSec = 0;
+  private spectatorAccum = 0;
+  private sceneryAccum = 0;
+  private shadowFrameParity = 0;
 
   // Countdown & Race clock
   private racePhase: 'countdown' | 'racing' | 'pitting' | 'finished' | 'dnf' = 'countdown';
@@ -277,8 +289,6 @@ export class RaceEngine {
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
     this.renderer.toneMappingExposure = 1.1;
-    this.renderer.setPixelRatio(this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio, 2));
-    this.renderer.shadowMap.enabled = !this.isSoftwareGl;
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     this.renderer.setSize(container.clientWidth, container.clientHeight);
     container.appendChild(this.renderer.domElement);
@@ -308,8 +318,7 @@ export class RaceEngine {
     this.sunLight = new THREE.DirectionalLight(0xfff1d6, 1.85);
     this.sunLight.position.set(160, 260, 120);
     if (!this.isSoftwareGl) {
-      this.sunLight.castShadow = true;
-      this.sunLight.shadow.mapSize.set(2048, 2048);
+      this.sunLight.shadow.mapSize.set(1536, 1536);
       this.sunLight.shadow.camera.near = 20;
       this.sunLight.shadow.camera.far = 650;
       const d = 140;
@@ -336,6 +345,9 @@ export class RaceEngine {
     this.initWeatherAndParticles();
     this.scene.add(this.debrisGroup);
 
+    // Apply initial Graphics Quality tier (Auto or explicit preset)
+    this.applyGraphicsTier(this.resolveInitialQuality(this.assists.graphicsQuality));
+
     // Spawn 10-Car Grid
     this.spawnGrid();
 
@@ -344,6 +356,8 @@ export class RaceEngine {
     }
 
     this.inputManager.attach();
+    this.renderer.domElement.addEventListener('webglcontextlost', this.handleContextLost);
+    this.renderer.domElement.addEventListener('webglcontextrestored', this.handleContextRestored);
     window.addEventListener('resize', this.handleResize);
     if (typeof ResizeObserver !== 'undefined') {
       this.resizeObserver = new ResizeObserver(() => this.handleResize());
@@ -354,6 +368,72 @@ export class RaceEngine {
 
     this.lastFrameMs = performance.now();
     this.tick();
+  }
+
+  private handleContextLost = (e: Event) => {
+    e.preventDefault();
+    this.contextLost = true;
+  };
+
+  private handleContextRestored = () => {
+    this.contextLost = false;
+    this.lastFrameMs = performance.now();
+    this.applyGraphicsTier(this.resolvedQuality);
+  };
+
+  private resolveInitialQuality(preset: AssistSettings['graphicsQuality']): 0 | 1 | 2 {
+    if (this.isSoftwareGl) return 0;
+    if (preset === 'low') return 0;
+    if (preset === 'medium') return 1;
+    if (preset === 'high') return 2;
+    const cores = typeof navigator !== 'undefined' ? (navigator.hardwareConcurrency ?? 8) : 8;
+    const dpr = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1;
+    return cores <= 4 || dpr > 2.2 ? 1 : 2;
+  }
+
+  private applyGraphicsTier(tier: 0 | 1 | 2) {
+    this.resolvedQuality = tier;
+    const dpr = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1;
+
+    if (tier === 0 || this.isSoftwareGl) {
+      this.renderer.setPixelRatio(1);
+      this.renderer.shadowMap.enabled = false;
+      this.sunLight.castShadow = false;
+      this.activeRainCount = 240;
+    } else if (tier === 1) {
+      this.renderer.setPixelRatio(Math.min(dpr, 1.25));
+      this.renderer.shadowMap.enabled = true;
+      this.renderer.shadowMap.autoUpdate = false;
+      this.renderer.shadowMap.needsUpdate = true;
+      this.sunLight.castShadow = true;
+      if (this.sunLight.shadow.mapSize.x !== 1024) {
+        this.sunLight.shadow.map?.dispose();
+        this.sunLight.shadow.map = null;
+        this.sunLight.shadow.mapSize.set(1024, 1024);
+      }
+      this.activeRainCount = 500;
+    } else {
+      this.renderer.setPixelRatio(Math.min(dpr, 1.65));
+      this.renderer.shadowMap.enabled = true;
+      this.renderer.shadowMap.autoUpdate = true;
+      this.sunLight.castShadow = true;
+      if (this.sunLight.shadow.mapSize.x !== 1536) {
+        this.sunLight.shadow.map?.dispose();
+        this.sunLight.shadow.map = null;
+        this.sunLight.shadow.mapSize.set(1536, 1536);
+      }
+      this.activeRainCount = 900;
+    }
+
+    if (this.rainPoints) {
+      this.rainPoints.geometry.setDrawRange(0, this.activeRainCount);
+    }
+
+    const w = this.container.clientWidth;
+    const h = Math.max(1, this.container.clientHeight);
+    if (w > 0 && h > 0) {
+      this.renderer.setSize(w, h);
+    }
   }
 
   private unlockAudio = () => {
@@ -802,8 +882,16 @@ export class RaceEngine {
   }
 
   public updateAssists(next: AssistSettings) {
+    const qualityChanged = next.graphicsQuality !== this.assists.graphicsQuality;
     this.assists = { ...next };
     this.track.racingLineMesh.visible = next.racingLine;
+    if (qualityChanged) {
+      this.perfFrameAccumMs = 0;
+      this.perfFrameCount = 0;
+      this.perfGoodSeconds = 0;
+      this.perfCooldownSec = 0;
+      this.applyGraphicsTier(this.resolveInitialQuality(next.graphicsQuality));
+    }
   }
 
   public requestPitStop(compound?: TireCompound, repair?: boolean) {
@@ -1196,14 +1284,16 @@ export class RaceEngine {
     this.track.asphaltMaterial.roughness = THREE.MathUtils.lerp(0.84, 0.16, this.trackWetness);
     this.track.asphaltMaterial.metalness = THREE.MathUtils.lerp(0.08, 0.35, this.trackWetness);
 
-    // Animate Rain streaks around active camera
+    // Animate Rain streaks around active camera (scaled to active quality particle budget)
     const rainMat = this.rainPoints.material as THREE.PointsMaterial;
     rainMat.opacity = this.rainIntensity * 0.65;
+    this.rainPoints.visible = this.rainIntensity > 0.03;
     if (this.rainIntensity > 0.03) {
       const cx = this.camera.position.x;
       const cy = this.camera.position.y;
       const cz = this.camera.position.z;
-      for (let i = 0; i < this.rainPositions.length; i += 3) {
+      const rainSpan = Math.min(this.rainPositions.length, this.activeRainCount * 3);
+      for (let i = 0; i < rainSpan; i += 3) {
         this.rainPositions[i + 1] -= (26 + this.rainIntensity * 14) * dt;
         if (this.rainPositions[i + 1] < cy - 8) {
           this.rainPositions[i] = cx + (Math.random() - 0.5) * 65;
@@ -1214,10 +1304,12 @@ export class RaceEngine {
       this.rainPoints.geometry.attributes.position.needsUpdate = true;
     }
 
-    // Update spray particles
+    // Update spray particles (upload buffer only when active)
+    let sprayMoved = false;
     for (let i = 0; i < 240; i++) {
       const idx = i * 3;
       if (this.sprayPositions[idx + 1] > -100) {
+        sprayMoved = true;
         this.sprayPositions[idx] += this.sprayVelocities[idx] * dt;
         this.sprayPositions[idx + 1] += this.sprayVelocities[idx + 1] * dt;
         this.sprayPositions[idx + 2] += this.sprayVelocities[idx + 2] * dt;
@@ -1227,12 +1319,16 @@ export class RaceEngine {
         }
       }
     }
-    this.sprayPoints.geometry.attributes.position.needsUpdate = true;
+    if (sprayMoved) {
+      this.sprayPoints.geometry.attributes.position.needsUpdate = true;
+    }
 
     // Update titanium skid-plank sparks with crisp asphalt bounce
+    let sparkMoved = false;
     for (let i = 0; i < 220; i++) {
       const idx = i * 3;
       if (this.sparkPositions[idx + 1] > -100) {
+        sparkMoved = true;
         this.sparkPositions[idx] += this.sparkVelocities[idx] * dt;
         this.sparkPositions[idx + 1] += this.sparkVelocities[idx + 1] * dt;
         this.sparkPositions[idx + 2] += this.sparkVelocities[idx + 2] * dt;
@@ -1250,7 +1346,9 @@ export class RaceEngine {
         }
       }
     }
-    this.sparkPoints.geometry.attributes.position.needsUpdate = true;
+    if (sparkMoved) {
+      this.sparkPoints.geometry.attributes.position.needsUpdate = true;
+    }
 
     // Update carbon-fiber debris particles
     for (let i = this.debrisPool.length - 1; i >= 0; i--) {
@@ -2668,7 +2766,44 @@ export class RaceEngine {
     this.lastFrameMs = now;
     const dt = Math.min(0.05, Math.max(0.001, rawDt));
 
-    const polled = this.inputManager.poll(this.assists, dt);
+    // Adaptive Graphics Quality Governor (Auto mode only)
+    const tabHidden = typeof document !== 'undefined' && document.hidden;
+    if (
+      this.assists.graphicsQuality === 'auto' &&
+      !this.isSoftwareGl &&
+      !this.paused &&
+      !tabHidden &&
+      !this.contextLost
+    ) {
+      this.perfCooldownSec = Math.max(0, this.perfCooldownSec - dt);
+      const frameMs = rawDt * 1000;
+      if (frameMs > 1 && frameMs < 140) {
+        this.perfFrameAccumMs += frameMs;
+        this.perfFrameCount += 1;
+      }
+      if (this.perfFrameAccumMs >= 1200 && this.perfFrameCount >= 12) {
+        const avgMs = this.perfFrameAccumMs / this.perfFrameCount;
+        this.perfFrameAccumMs = 0;
+        this.perfFrameCount = 0;
+        if (avgMs > 22.0 && this.resolvedQuality > 0 && this.perfCooldownSec <= 0) {
+          this.applyGraphicsTier((this.resolvedQuality - 1) as 0 | 1 | 2);
+          this.perfCooldownSec = 3.5;
+          this.perfGoodSeconds = 0;
+        } else if (avgMs < 14.8 && this.resolvedQuality < 2 && this.perfCooldownSec <= 0) {
+          this.perfGoodSeconds += 1.2;
+          if (this.perfGoodSeconds >= 4.5) {
+            this.applyGraphicsTier((this.resolvedQuality + 1) as 0 | 1 | 2);
+            this.perfCooldownSec = 6.0;
+            this.perfGoodSeconds = 0;
+          }
+        } else if (avgMs >= 16.5) {
+          this.perfGoodSeconds = 0;
+        }
+      }
+    }
+
+    const playerSpeedMs = this.playerAgent ? this.playerAgent.car.velocity.length() : 0;
+    const polled = this.inputManager.poll(this.assists, dt, playerSpeedMs);
 
     if (polled.pauseToggle) {
       this.onPauseToggle();
@@ -2850,6 +2985,7 @@ export class RaceEngine {
                   drsToggle: s === 0 && activeInputs.drsToggle,
                   ersHold: activeInputs.ersHold,
                   slipstream: this.computeSlipstreamFactor(agent),
+                  usingGamepadSteer: activeInputs.usingGamepadSteer,
                 };
               }
             } else {
@@ -2865,7 +3001,12 @@ export class RaceEngine {
               upgrades,
               agent.isPlayer
                 ? this.assists
-                : { ...this.assists, autoGearbox: true, steeringSensitivity: 1.0 },
+                : {
+                    ...this.assists,
+                    autoGearbox: true,
+                    steeringSensitivity: 1.0,
+                    keyboardAssist: false,
+                  },
               this.trackWetness,
               this.config.mode === 'qualifying',
               agent.isPlayer
@@ -3151,13 +3292,27 @@ export class RaceEngine {
       this.updateWeather(dt);
       this.updateCamera(dt);
 
-      // Animate Spectators, Scenery (Helicopter, Marshal LED Flag Panels, Ferris Wheels, Yachts, Grid Crew)
+      // Animate Spectators & Scenery throttled by active graphics tier
       const crowdExcitement =
         this.podiumCeremonyMode !== 'none' ? 1.0 : this.racePhase === 'countdown' ? 0.6 : 0.25;
       const sceneryTime = this.racePhase === 'countdown' ? this.countdownTimer : this.raceElapsed;
       const hasYellowFlag = this.racers.some((r) => r.car.retired);
-      this.track.updateSpectators(sceneryTime, crowdExcitement);
-      this.track.updateScenery(sceneryTime, this.racePhase, hasYellowFlag);
+
+      if (this.resolvedQuality > 0) {
+        this.spectatorAccum += dt;
+        const spectatorInterval = this.resolvedQuality === 2 ? 0.05 : 0.085;
+        if (this.spectatorAccum >= spectatorInterval) {
+          this.spectatorAccum = 0;
+          this.track.updateSpectators(sceneryTime, crowdExcitement);
+        }
+      }
+
+      this.sceneryAccum += dt;
+      const sceneryInterval = this.resolvedQuality === 2 ? 0 : this.resolvedQuality === 1 ? 0.04 : 0.08;
+      if (this.sceneryAccum >= sceneryInterval) {
+        this.sceneryAccum = 0;
+        this.track.updateScenery(sceneryTime, this.racePhase, hasYellowFlag);
+      }
 
       if (this.podiumCeremonyMode !== 'none') {
         this.podiumElapsed += dt;
@@ -3254,14 +3409,22 @@ export class RaceEngine {
     }
 
     this.telemetryThrottle += dt;
-    if (this.telemetryThrottle >= 0.05) {
+    if (this.telemetryThrottle >= 0.068) {
       this.telemetryThrottle = 0;
       this.emitTelemetry(activeInputs);
     }
 
-    this.renderer.render(this.scene, this.camera);
+    if (!this.contextLost && !tabHidden) {
+      if (this.resolvedQuality === 1 && !this.isSoftwareGl) {
+        this.shadowFrameParity ^= 1;
+        if (this.shadowFrameParity === 0) {
+          this.renderer.shadowMap.needsUpdate = true;
+        }
+      }
+      this.renderer.render(this.scene, this.camera);
+    }
 
-    if (this.isSoftwareGl) {
+    if (this.isSoftwareGl && !this.contextLost && !tabHidden) {
       this.afterDraw(this.tick);
     } else {
       this.frameId = requestAnimationFrame(this.tick);
@@ -3272,6 +3435,8 @@ export class RaceEngine {
     this.disposed = true;
     cancelAnimationFrame(this.frameId);
     clearTimeout(this.frameId);
+    this.renderer.domElement.removeEventListener('webglcontextlost', this.handleContextLost);
+    this.renderer.domElement.removeEventListener('webglcontextrestored', this.handleContextRestored);
     window.removeEventListener('resize', this.handleResize);
     this.resizeObserver?.disconnect();
     window.removeEventListener('pointerdown', this.unlockAudio);

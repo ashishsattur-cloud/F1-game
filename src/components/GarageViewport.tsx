@@ -31,9 +31,9 @@ export default function GarageViewport({ teamId, compound, driverNumber }: Garag
     renderer.outputColorSpace = THREE.SRGBColorSpace;
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
     renderer.toneMappingExposure = 1.15;
-    renderer.setPixelRatio(isSoftwareGl ? 1 : Math.min(window.devicePixelRatio, 2));
+    renderer.setPixelRatio(isSoftwareGl ? 1 : Math.min(window.devicePixelRatio, 1.25));
     renderer.shadowMap.enabled = !isSoftwareGl;
-    renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    renderer.shadowMap.type = THREE.BasicShadowMap;
     renderer.setSize(container.clientWidth, container.clientHeight);
     container.appendChild(renderer.domElement);
 
@@ -63,7 +63,7 @@ export default function GarageViewport({ teamId, compound, driverNumber }: Garag
     keyLight.position.set(5, 7, 5);
     if (!isSoftwareGl) {
       keyLight.castShadow = true;
-      keyLight.shadow.mapSize.set(1024, 1024);
+      keyLight.shadow.mapSize.set(512, 512);
       keyLight.shadow.bias = -0.0005;
       keyLight.shadow.normalBias = 0.02;
     }
@@ -130,7 +130,19 @@ export default function GarageViewport({ teamId, compound, driverNumber }: Garag
 
     let frameId = 0;
     let disposed = false;
+    let contextLost = false;
     let lastTime = performance.now();
+
+    const onContextLost = (e: Event) => {
+      e.preventDefault();
+      contextLost = true;
+    };
+    const onContextRestored = () => {
+      contextLost = false;
+      lastTime = performance.now();
+    };
+    renderer.domElement.addEventListener('webglcontextlost', onContextLost);
+    renderer.domElement.addEventListener('webglcontextrestored', onContextRestored);
 
     const afterDraw = (cb: () => void) => {
       const gl = renderer.getContext() as WebGL2RenderingContext;
@@ -155,13 +167,15 @@ export default function GarageViewport({ teamId, compound, driverNumber }: Garag
       const dt = Math.min(0.05, (now - lastTime) / 1000);
       lastTime = now;
 
-      if (carRef.current) {
-        carRef.current.root.rotation.y += dt * 0.28;
-        carRef.current.setDrsOpen(Math.sin(now * 0.0012) > 0.35, dt);
+      if (!document.hidden && !contextLost) {
+        if (carRef.current) {
+          carRef.current.root.rotation.y += dt * 0.28;
+          carRef.current.setDrsOpen(Math.sin(now * 0.0012) > 0.35, dt);
+        }
+        renderer.render(scene, camera);
       }
 
-      renderer.render(scene, camera);
-      if (isSoftwareGl) {
+      if (isSoftwareGl && !document.hidden && !contextLost) {
         afterDraw(tick);
       } else {
         frameId = requestAnimationFrame(tick);
@@ -173,6 +187,8 @@ export default function GarageViewport({ teamId, compound, driverNumber }: Garag
       disposed = true;
       cancelAnimationFrame(frameId);
       clearTimeout(frameId);
+      renderer.domElement.removeEventListener('webglcontextlost', onContextLost);
+      renderer.domElement.removeEventListener('webglcontextrestored', onContextRestored);
       window.removeEventListener('resize', onResize);
       resizeObserver.disconnect();
       carRef.current?.dispose();

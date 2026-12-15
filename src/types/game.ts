@@ -44,12 +44,16 @@ export interface GamepadMapping {
   pauseButton: number;
 }
 
+export type GraphicsQualityPreset = 'auto' | 'high' | 'medium' | 'low';
+
 export interface AssistSettings {
   abs: boolean;
   tractionControl: boolean;
   autoGearbox: boolean;
   racingLine: boolean;
   steeringSensitivity: number; // 0.5 to 1.5
+  keyboardAssist: boolean;
+  graphicsQuality: GraphicsQualityPreset;
   gamepadDeadzone: number; // 0.02 to 0.25
   audioVolume: number; // 0 to 1
   muted: boolean;
@@ -331,5 +335,6 @@ export interface PublicDriverProfile {
   bestLapsByCircuit: Partial<Record<CircuitId, number>>;
   isPublicProfile: boolean;
   onlineStatus: 'idle' | 'in_paddock' | 'in_race';
+  updatedAtMs?: number;
 }
 

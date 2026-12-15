@@ -38,6 +38,7 @@ import {
   TIRE_COMPOUND_SPECS,
 } from '../data/teamsAndCircuits';
 import {
+  getEffectiveOnlineStatus,
   getFriendshipPairId,
   sendRoomInviteToFriendCode,
   sendRoomInviteToUid,
@@ -229,7 +230,7 @@ export default function MultiplayerLobbyPanel({
           driverNumber: live?.driverNumber ?? snap?.driverNumber ?? 27,
           friendCode: live?.friendCode ?? snap?.friendCode ?? '',
           teamId: live?.teamId ?? snap?.teamId ?? 'emerald_aston',
-          onlineStatus: live?.onlineStatus ?? 'idle',
+          onlineStatus: getEffectiveOnlineStatus(live),
         };
       })
       .filter((item) => Boolean(item.uid))

@@ -31,6 +31,7 @@ import {
   subscribeToFriendships,
   subscribeToPendingInvites,
   syncCareerToCloud,
+  updateDriverPresence,
 } from './store/cloudCareer';
 import { multiplayerClient } from './store/multiplayerClient';
 import LoginScreen from './components/LoginScreen';
@@ -38,10 +39,19 @@ import PaddockHub, { HubTab } from './components/PaddockHub';
 import RaceHUD from './components/RaceHUD';
 import { useFullscreen } from './utils/fullscreen';
 
+const GUEST_SESSION_KEY = 'apex_gp_guest_mode_v1';
+
 export default function App() {
   useFullscreen(true);
   const [authReady, setAuthReady] = useState(false);
   const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
+  const [isGuestMode, setIsGuestMode] = useState<boolean>(() => {
+    try {
+      return sessionStorage.getItem(GUEST_SESSION_KEY) === '1';
+    } catch {
+      return false;
+    }
+  });
   const [hydratingAccount, setHydratingAccount] = useState(false);
   const [hydrationError, setHydrationError] = useState<string | null>(null);
   const [accountMeta, setAccountMeta] = useState<CloudAccountMeta | null>(null);
@@ -55,6 +65,7 @@ export default function App() {
   const [friendships, setFriendships] = useState<FriendshipDoc[]>([]);
   const [friendProfiles, setFriendProfiles] = useState<Record<string, PublicDriverProfile>>({});
   const [paddockTab, setPaddockTab] = useState<HubTab | undefined>(undefined);
+  const [currentHubTab, setCurrentHubTab] = useState<HubTab>('quick_gp');
   const [lastCareerPayout, setLastCareerPayout] = useState<{
     creditsEarned: number;
     pointsEarned: number;
@@ -64,12 +75,19 @@ export default function App() {
 
   const pendingSignupNameRef = useRef<string | undefined>(undefined);
   const assistsDebounceRef = useRef<number | null>(null);
+  const careerDebounceRef = useRef<number | null>(null);
+  const lastFriendFetchRef = useRef<{ uidKey: string; fetchedAtMs: number }>({
+    uidKey: '',
+    fetchedAtMs: 0,
+  });
   const careerRef = useRef(career);
   careerRef.current = career;
   const assistsRef = useRef(assists);
   assistsRef.current = assists;
   const accountMetaRef = useRef(accountMeta);
   accountMetaRef.current = accountMeta;
+  const activeRaceRef = useRef(activeRace);
+  activeRaceRef.current = activeRace;
 
   useEffect(() => {
     let active = true;
@@ -88,8 +106,17 @@ export default function App() {
         setPaddockTab(undefined);
         setHydratingAccount(false);
         setHydrationError(null);
+        lastFriendFetchRef.current = { uidKey: '', fetchedAtMs: 0 };
         multiplayerClient.disconnect();
         return;
+      }
+
+      // Authenticated user exits guest mode
+      setIsGuestMode(false);
+      try {
+        sessionStorage.removeItem(GUEST_SESSION_KEY);
+      } catch {
+        // Ignore
       }
 
       setHydratingAccount(true);
@@ -105,6 +132,7 @@ export default function App() {
         saveCareer(hydrated.career);
         saveAssists(hydrated.assists);
         setCloudSyncStatus('synced');
+        void updateDriverPresence(hydrated.accountMeta.uid, 'in_paddock', true);
       } catch (err) {
         if (!active) return;
         setHydrationError(
@@ -120,6 +148,9 @@ export default function App() {
       unsubscribe();
       if (assistsDebounceRef.current !== null) {
         window.clearTimeout(assistsDebounceRef.current);
+      }
+      if (careerDebounceRef.current !== null) {
+        window.clearTimeout(careerDebounceRef.current);
       }
     };
   }, []);
@@ -144,7 +175,7 @@ export default function App() {
     []
   );
 
-  // Sync authenticated driver profile with the WebSocket multiplayer server
+  // Sync authenticated driver profile with the multiplayer client (disabled in Guest Mode)
   useEffect(() => {
     if (!firebaseUser || !accountMeta) {
       multiplayerClient.disconnect();
@@ -166,7 +197,7 @@ export default function App() {
     career.teamId,
   ]);
 
-  // Listen to live room invites addressed to this driver
+  // Listen to live room invites addressed to this driver (only when signed in)
   useEffect(() => {
     if (!accountMeta?.uid) {
       setPendingInvites([]);
@@ -175,7 +206,7 @@ export default function App() {
     return subscribeToPendingInvites(accountMeta.uid, setPendingInvites);
   }, [accountMeta?.uid]);
 
-  // Listen to saved friendships and incoming/outgoing friend requests
+  // Listen to saved friendships and incoming/outgoing friend requests (only when signed in)
   useEffect(() => {
     if (!accountMeta?.uid) {
       setFriendships([]);
@@ -185,29 +216,88 @@ export default function App() {
     return subscribeToFriendships(accountMeta.uid, setFriendships);
   }, [accountMeta?.uid]);
 
-  // Fetch live online status & team metadata for friends (bounded parallel read, refreshed periodically in paddock)
+  // Accurate Online / Offline Presence: mark idle on tab hide/close & refresh periodically while active
+  useEffect(() => {
+    const uid = accountMeta?.uid;
+    if (!uid) return;
+
+    const getActiveStatus = (): 'in_race' | 'in_paddock' =>
+      activeRaceRef.current ? 'in_race' : 'in_paddock';
+
+    const handleVisibilityChange = () => {
+      if (document.hidden) {
+        void updateDriverPresence(uid, 'idle', true);
+      } else {
+        void updateDriverPresence(uid, getActiveStatus(), true);
+      }
+    };
+
+    const handlePageHide = () => {
+      void updateDriverPresence(uid, 'idle', true);
+    };
+
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    window.addEventListener('pagehide', handlePageHide);
+    window.addEventListener('beforeunload', handlePageHide);
+
+    // Gentle 3-minute heartbeat ONLY while tab is visible so updatedAt stays within 5-min freshness window
+    const heartbeat = window.setInterval(() => {
+      if (!document.hidden) {
+        void updateDriverPresence(uid, getActiveStatus(), true);
+      }
+    }, 180_000);
+
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      window.removeEventListener('pagehide', handlePageHide);
+      window.removeEventListener('beforeunload', handlePageHide);
+      window.clearInterval(heartbeat);
+    };
+  }, [accountMeta?.uid]);
+
+  // Fetch friend profiles ONLY while viewing Multiplayer or Driver Profile tabs (with 60s cache TTL)
   useEffect(() => {
     const myUid = accountMeta?.uid;
     if (!myUid) return;
+    if (activeRace) return;
+    if (currentHubTab !== 'multiplayer' && currentHubTab !== 'profile') return;
+
     const friendUids = friendships
       .map((f) => f.memberUids.find((u) => u !== myUid) ?? '')
-      .filter(Boolean);
+      .filter(Boolean)
+      .sort();
+
     if (friendUids.length === 0) {
       setFriendProfiles({});
+      lastFriendFetchRef.current = { uidKey: '', fetchedAtMs: 0 };
       return;
     }
+
+    const uidKey = friendUids.join(',');
     let active = true;
-    const loadProfiles = async () => {
+
+    const loadProfiles = async (force = false) => {
+      if (document.hidden) return;
+      const now = Date.now();
+      const cached = lastFriendFetchRef.current;
+      if (!force && cached.uidKey === uidKey && now - cached.fetchedAtMs < 60_000) {
+        return;
+      }
+      lastFriendFetchRef.current = { uidKey, fetchedAtMs: now };
       const map = await fetchFriendDriverProfiles(friendUids);
       if (active) setFriendProfiles(map);
     };
-    void loadProfiles();
-    const timer = window.setInterval(() => void loadProfiles(), 30000);
+
+    void loadProfiles(lastFriendFetchRef.current.uidKey !== uidKey);
+    const timer = window.setInterval(() => {
+      void loadProfiles(true);
+    }, 90_000);
+
     return () => {
       active = false;
       window.clearInterval(timer);
     };
-  }, [accountMeta?.uid, friendships]);
+  }, [accountMeta?.uid, friendships, currentHubTab, activeRace]);
 
   // Launch 3D multiplayer race automatically when the room host starts the session
   useEffect(() => {
@@ -231,15 +321,46 @@ export default function App() {
         setLastCareerPayout(null);
         setRaceSessionKey((k) => k + 1);
         setActiveRace(launchCfg);
-        void persistCloudSnapshot(careerRef.current, assistsRef.current, 'in_race');
+        if (myUid) {
+          void updateDriverPresence(myUid, 'in_race', true);
+        }
       },
     });
-  }, [persistCloudSnapshot]);
+  }, []);
+
+  const handleEnterGuestMode = () => {
+    setCareer(loadCareer());
+    setAssists(loadAssists());
+    setIsGuestMode(true);
+    try {
+      sessionStorage.setItem(GUEST_SESSION_KEY, '1');
+    } catch {
+      // Ignore
+    }
+  };
+
+  const handleExitGuestToLogin = () => {
+    setActiveRace(null);
+    setIsGuestMode(false);
+    try {
+      sessionStorage.removeItem(GUEST_SESSION_KEY);
+    } catch {
+      // Ignore
+    }
+  };
 
   const handleUpdateCareer = (next: CareerState) => {
     setCareer(next);
     saveCareer(next);
-    void persistCloudSnapshot(next, assistsRef.current, 'in_paddock');
+    if (!accountMetaRef.current) return;
+    if (careerDebounceRef.current !== null) {
+      window.clearTimeout(careerDebounceRef.current);
+    }
+    setCloudSyncStatus('saving');
+    careerDebounceRef.current = window.setTimeout(() => {
+      careerDebounceRef.current = null;
+      void persistCloudSnapshot(next, assistsRef.current, activeRaceRef.current ? 'in_race' : 'in_paddock');
+    }, 1800);
   };
 
   const handleResetCareer = () => {
@@ -248,18 +369,29 @@ export default function App() {
     const fresh = createNewCareer(cleanName, cleanCode, careerRef.current.driverNumber);
     setCareer(fresh);
     saveCareer(fresh);
+    if (!accountMetaRef.current) return;
+    if (careerDebounceRef.current !== null) {
+      window.clearTimeout(careerDebounceRef.current);
+      careerDebounceRef.current = null;
+    }
     void persistCloudSnapshot(fresh, assistsRef.current, 'in_paddock');
   };
 
   const handleUpdateAssists = (next: AssistSettings) => {
     setAssists(next);
     saveAssists(next);
+    if (!accountMetaRef.current) return;
     if (assistsDebounceRef.current !== null) {
       window.clearTimeout(assistsDebounceRef.current);
     }
     assistsDebounceRef.current = window.setTimeout(() => {
-      void persistCloudSnapshot(careerRef.current, next, activeRace ? 'in_race' : 'in_paddock');
-    }, 1200);
+      assistsDebounceRef.current = null;
+      void persistCloudSnapshot(
+        careerRef.current,
+        next,
+        activeRaceRef.current ? 'in_race' : 'in_paddock'
+      );
+    }, 1800);
   };
 
   const handleRaceFinished = (snap: TelemetrySnapshot) => {
@@ -280,7 +412,13 @@ export default function App() {
         targetMet: res.targetMet,
         fastestLapBonus: res.fastestLapBonus,
       });
-      void persistCloudSnapshot(res.updated, assistsRef.current, 'in_paddock');
+      if (accountMetaRef.current) {
+        if (careerDebounceRef.current !== null) {
+          window.clearTimeout(careerDebounceRef.current);
+          careerDebounceRef.current = null;
+        }
+        void persistCloudSnapshot(res.updated, assistsRef.current, 'in_paddock');
+      }
     } else if (snap.bestLapTime !== null) {
       const prev = careerRef.current.bestLapsByCircuit[activeRace.circuitId];
       if (prev === undefined || snap.bestLapTime < prev) {
@@ -293,7 +431,9 @@ export default function App() {
         };
         setCareer(updated);
         saveCareer(updated);
-        void persistCloudSnapshot(updated, assistsRef.current, 'in_paddock');
+        if (accountMetaRef.current) {
+          void persistCloudSnapshot(updated, assistsRef.current, 'in_paddock');
+        }
       }
     }
   };
@@ -348,7 +488,9 @@ export default function App() {
 
   const handleExitRace = () => {
     setActiveRace(null);
-    void persistCloudSnapshot(careerRef.current, assistsRef.current, 'in_paddock');
+    if (accountMetaRef.current) {
+      void updateDriverPresence(accountMetaRef.current.uid, 'in_paddock', true);
+    }
   };
 
   const handleReturnToMultiplayerRoom = () => {
@@ -358,13 +500,23 @@ export default function App() {
     }
     setPaddockTab('multiplayer');
     setActiveRace(null);
-    void persistCloudSnapshot(careerRef.current, assistsRef.current, 'in_paddock');
+    if (accountMetaRef.current) {
+      void updateDriverPresence(accountMetaRef.current.uid, 'in_paddock', true);
+    }
   };
 
   const handleSignOut = async () => {
     if (assistsDebounceRef.current !== null) {
       window.clearTimeout(assistsDebounceRef.current);
       assistsDebounceRef.current = null;
+    }
+    if (careerDebounceRef.current !== null) {
+      window.clearTimeout(careerDebounceRef.current);
+      careerDebounceRef.current = null;
+    }
+    const uid = accountMetaRef.current?.uid;
+    if (uid) {
+      await updateDriverPresence(uid, 'idle', true);
     }
     multiplayerClient.disconnect();
     setPendingInvites([]);
@@ -391,17 +543,18 @@ export default function App() {
     );
   }
 
-  if (!firebaseUser) {
+  if (!firebaseUser && !isGuestMode) {
     return (
       <LoginScreen
         onPreferredNameOnSignup={(name) => {
           pendingSignupNameRef.current = name;
         }}
+        onPlayAsGuest={handleEnterGuestMode}
       />
     );
   }
 
-  if (hydrationError || !accountMeta) {
+  if (firebaseUser && (hydrationError || !accountMeta)) {
     return (
       <div className="w-full h-full bg-[#0B0D11] text-slate-100 flex items-center justify-center p-6">
         <div className="max-w-md w-full bg-[#131720] border border-white/10 rounded-xl p-6 space-y-4 shadow-2xl">
@@ -438,7 +591,7 @@ export default function App() {
         config={activeRace}
         upgrades={upgrades}
         assists={assists}
-        localUid={accountMeta.uid}
+        localUid={accountMeta?.uid}
         onUpdateAssists={handleUpdateAssists}
         onRaceFinished={handleRaceFinished}
         onRestartRace={() => setRaceSessionKey((k) => k + 1)}
@@ -454,11 +607,14 @@ export default function App() {
         career={career}
         assists={assists}
         accountMeta={accountMeta}
+        isGuest={!firebaseUser && isGuestMode}
         cloudSyncStatus={cloudSyncStatus}
         initialTab={paddockTab}
         pendingInvites={pendingInvites}
         friendships={friendships}
         friendProfiles={friendProfiles}
+        onActiveTabChange={setCurrentHubTab}
+        onRequestSignIn={handleExitGuestToLogin}
         onAcceptInvite={handleAcceptInvite}
         onDeclineInvite={handleDeclineInvite}
         onSendFriendRequest={handleSendFriendRequest}
@@ -468,12 +624,20 @@ export default function App() {
         onUpdateCareer={handleUpdateCareer}
         onResetCareer={handleResetCareer}
         onSignOut={() => void handleSignOut()}
-        onSyncNow={() => void persistCloudSnapshot(career, assists, 'in_paddock')}
+        onSyncNow={() => {
+          if (careerDebounceRef.current !== null) {
+            window.clearTimeout(careerDebounceRef.current);
+            careerDebounceRef.current = null;
+          }
+          void persistCloudSnapshot(career, assists, 'in_paddock');
+        }}
         onLaunchRace={(cfg) => {
           setLastCareerPayout(null);
           setRaceSessionKey((k) => k + 1);
           setActiveRace(cfg);
-          void persistCloudSnapshot(career, assists, 'in_race');
+          if (accountMetaRef.current) {
+            void updateDriverPresence(accountMetaRef.current.uid, 'in_race', true);
+          }
         }}
       />
 

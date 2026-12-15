@@ -56,6 +56,7 @@ export interface PhysicsInputs {
   drsToggle: boolean;
   ersHold: boolean;
   slipstream?: number; // 0..1 aerodynamic tow strength
+  usingGamepadSteer?: boolean;
 }
 
 export interface PhysicsStepEvents {
@@ -546,12 +547,25 @@ export function stepVehiclePhysics(
     (forwardSpeed / wheelbase) * Math.tan(car.steerAngle) * understeerPenalty * speedFactor;
 
   // Lateral grip saturation & rotational yaw inertia scaled by chassis mass (798 kg F1 baseline)
+  const keyboardStabilityActive = Boolean(assists.keyboardAssist && !inputs.usingGamepadSteer);
   const massRatio = THREE.MathUtils.clamp(car.massKg / 798, 0.85, 1.25);
   const latLoadSat = 1 / (1 + Math.abs(car.gForceLat) * 0.042 * massRatio);
+  const kbLateralBoost =
+    keyboardStabilityActive && !car.offTrack
+      ? speedKmh < 160 && inputs.throttle > 0.7 && Math.abs(lateralSpeed) > 1.6
+        ? 1.14
+        : 1.07
+      : 1.0;
   const gripLateral =
-    (9.6 * totalGrip * latLoadSat * rearAxleLoad * (car.damage.rearWing < 55 ? 0.88 : 1.0)) /
-    Math.sqrt(massRatio);
-  const yawResponse = THREE.MathUtils.clamp((gripLateral * 0.82) / massRatio, 3.8, 13.5);
+    ((9.6 * totalGrip * latLoadSat * rearAxleLoad * (car.damage.rearWing < 55 ? 0.88 : 1.0)) /
+      Math.sqrt(massRatio)) *
+    kbLateralBoost;
+  const kbYawStability =
+    keyboardStabilityActive && speedKmh > 65
+      ? THREE.MathUtils.lerp(0.8, 2.2, THREE.MathUtils.clamp((speedKmh - 65) / 230, 0, 1))
+      : 0;
+  const yawResponse =
+    THREE.MathUtils.clamp((gripLateral * 0.82) / massRatio, 3.8, 13.5) + kbYawStability;
   car.angularVel = THREE.MathUtils.damp(car.angularVel, desiredAngularVel, yawResponse, dt);
 
   // Oversteer snap if rear wing heavily damaged under fast cornering

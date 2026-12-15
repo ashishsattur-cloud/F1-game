@@ -36,6 +36,8 @@ export const DEFAULT_ASSISTS: AssistSettings = {
   autoGearbox: true,
   racingLine: true,
   steeringSensitivity: 1.0,
+  keyboardAssist: true,
+  graphicsQuality: 'auto',
   gamepadDeadzone: 0.08,
   audioVolume: 0.75,
   muted: false,
@@ -58,9 +60,21 @@ export function loadAssists(): AssistSettings {
     if (!raw) return { ...DEFAULT_ASSISTS, gamepadMapping: { ...DEFAULT_GAMEPAD_MAPPING } };
     const parsed = JSON.parse(raw);
     const savedCamBtn = parsed?.gamepadMapping?.cameraButton;
+    const validQuality =
+      parsed?.graphicsQuality === 'auto' ||
+      parsed?.graphicsQuality === 'high' ||
+      parsed?.graphicsQuality === 'medium' ||
+      parsed?.graphicsQuality === 'low'
+        ? parsed.graphicsQuality
+        : DEFAULT_ASSISTS.graphicsQuality;
     return {
       ...DEFAULT_ASSISTS,
       ...parsed,
+      keyboardAssist:
+        typeof parsed?.keyboardAssist === 'boolean'
+          ? parsed.keyboardAssist
+          : DEFAULT_ASSISTS.keyboardAssist,
+      graphicsQuality: validQuality,
       gamepadMapping: {
         ...DEFAULT_GAMEPAD_MAPPING,
         ...(parsed?.gamepadMapping ?? {}),

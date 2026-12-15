@@ -733,8 +733,6 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
   const wallHeight = circuit.barrierStyle === 'street_wall' ? 1.45 : 1.08;
   const leftWall = new THREE.Mesh(buildBarrierWall(-1, wallHeight, wallDist), wallMat);
   const rightWall = new THREE.Mesh(buildBarrierWall(1, wallHeight, wallDist), wallMat);
-  leftWall.castShadow = true;
-  rightWall.castShadow = true;
   group.add(leftWall, rightWall);
 
   // Realistic Top Steel Guardrail + FIA Catchfence Stanchions & Mesh
@@ -1172,7 +1170,6 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
       );
       const stepX = chosenSide * (tier * 2.15);
       step.position.set(stepX, (1.2 + tier * 1.05) * 0.5, 0);
-      step.castShadow = true;
       standGroup.add(step);
 
       // Dense packed spectators across every bleacher tier

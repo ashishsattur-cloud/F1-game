@@ -12,6 +12,7 @@ import GarageViewport from './GarageViewport';
 
 interface LoginScreenProps {
   onPreferredNameOnSignup: (driverName: string) => void;
+  onPlayAsGuest: () => void;
 }
 
 function mapAuthErrorMessage(err: unknown): { message: string; consoleHint: boolean } {
@@ -52,7 +53,7 @@ function mapAuthErrorMessage(err: unknown): { message: string; consoleHint: bool
   }
 }
 
-export default function LoginScreen({ onPreferredNameOnSignup }: LoginScreenProps) {
+export default function LoginScreen({ onPreferredNameOnSignup, onPlayAsGuest }: LoginScreenProps) {
   const [mode, setMode] = useState<'signin' | 'signup'>('signin');
   const [driverName, setDriverName] = useState('');
   const [email, setEmail] = useState('');
@@ -379,6 +380,20 @@ export default function LoginScreen({ onPreferredNameOnSignup }: LoginScreenProp
               </svg>
               <span>Continue with Google</span>
             </button>
+
+            <div className="mt-4 pt-3.5 border-t border-white/10 space-y-2">
+              <button
+                type="button"
+                onClick={onPlayAsGuest}
+                disabled={submitting}
+                className="w-full h-10 bg-[#1B202C] hover:bg-[#252c3b] border border-white/15 text-slate-100 text-xs font-semibold uppercase tracking-wide rounded-md transition-colors cursor-pointer disabled:opacity-50"
+              >
+                Play as Guest (Quick GP &amp; Career)
+              </button>
+              <p className="text-[11px] text-slate-400 text-center leading-relaxed">
+                Guest progress saves locally on this device. Sign in anytime for Online Multiplayer &amp; Friends.
+              </p>
+            </div>
           </div>
         </div>
       </div>

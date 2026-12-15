@@ -18,6 +18,7 @@ export interface PolledInputState {
   cycleTireOffset: -1 | 0 | 1;
   gamepadConnected: boolean;
   gamepadName: string;
+  usingGamepadSteer: boolean;
 }
 
 export interface DetectedGamepadInfo {
@@ -129,16 +130,50 @@ export class InputManager {
     return codes.some((c) => this.keys.has(c));
   }
 
-  public poll(assists: AssistSettings, dt: number): PolledInputState {
+  public poll(assists: AssistSettings, dt: number, speedMs = 0): PolledInputState {
     const keyThrottleTarget = this.isAnyKeyDown(['KeyW', 'ArrowUp']) ? 1 : 0;
     const keyBrakeTarget = this.isAnyKeyDown(['KeyS', 'ArrowDown']) ? 1 : 0;
     const keyLeft = this.isAnyKeyDown(['KeyA', 'ArrowLeft']) ? -1 : 0;
     const keyRight = this.isAnyKeyDown(['KeyD', 'ArrowRight']) ? 1 : 0;
-    const keySteerTarget = keyLeft + keyRight;
+    const rawKeySteer = keyLeft + keyRight;
 
-    this.smoothKeySteer = THREE.MathUtils.damp(this.smoothKeySteer, keySteerTarget, 11, dt);
-    this.smoothKeyThrottle = THREE.MathUtils.damp(this.smoothKeyThrottle, keyThrottleTarget, 18, dt);
-    this.smoothKeyBrake = THREE.MathUtils.damp(this.smoothKeyBrake, keyBrakeTarget, 22, dt);
+    const speedKmh = speedMs * 3.6;
+    const speed01 = THREE.MathUtils.clamp((speedKmh - 90) / 245, 0, 1);
+    // Speed-sensitive max steering envelope prevents high-speed digital snap into barriers
+    const maxKeySteer =
+      rawKeySteer === 0
+        ? 0
+        : rawKeySteer *
+          THREE.MathUtils.lerp(1.0, assists.keyboardAssist ? 0.56 : 0.64, speed01);
+
+    let steerDampRate: number;
+    if (rawKeySteer === 0) {
+      // Snap back cleanly when key is released
+      steerDampRate = assists.keyboardAssist ? 17.5 : 14.5;
+    } else if (
+      Math.sign(rawKeySteer) !== Math.sign(this.smoothKeySteer) &&
+      Math.abs(this.smoothKeySteer) > 0.06
+    ) {
+      // Responsive counter-steering when catching a slide
+      steerDampRate = 18.0;
+    } else {
+      // Progressive turn-in scaled by speed
+      steerDampRate = THREE.MathUtils.lerp(11.2, assists.keyboardAssist ? 5.6 : 6.8, speed01);
+    }
+
+    this.smoothKeySteer = THREE.MathUtils.damp(this.smoothKeySteer, maxKeySteer, steerDampRate, dt);
+    this.smoothKeyThrottle = THREE.MathUtils.damp(
+      this.smoothKeyThrottle,
+      keyThrottleTarget,
+      keyThrottleTarget > this.smoothKeyThrottle ? 17 : 24,
+      dt
+    );
+    this.smoothKeyBrake = THREE.MathUtils.damp(
+      this.smoothKeyBrake,
+      keyBrakeTarget,
+      keyBrakeTarget > this.smoothKeyBrake ? (assists.keyboardAssist ? 17 : 22) : 26,
+      dt
+    );
 
     let shiftUp = this.justPressedKey(['KeyG', 'ShiftLeft', 'ShiftRight']);
     let shiftDown = this.justPressedKey(['KeyQ', 'KeyE', 'ControlLeft', 'ControlRight']);
@@ -166,6 +201,7 @@ export class InputManager {
 
     let gamepadConnected = false;
     let gamepadName = '';
+    let usingGamepadSteer = false;
     const map = assists.gamepadMapping;
     const pad = selectActiveGamepad(map);
 
@@ -179,8 +215,9 @@ export class InputManager {
       if (Math.abs(rawX) > dz) {
         const norm = (Math.abs(rawX) - dz) / (1 - dz);
         const curved = Math.pow(norm, 1.35) * Math.sign(rawX);
-        if (Math.abs(curved) > Math.abs(steer)) {
+        if (Math.abs(curved) >= Math.abs(steer) || rawKeySteer === 0) {
           steer = curved;
+          usingGamepadSteer = true;
         }
       } else {
         // D-pad Left (14) / Right (15) fallback for digital gamepads
@@ -188,6 +225,7 @@ export class InputManager {
         const dRight = pad.buttons[15]?.pressed ? 1 : 0;
         if (dLeft + dRight !== 0 && Math.abs(steer) < 0.1) {
           steer = (dLeft + dRight) * 0.85;
+          usingGamepadSteer = true;
         }
       }
 
@@ -248,6 +286,7 @@ export class InputManager {
       cycleTireOffset,
       gamepadConnected,
       gamepadName,
+      usingGamepadSteer,
     };
   }
 

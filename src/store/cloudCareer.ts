@@ -65,11 +65,48 @@ function clampString(val: string, maxLen: number, fallback: string): string {
   return trimmed.slice(0, maxLen);
 }
 
+export const PROFILE_STALENESS_MS = 5 * 60 * 1000;
+
+export function getEffectiveOnlineStatus(
+  profile?: PublicDriverProfile | null
+): 'idle' | 'in_paddock' | 'in_race' {
+  if (!profile || profile.onlineStatus === 'idle') return 'idle';
+  if (
+    typeof profile.updatedAtMs === 'number' &&
+    Date.now() - profile.updatedAtMs > PROFILE_STALENESS_MS
+  ) {
+    return 'idle';
+  }
+  return profile.onlineStatus;
+}
+
+function hydratePublicProfile(rawData: Record<string, unknown>): PublicDriverProfile {
+  const updatedAtField = rawData.updatedAt as { toMillis?: () => number } | undefined;
+  const updatedAtMs =
+    typeof updatedAtField?.toMillis === 'function' ? updatedAtField.toMillis() : undefined;
+  return {
+    ...(rawData as unknown as PublicDriverProfile),
+    updatedAtMs,
+  };
+}
+
 function sanitizeAssists(raw?: Partial<AssistSettings> | null): AssistSettings {
   const savedCamBtn = raw?.gamepadMapping?.cameraButton;
+  const validQuality =
+    raw?.graphicsQuality === 'auto' ||
+    raw?.graphicsQuality === 'high' ||
+    raw?.graphicsQuality === 'medium' ||
+    raw?.graphicsQuality === 'low'
+      ? raw.graphicsQuality
+      : DEFAULT_ASSISTS.graphicsQuality;
   return {
     ...DEFAULT_ASSISTS,
     ...(raw ?? {}),
+    keyboardAssist:
+      typeof raw?.keyboardAssist === 'boolean'
+        ? raw.keyboardAssist
+        : DEFAULT_ASSISTS.keyboardAssist,
+    graphicsQuality: validQuality,
     gamepadMapping: {
       ...DEFAULT_GAMEPAD_MAPPING,
       ...(raw?.gamepadMapping ?? {}),
@@ -371,6 +408,37 @@ export async function hydrateUserAccountAndCareer(
   };
 }
 
+const lastPresenceMap = new Map<string, { status: 'idle' | 'in_paddock' | 'in_race'; atMs: number }>();
+const lastPublicDigestMap = new Map<string, string>();
+
+export async function updateDriverPresence(
+  uid: string,
+  onlineStatus: 'idle' | 'in_paddock' | 'in_race',
+  force = false
+): Promise<void> {
+  if (!uid) return;
+  const now = Date.now();
+  const prev = lastPresenceMap.get(uid);
+  if (
+    !force &&
+    prev &&
+    prev.status === onlineStatus &&
+    (onlineStatus === 'idle' || now - prev.atMs < 120_000)
+  ) {
+    return;
+  }
+  lastPresenceMap.set(uid, { status: onlineStatus, atMs: now });
+  try {
+    await updateDoc(doc(db, 'driverProfiles', uid), {
+      onlineStatus,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (err) {
+    // Presence updates on unload/background can fail transiently; don't crash app
+    console.warn('Presence update skipped:', err);
+  }
+}
+
 export async function syncCareerToCloud(
   uid: string,
   friendCode: string,
@@ -380,11 +448,22 @@ export async function syncCareerToCloud(
 ): Promise<void> {
   const careerRef = doc(db, 'users', uid, 'saveData', 'career');
   const profileRef = doc(db, 'driverProfiles', uid);
+  const profilePayload = buildDriverProfileDocPayload(uid, friendCode, career, onlineStatus);
+  const { updatedAt: _omit, ...digestFields } = profilePayload;
+  const nextDigest = JSON.stringify(digestFields);
+  const prevDigest = lastPublicDigestMap.get(uid);
+
   try {
-    const batch = writeBatch(db);
-    batch.set(careerRef, buildCareerSaveDocPayload(uid, career, assists));
-    batch.set(profileRef, buildDriverProfileDocPayload(uid, friendCode, career, onlineStatus));
-    await batch.commit();
+    if (prevDigest === nextDigest) {
+      await setDoc(careerRef, buildCareerSaveDocPayload(uid, career, assists));
+    } else {
+      const batch = writeBatch(db);
+      batch.set(careerRef, buildCareerSaveDocPayload(uid, career, assists));
+      batch.set(profileRef, profilePayload);
+      await batch.commit();
+      lastPublicDigestMap.set(uid, nextDigest);
+      lastPresenceMap.set(uid, { status: onlineStatus, atMs: Date.now() });
+    }
   } catch (err) {
     handleFirestoreError(err, OperationType.UPDATE, `users/${uid}/saveData/career`);
   }
@@ -430,7 +509,7 @@ export async function lookupDriverByFriendCode(
 
   return {
     status: 'found',
-    profile: profileSnap.data() as PublicDriverProfile,
+    profile: hydratePublicProfile(profileSnap.data() as Record<string, unknown>),
   };
 }
 
@@ -724,7 +803,7 @@ export async function fetchFriendDriverProfiles(
       try {
         const snap = await getDoc(doc(db, 'driverProfiles', uid));
         if (snap.exists()) {
-          result[uid] = snap.data() as PublicDriverProfile;
+          result[uid] = hydratePublicProfile(snap.data() as Record<string, unknown>);
         }
       } catch (err) {
         console.warn(`Friend profile fetch skipped for ${uid}:`, err);

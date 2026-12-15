@@ -698,10 +698,10 @@ export class FirestoreMultiplayerTransport {
     const now = performance.now();
     const minIntervalMs =
       frame.finished || frame.retired
-        ? 450
+        ? 900
         : this.roomDoc.status === 'countdown'
-          ? 340
-          : 85;
+          ? 500
+          : 135;
 
     if (frame.finished || frame.retired || now - this.lastTelemetryUploadMs >= minIntervalMs) {
       void this.flushTelemetry();
@@ -1334,11 +1334,11 @@ export class FirestoreMultiplayerTransport {
       }
     }
 
-    // Sync AI pack at ~10 Hz
+    // Sync AI pack at ~6 Hz (smoothly interpolated client-side along track spline)
     if (
       room.settings.fillWithAi &&
       !this.hostAiWriting &&
-      now - this.hostLastAiWriteMs >= 95
+      now - this.hostLastAiWriteMs >= 160
     ) {
       this.hostLastAiWriteMs = now;
       this.hostAiWriting = true;
