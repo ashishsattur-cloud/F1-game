@@ -16,6 +16,9 @@ export type CircuitId =
   | 'monza'
   | 'interlagos'
   | 'marina_bay'
+  | 'miami'
+  | 'baku'
+  | 'jeddah'
   | 'austin';
 
 import type { MultiplayerRaceLaunchPayload } from './multiplayer.ts';
@@ -285,6 +288,7 @@ export interface TelemetrySnapshot {
   isMultiplayer?: boolean;
   multiplayerPingMs?: number;
   waitingForFinishers?: boolean;
+  dnfSpectateReadyInSec?: number;
 }
 
 export interface RnDLevels {
@@ -350,7 +354,7 @@ export interface CareerState {
   driverNumber: number;
   teamId: string;
   season: number;
-  roundIndex: number; // 0..7 across the 8 circuits
+  roundIndex: number; // 0..10 across the 11 circuits
   credits: number;
   reputation: number; // 0..100
   rnd: RnDLevels;

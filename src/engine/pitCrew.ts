@@ -1,6 +1,8 @@
 import * as THREE from 'three';
 import type { TireCompound } from '../types/game';
 
+const _tmpStageLerp = new THREE.Vector3();
+
 export interface PitCrewRig {
   group: THREE.Group;
   updateAnimation: (
@@ -61,11 +63,11 @@ export function buildPitCrewRig(
     new THREE.MeshStandardMaterial({ color: 0x0f172a, roughness: 0.65, metalness: 0.15 })
   );
   const helmetMat = trackMat(
-    new THREE.MeshPhysicalMaterial({
+    new THREE.MeshStandardMaterial({
       color: new THREE.Color(accentHex),
       roughness: 0.2,
-      metalness: 0.35,
-      clearcoat: 0.9,
+      metalness: 0.4,
+      envMapIntensity: 1.25,
     })
   );
   const visorMat = trackMat(
@@ -119,15 +121,12 @@ export function buildPitCrewRig(
 
     const legL = new THREE.Mesh(legGeo, trimMat);
     legL.position.set(-0.11, 0.33, 0);
-    legL.castShadow = true;
     const legR = new THREE.Mesh(legGeo, trimMat);
     legR.position.set(0.11, 0.33, 0);
-    legR.castShadow = true;
     root.add(legL, legR);
 
     const torso = new THREE.Mesh(torsoGeo, suitMat);
     torso.position.set(0, 0.92, 0);
-    torso.castShadow = true;
     root.add(torso);
 
     const head = new THREE.Mesh(headGeo, helmetMat);
@@ -156,7 +155,6 @@ export function buildPitCrewRig(
     const tireGroup = new THREE.Group();
     const cyl = new THREE.Mesh(spareTireGeo, tireMat);
     cyl.rotation.z = Math.PI / 2;
-    cyl.castShadow = true;
     tireGroup.add(cyl);
 
     const sFront = new THREE.Mesh(sideRingGeo, sideMat);
@@ -284,6 +282,7 @@ export function buildPitCrewRig(
 
   let appliedOldComp: TireCompound | undefined;
   let appliedNewComp: TireCompound | undefined;
+  let idleSettled = false;
 
   return {
     group,
@@ -299,12 +298,21 @@ export function buildPitCrewRig(
           appliedOldComp = oldCompound;
           oldSideMat.map = tireSidewalls[oldCompound];
           oldSideMat.needsUpdate = true;
+          idleSettled = false;
         }
         if (newCompound && newCompound !== appliedNewComp) {
           appliedNewComp = newCompound;
           newSideMat.map = tireSidewalls[newCompound];
           newSideMat.needsUpdate = true;
+          idleSettled = false;
         }
+      }
+
+      if (!activeStop) {
+        if (idleSettled) return;
+        idleSettled = true;
+      } else {
+        idleSettled = false;
       }
 
       // Overall approach & release envelope
@@ -410,11 +418,8 @@ export function buildPitCrewRig(
           st.onRightArm.rotation.x = -0.82;
         } else if (progress01 < 0.6) {
           const pushIn = (progress01 - 0.38) / 0.22;
-          st.onRoot.position.lerpVectors(
-            st.onStagePos.clone().lerp(st.onMountPos, 0.32),
-            st.onMountPos,
-            pushIn
-          );
+          _tmpStageLerp.copy(st.onStagePos).lerp(st.onMountPos, 0.32);
+          st.onRoot.position.lerpVectors(_tmpStageLerp, st.onMountPos, pushIn);
           st.onTireGroup.visible = true;
           st.onLeftArm.rotation.x = THREE.MathUtils.lerp(-0.82, -1.05, pushIn);
           st.onRightArm.rotation.x = THREE.MathUtils.lerp(-0.82, -1.05, pushIn);

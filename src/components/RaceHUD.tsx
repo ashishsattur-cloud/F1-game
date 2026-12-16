@@ -37,6 +37,7 @@ import {
 import { CIRCUITS, TIRE_COMPOUND_SPECS } from '../data/teamsAndCircuits';
 import { UpgradeMultipliers } from '../engine/physics';
 import { RaceEngine } from '../engine/RaceEngine';
+import { sampleSmoothCircuit2D } from '../engine/trackSpline';
 import { multiplayerClient } from '../store/multiplayerClient';
 import { voiceMesh, type VoiceMeshSnapshot } from '../store/voiceMesh';
 import { useFullscreen } from '../utils/fullscreen';
@@ -135,7 +136,7 @@ export default function RaceHUD({
 
   // Minimap SVG normalization (includes main track + pit lane loop bounds)
   const minimapTransform = useMemo(() => {
-    const pts = circuit.points;
+    const pts = sampleSmoothCircuit2D(circuit.points, 240);
     let minX = Infinity,
       maxX = -Infinity,
       minZ = Infinity,
@@ -182,7 +183,26 @@ export default function RaceHUD({
             .join(' ')
         : '';
 
-    return { size, scale, offsetX, offsetY, pathD, pitPathD };
+    let sfLine: { x1: number; y1: number; x2: number; y2: number } | null = null;
+    if (pts.length >= 2) {
+      const p0 = pts[0];
+      const p1 = pts[1];
+      const dx = p1.x - p0.x;
+      const dz = p1.z - p0.z;
+      const len = Math.hypot(dx, dz) || 1;
+      const nx = -dz / len;
+      const nz = dx / len;
+      const cx = p0.x * scale + offsetX;
+      const cy = p0.z * scale + offsetY;
+      sfLine = {
+        x1: cx - nx * 5.2,
+        y1: cy - nz * 5.2,
+        x2: cx + nx * 5.2,
+        y2: cy + nz * 5.2,
+      };
+    }
+
+    return { size, scale, offsetX, offsetY, pathD, pitPathD, sfLine };
   }, [circuit, minimapPit]);
 
   useEffect(() => {
@@ -265,9 +285,13 @@ export default function RaceHUD({
     engineRef.current?.updateAssists(assists);
   }, [assists]);
 
-  // ArrowLeft / ArrowRight spectator car cycling after player DNF
+  // ArrowLeft / ArrowRight spectator car cycling after player DNF (with crash-hold guard + repeat filter)
+  const dnfSpectateHoldSec =
+    telemetry?.racePhase === 'dnf' ? (telemetry.dnfSpectateReadyInSec ?? 0) : 0;
+  const isDnfSpectateUnlocked =
+    telemetry?.racePhase === 'dnf' && dnfSpectateHoldSec <= 0;
   const isDnfSpectating =
-    telemetry?.racePhase === 'dnf' &&
+    isDnfSpectateUnlocked &&
     !paused &&
     !showDnfClassification &&
     !showPostRaceAnalytics &&
@@ -276,6 +300,7 @@ export default function RaceHUD({
   useEffect(() => {
     if (!isDnfSpectating) return;
     const onSpectateKeyDown = (e: KeyboardEvent) => {
+      if (e.repeat) return;
       if (document.activeElement?.tagName === 'INPUT') return;
       if (e.code === 'ArrowLeft') {
         e.preventDefault();
@@ -500,12 +525,12 @@ export default function RaceHUD({
                     <div
                       key={s.id}
                       onClick={
-                        telemetry.racePhase === 'dnf'
+                        isDnfSpectateUnlocked
                           ? () => engineRef.current?.setSpectateTarget(s.id)
                           : undefined
                       }
                       className={`flex items-center justify-between px-2 py-[3px] text-[10.5px] font-mono tabular-nums ${
-                        telemetry.racePhase === 'dnf' ? 'cursor-pointer hover:bg-white/[0.06]' : ''
+                        isDnfSpectateUnlocked ? 'cursor-pointer hover:bg-white/[0.06]' : ''
                       } ${
                         isSpectated
                           ? 'bg-cyan-500/28 text-white font-semibold'
@@ -1035,6 +1060,17 @@ export default function RaceHUD({
                 strokeWidth="4"
                 strokeLinejoin="round"
               />
+              {minimapTransform.sfLine && (
+                <line
+                  x1={minimapTransform.sfLine.x1}
+                  y1={minimapTransform.sfLine.y1}
+                  x2={minimapTransform.sfLine.x2}
+                  y2={minimapTransform.sfLine.y2}
+                  stroke="#FFFFFF"
+                  strokeWidth="2.2"
+                  strokeLinecap="round"
+                />
+              )}
               {minimapTransform.pitPathD && (
                 <path
                   d={minimapTransform.pitPathD}
@@ -1434,9 +1470,18 @@ export default function RaceHUD({
                 <div className="flex items-center gap-2 bg-[#131720] border border-white/12 rounded-lg px-2.5 py-1.5">
                   <button
                     type="button"
+                    disabled={!isDnfSpectateUnlocked}
                     onClick={() => engineRef.current?.cycleSpectateTarget(-1)}
-                    className="p-1.5 rounded bg-[#1B202C] hover:bg-[#252c3b] border border-white/10 text-white cursor-pointer"
-                    title="Previous Car (Left Arrow)"
+                    className={`p-1.5 rounded bg-[#1B202C] border border-white/10 text-white ${
+                      isDnfSpectateUnlocked
+                        ? 'hover:bg-[#252c3b] cursor-pointer'
+                        : 'opacity-40 cursor-not-allowed'
+                    }`}
+                    title={
+                      isDnfSpectateUnlocked
+                        ? 'Previous Car (Left Arrow)'
+                        : `Spectate ready in ${dnfSpectateHoldSec.toFixed(1)}s`
+                    }
                     aria-label="Previous Car"
                   >
                     <ChevronLeft className="w-4 h-4" />
@@ -1490,9 +1535,18 @@ export default function RaceHUD({
 
                   <button
                     type="button"
+                    disabled={!isDnfSpectateUnlocked}
                     onClick={() => engineRef.current?.cycleSpectateTarget(1)}
-                    className="p-1.5 rounded bg-[#1B202C] hover:bg-[#252c3b] border border-white/10 text-white cursor-pointer"
-                    title="Next Car (Right Arrow)"
+                    className={`p-1.5 rounded bg-[#1B202C] border border-white/10 text-white ${
+                      isDnfSpectateUnlocked
+                        ? 'hover:bg-[#252c3b] cursor-pointer'
+                        : 'opacity-40 cursor-not-allowed'
+                    }`}
+                    title={
+                      isDnfSpectateUnlocked
+                        ? 'Next Car (Right Arrow)'
+                        : `Spectate ready in ${dnfSpectateHoldSec.toFixed(1)}s`
+                    }
                     aria-label="Next Car"
                   >
                     <ChevronRight className="w-4 h-4" />
@@ -1553,7 +1607,11 @@ export default function RaceHUD({
             </div>
 
             <div className="text-[11px] font-mono text-slate-400 flex items-center justify-between border-t border-white/8 pt-2">
-              <span>Use Left / Right Arrow keys or click a driver in the Race Tower to switch spectator camera across all cars.</span>
+              <span className={!isDnfSpectateUnlocked ? 'text-amber-300 font-semibold' : undefined}>
+                {!isDnfSpectateUnlocked
+                  ? `Holding camera on your retired car · Spectate controls ready in ${dnfSpectateHoldSec.toFixed(1)}s...`
+                  : 'Use Left / Right Arrow keys or click a driver in the Race Tower to switch spectator camera across all cars.'}
+              </span>
               <span>Press C to cycle Chase / T-Cam / Cockpit / Nose / TV views</span>
             </div>
           </div>

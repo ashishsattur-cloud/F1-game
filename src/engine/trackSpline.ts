@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import type { CircuitDefinition } from '../types/game.ts';
+import type { CircuitDefinition, CircuitPoint } from '../types/game.ts';
 
 export interface TrackSample {
   t: number;
@@ -18,9 +18,22 @@ export interface TrackSample {
   pitOffset: number;
 }
 
+export interface CornerZone {
+  id: number;
+  entryIdx: number;
+  apexIdx: number;
+  exitIdx: number;
+  turnDir: 1 | -1; // +1 = right turn, -1 = left turn
+  peakCurvature: number;
+  totalAngle: number;
+  straightRunMeters: number;
+  isHeavyBraking: boolean;
+}
+
 export interface TrackSplineData {
   curve: THREE.CatmullRomCurve3;
   samples: TrackSample[];
+  corners: CornerZone[];
   totalLength: number;
   halfWidth: number;
   wallDist: number;
@@ -51,9 +64,173 @@ export function wrappedProgress(t: number, startT: number, endT: number): number
   return THREE.MathUtils.clamp(dist / Math.max(0.0001, span), 0, 1);
 }
 
+/**
+ * Pure 2D/3D centripetal Catmull-Rom sampler for crisp, untangled SVG track maps
+ * that match the 3D road centerline 1-to-1.
+ */
+export function sampleSmoothCircuit2D(
+  points: CircuitPoint[],
+  sampleCount = 220
+): Array<{ x: number; z: number }> {
+  if (points.length < 3) {
+    return points.map((p) => ({ x: p.x, z: p.z }));
+  }
+  const vecs = points.map((p) => new THREE.Vector3(p.x, p.y, p.z));
+  const curve = new THREE.CatmullRomCurve3(vecs, true, 'centripetal');
+  const spaced = curve.getSpacedPoints(sampleCount);
+  // Omit duplicate closing vertex since SVG closes with Z
+  return spaced.slice(0, sampleCount).map((v) => ({ x: v.x, z: v.z }));
+}
+
+export function detectTrackCorners(
+  samples: TrackSample[],
+  totalLength: number
+): CornerZone[] {
+  const n = samples.length;
+  if (n < 16) return [];
+
+  const stepMeters = totalLength / n;
+  // Lightly smooth signedCurvature so tiny discretization jitter doesn't split corners
+  const smoothCurv = new Float32Array(n);
+  for (let i = 0; i < n; i++) {
+    smoothCurv[i] =
+      (samples[(i - 2 + n) % n].signedCurvature +
+        2 * samples[(i - 1 + n) % n].signedCurvature +
+        3 * samples[i].signedCurvature +
+        2 * samples[(i + 1) % n].signedCurvature +
+        samples[(i + 2) % n].signedCurvature) /
+      9;
+  }
+
+  // Start scanning from a straightest index so we never split an active corner at i = 0
+  let startAnchor = 0;
+  let minAbs = Infinity;
+  for (let i = 0; i < n; i++) {
+    const a = Math.abs(smoothCurv[i]);
+    if (a < minAbs) {
+      minAbs = a;
+      startAnchor = i;
+    }
+  }
+
+  const ENTER_THRESH = 0.032;
+  const EXIT_THRESH = 0.022;
+  const rawZones: Array<{
+    entryIdx: number;
+    apexIdx: number;
+    exitIdx: number;
+    turnDir: 1 | -1;
+    peakCurvature: number;
+    totalAngle: number;
+  }> = [];
+
+  let inCorner = false;
+  let curDir: 1 | -1 = 1;
+  let entryOffset = 0;
+  let apexIdx = startAnchor;
+  let peakCurv = 0;
+  let angleSum = 0;
+
+  for (let off = 0; off <= n; off++) {
+    const idx = (startAnchor + off) % n;
+    const sc = smoothCurv[idx];
+    const absC = Math.abs(sc);
+    const dir: 1 | -1 = sc >= 0 ? 1 : -1;
+
+    if (!inCorner) {
+      if (absC >= ENTER_THRESH) {
+        inCorner = true;
+        curDir = dir;
+        entryOffset = off;
+        apexIdx = idx;
+        peakCurv = absC;
+        angleSum = absC * 0.2;
+      }
+    } else {
+      const flippedSign = absC >= ENTER_THRESH && dir !== curDir;
+      const exited = absC < EXIT_THRESH;
+      if (flippedSign || exited || off === n) {
+        const spanSamples = Math.max(1, off - entryOffset);
+        if (peakCurv >= 0.042 && spanSamples >= 3) {
+          rawZones.push({
+            entryIdx: (startAnchor + entryOffset) % n,
+            apexIdx,
+            exitIdx: (startAnchor + off - 1 + n) % n,
+            turnDir: curDir,
+            peakCurvature: peakCurv,
+            totalAngle: angleSum,
+          });
+        }
+        inCorner = false;
+        if (flippedSign && off < n) {
+          inCorner = true;
+          curDir = dir;
+          entryOffset = off;
+          apexIdx = idx;
+          peakCurv = absC;
+          angleSum = absC * 0.2;
+        }
+      } else {
+        if (absC > peakCurv) {
+          peakCurv = absC;
+          apexIdx = idx;
+        }
+        angleSum += absC * 0.2;
+      }
+    }
+  }
+
+  // Merge neighboring same-direction double-apex curves separated by < 18m
+  const merged: typeof rawZones = [];
+  for (const z of rawZones) {
+    const prev = merged[merged.length - 1];
+    if (prev && prev.turnDir === z.turnDir) {
+      const gapSamples = (z.entryIdx - prev.exitIdx + n) % n;
+      if (gapSamples * stepMeters < 18) {
+        prev.exitIdx = z.exitIdx;
+        if (z.peakCurvature > prev.peakCurvature) {
+          prev.peakCurvature = z.peakCurvature;
+          prev.apexIdx = z.apexIdx;
+        }
+        prev.totalAngle += z.totalAngle;
+        continue;
+      }
+    }
+    merged.push({ ...z });
+  }
+
+  // Measure preceding relatively straight approach distance before each corner entry
+  return merged.map((z, idx) => {
+    let straightSamples = 0;
+    for (let back = 1; back <= 220; back++) {
+      const bIdx = (z.entryIdx - back + n) % n;
+      // Allow mild flat-out sweeping kinks (< 0.068) to count as part of approach speed build
+      if (Math.abs(smoothCurv[bIdx]) >= 0.068) break;
+      straightSamples++;
+    }
+    const straightRunMeters = straightSamples * stepMeters;
+    const isHeavyBraking =
+      (straightRunMeters >= 68 && z.peakCurvature >= 0.048) ||
+      (straightRunMeters >= 45 && z.peakCurvature >= 0.072);
+
+    return {
+      id: idx + 1,
+      entryIdx: z.entryIdx,
+      apexIdx: z.apexIdx,
+      exitIdx: z.exitIdx,
+      turnDir: z.turnDir,
+      peakCurvature: z.peakCurvature,
+      totalAngle: z.totalAngle,
+      straightRunMeters,
+      isHeavyBraking,
+    };
+  });
+}
+
 export function buildTrackSpline(circuit: CircuitDefinition): TrackSplineData {
   const controlVecs = circuit.points.map((p) => new THREE.Vector3(p.x, p.y, p.z));
-  const curve = new THREE.CatmullRomCurve3(controlVecs, true, 'catmullrom', 0.45);
+  // Centripetal Catmull-Rom mathematically prevents self-loops & cusps on tight hairpins/chicanes
+  const curve = new THREE.CatmullRomCurve3(controlVecs, true, 'centripetal');
   const totalLength = curve.getLength();
   const sampleCount = 720;
   const spacedPoints = curve.getSpacedPoints(sampleCount);
@@ -134,6 +311,33 @@ export function buildTrackSpline(circuit: CircuitDefinition): TrackSplineData {
       inPitZone,
       pitOffset,
     });
+  }
+
+  // Detect all corners & auto-augment crisp FIA apex/exit curbs (without overwriting pit lane apron)
+  const corners = detectTrackCorners(samples, totalLength);
+  for (const c of corners) {
+    const span = (c.exitIdx - c.entryIdx + sampleCount) % sampleCount;
+    // Inside apex curb spans full turn + small lead-in/lead-out
+    for (let k = -3; k <= span + 3; k++) {
+      const sp = samples[(c.entryIdx + k + sampleCount) % sampleCount];
+      if (c.turnDir > 0) {
+        if (!(sp.inPitZone && sp.pitOffset > 0.4)) sp.hasRightCurb = true;
+      } else {
+        if (!(sp.inPitZone && sp.pitOffset < -0.4)) sp.hasLeftCurb = true;
+      }
+    }
+    // Outside exit curb on medium/tight turns gives clear corner exit reference
+    if (c.peakCurvature >= 0.05) {
+      const apexSpan = (c.apexIdx - c.entryIdx + sampleCount) % sampleCount;
+      for (let k = apexSpan; k <= span + 6; k++) {
+        const sp = samples[(c.entryIdx + k + sampleCount) % sampleCount];
+        if (c.turnDir > 0) {
+          if (!(sp.inPitZone && sp.pitOffset < -0.4)) sp.hasLeftCurb = true;
+        } else {
+          if (!(sp.inPitZone && sp.pitOffset > 0.4)) sp.hasRightCurb = true;
+        }
+      }
+    }
   }
 
   // Precompute smoothed outside -> apex -> outside racing line offset
@@ -263,6 +467,7 @@ export function buildTrackSpline(circuit: CircuitDefinition): TrackSplineData {
   return {
     curve,
     samples,
+    corners,
     totalLength,
     halfWidth,
     wallDist,

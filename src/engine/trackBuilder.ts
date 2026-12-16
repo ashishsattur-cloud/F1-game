@@ -5,12 +5,13 @@ import { TextureBundle } from './textures';
 import { buildPitCrewRig, PitCrewRig } from './pitCrew';
 import {
   buildTrackSpline,
+  CornerZone,
   isTInWrappedRange,
   TrackSample,
   wrappedProgress,
 } from './trackSpline';
 
-export type { TrackSample };
+export type { CornerZone, TrackSample };
 
 export interface TeamPitBox {
   teamId: string;
@@ -27,6 +28,7 @@ export interface BuiltTrack {
   group: THREE.Group;
   curve: THREE.CatmullRomCurve3;
   samples: TrackSample[];
+  corners: CornerZone[];
   totalLength: number;
   halfWidth: number;
   wallDist: number;
@@ -76,6 +78,7 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
   const {
     curve,
     samples,
+    corners,
     totalLength,
     halfWidth,
     wallDist,
@@ -253,11 +256,11 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
   rightShoulder.receiveShadow = true;
   group.add(leftShoulder, rightShoulder);
 
-  // 4. FIA Red/White Curbs
+  // 4. FIA Red/White Apex & Exit Curbs
   const curbMat = trackMat(
     new THREE.MeshStandardMaterial({
       map: textures.curb,
-      roughness: 0.72,
+      roughness: 0.65,
       metalness: 0.05,
       side: THREE.DoubleSide,
       polygonOffset: true,
@@ -267,20 +270,20 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
   );
   const leftCurbMesh = new THREE.Mesh(
     buildRibbon(
-      () => -halfWidth - 1.15,
-      () => -halfWidth + 0.35,
-      0.045,
-      0.35,
+      () => -halfWidth - 1.38,
+      () => -halfWidth + 0.42,
+      0.062,
+      0.38,
       (s) => s.hasLeftCurb
     ),
     curbMat
   );
   const rightCurbMesh = new THREE.Mesh(
     buildRibbon(
-      () => halfWidth - 0.35,
-      () => halfWidth + 1.15,
-      0.045,
-      0.35,
+      () => halfWidth - 0.42,
+      () => halfWidth + 1.38,
+      0.062,
+      0.38,
       (s) => s.hasRightCurb
     ),
     curbMat
@@ -590,6 +593,14 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
   const slotFrontBarGeo = trackGeo(new THREE.PlaneGeometry(2.3, 0.16));
   const slotAxleBarGeo = trackGeo(new THREE.PlaneGeometry(2.3, 0.1));
 
+  // Instance grid slot markings (30 white + 10 yellow -> 3 draw calls total)
+  const gridFrontInst = new THREE.InstancedMesh(slotFrontBarGeo, gridWhiteMat, 10);
+  const gridSideInst = new THREE.InstancedMesh(slotSideBarGeo, gridWhiteMat, 20);
+  const gridAxleInst = new THREE.InstancedMesh(slotAxleBarGeo, gridYellowMat, 10);
+  const gridDummy = new THREE.Object3D();
+  const gridLocal = new THREE.Vector3();
+  const gridUp = new THREE.Vector3(0, 1, 0);
+
   for (let slot = 0; slot < 10; slot++) {
     const rowOffsetSamples = -(slot * 3 + 4);
     const sIdx = (rowOffsetSamples + sampleCount * 4) % sampleCount;
@@ -598,29 +609,30 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
     const slotCenter = sp.point.clone().addScaledVector(sp.right, sideOffset);
     const yaw = Math.atan2(-sp.tangent.x, -sp.tangent.z);
 
-    const slotGroup = new THREE.Group();
-    slotGroup.position.set(slotCenter.x, slotCenter.y + 0.04, slotCenter.z);
-    slotGroup.rotation.y = yaw;
+    gridLocal.set(0, 0.04, -2.1).applyAxisAngle(gridUp, yaw).add(slotCenter);
+    gridDummy.position.copy(gridLocal);
+    gridDummy.rotation.set(-Math.PI / 2, 0, -yaw, 'YXZ');
+    gridDummy.rotation.order = 'YXZ';
+    gridDummy.rotation.set(-Math.PI / 2, yaw, 0);
+    gridDummy.updateMatrix();
+    gridFrontInst.setMatrixAt(slot, gridDummy.matrix);
 
-    const frontLine = new THREE.Mesh(slotFrontBarGeo, gridWhiteMat);
-    frontLine.rotation.x = -Math.PI / 2;
-    frontLine.position.set(0, 0, -2.1);
-    slotGroup.add(frontLine);
+    gridLocal.set(0, 0.04, -1.65).applyAxisAngle(gridUp, yaw).add(slotCenter);
+    gridDummy.position.copy(gridLocal);
+    gridDummy.updateMatrix();
+    gridAxleInst.setMatrixAt(slot, gridDummy.matrix);
 
-    const axleLine = new THREE.Mesh(slotAxleBarGeo, gridYellowMat);
-    axleLine.rotation.x = -Math.PI / 2;
-    axleLine.position.set(0, 0, -1.65);
-    slotGroup.add(axleLine);
-
-    [-1.1, 1.1].forEach((sx) => {
-      const sideLine = new THREE.Mesh(slotSideBarGeo, gridWhiteMat);
-      sideLine.rotation.x = -Math.PI / 2;
-      sideLine.position.set(sx, 0, -0.35);
-      slotGroup.add(sideLine);
+    [-1.1, 1.1].forEach((sx, sbi) => {
+      gridLocal.set(sx, 0.04, -0.35).applyAxisAngle(gridUp, yaw).add(slotCenter);
+      gridDummy.position.copy(gridLocal);
+      gridDummy.updateMatrix();
+      gridSideInst.setMatrixAt(slot * 2 + sbi, gridDummy.matrix);
     });
-
-    group.add(slotGroup);
   }
+  gridFrontInst.computeBoundingSphere();
+  gridAxleInst.computeBoundingSphere();
+  gridSideInst.computeBoundingSphere();
+  group.add(gridFrontInst, gridAxleInst, gridSideInst);
 
   // 7. Dynamic Racing Line (fixed upward winding + DoubleSide)
   const rlPositions: number[] = [];
@@ -693,14 +705,26 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
         : 0x475569
     );
 
+    let prevP1: THREE.Vector3 | null = null;
     for (let i = 0; i < sampleCount; i++) {
       const s0 = samples[i];
       const s1 = samples[(i + 1) % sampleCount];
       const pitExtra0 = getPitBarrierExtra(s0, side);
       const pitExtra1 = getPitBarrierExtra(s1, side);
 
-      const p0 = s0.point.clone().addScaledVector(s0.right, side * (distFromCenter + pitExtra0));
+      const p0 = prevP1
+        ? prevP1.clone()
+        : s0.point.clone().addScaledVector(s0.right, side * (distFromCenter + pitExtra0));
       const p1 = s1.point.clone().addScaledVector(s1.right, side * (distFromCenter + pitExtra1));
+
+      // Prevent inner barrier vertices on tight hairpins from crossing backward
+      const fwd = (p1.x - p0.x) * s0.tangent.x + (p1.z - p0.z) * s0.tangent.z;
+      if (fwd < 0.05) {
+        const push = 0.05 - fwd;
+        p1.x += s0.tangent.x * push;
+        p1.z += s0.tangent.z * push;
+      }
+      prevP1 = p1;
 
       const col = Math.floor(i / 6) % 2 === 0 ? cWall1 : cWall2;
       positions.push(
@@ -1019,6 +1043,221 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
     group.add(board);
   });
 
+  // 10c. 3D Corner Visibility: Braking Distance Boards (150m / 100m / 50m) & Outer Directional Chevrons
+  const makeChevronTexture = (turnDir: 1 | -1) => {
+    const canvas = document.createElement('canvas');
+    canvas.width = 256;
+    canvas.height = 128;
+    const ctx = canvas.getContext('2d')!;
+    ctx.fillStyle = '#FACC15';
+    ctx.fillRect(0, 0, 256, 128);
+    // Crisp dark FIA border
+    ctx.strokeStyle = '#0B0D11';
+    ctx.lineWidth = 10;
+    ctx.strokeRect(5, 5, 246, 118);
+
+    // Draw 3 bold directional chevrons (>>> for right turn, <<< for left turn)
+    ctx.fillStyle = '#0B0D11';
+    for (let k = 0; k < 3; k++) {
+      const cx = 56 + k * 72;
+      ctx.beginPath();
+      if (turnDir > 0) {
+        // Pointing right: >
+        ctx.moveTo(cx - 26, 20);
+        ctx.lineTo(cx - 2, 20);
+        ctx.lineTo(cx + 26, 64);
+        ctx.lineTo(cx - 2, 108);
+        ctx.lineTo(cx - 26, 108);
+        ctx.lineTo(cx + 2, 64);
+      } else {
+        // Pointing left: <
+        ctx.moveTo(cx + 26, 20);
+        ctx.lineTo(cx + 2, 20);
+        ctx.lineTo(cx - 26, 64);
+        ctx.lineTo(cx + 2, 108);
+        ctx.lineTo(cx + 26, 108);
+        ctx.lineTo(cx - 2, 64);
+      }
+      ctx.closePath();
+      ctx.fill();
+    }
+
+    const tex = new THREE.CanvasTexture(canvas);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    signTextures.push(tex);
+    return tex;
+  };
+
+  const chevronRightTex = makeChevronTexture(1);
+  const chevronLeftTex = makeChevronTexture(-1);
+
+  const brakeBoardMat150 = trackMat(
+    new THREE.MeshStandardMaterial({
+      map: textures.brake150,
+      emissiveMap: textures.brake150,
+      emissive: new THREE.Color(0xffffff),
+      emissiveIntensity: circuit.isNightRace ? 0.55 : 0.14,
+      roughness: 0.4,
+      side: THREE.DoubleSide,
+    })
+  );
+  const brakeBoardMat100 = trackMat(
+    new THREE.MeshStandardMaterial({
+      map: textures.brake100,
+      emissiveMap: textures.brake100,
+      emissive: new THREE.Color(0xffffff),
+      emissiveIntensity: circuit.isNightRace ? 0.55 : 0.14,
+      roughness: 0.4,
+      side: THREE.DoubleSide,
+    })
+  );
+  const brakeBoardMat50 = trackMat(
+    new THREE.MeshStandardMaterial({
+      map: textures.brake50,
+      emissiveMap: textures.brake50,
+      emissive: new THREE.Color(0xffffff),
+      emissiveIntensity: circuit.isNightRace ? 0.65 : 0.18,
+      roughness: 0.35,
+      side: THREE.DoubleSide,
+    })
+  );
+  const chevronRightMat = trackMat(
+    new THREE.MeshStandardMaterial({
+      map: chevronRightTex,
+      emissiveMap: chevronRightTex,
+      emissive: new THREE.Color(0xfacc15),
+      emissiveIntensity: circuit.isNightRace ? 0.65 : 0.18,
+      roughness: 0.35,
+      side: THREE.DoubleSide,
+    })
+  );
+  const chevronLeftMat = trackMat(
+    new THREE.MeshStandardMaterial({
+      map: chevronLeftTex,
+      emissiveMap: chevronLeftTex,
+      emissive: new THREE.Color(0xfacc15),
+      emissiveIntensity: circuit.isNightRace ? 0.65 : 0.18,
+      roughness: 0.35,
+      side: THREE.DoubleSide,
+    })
+  );
+
+  const cornerBoardGeo = trackGeo(new THREE.BoxGeometry(2.15, 1.12, 0.14));
+  const cornerPostUnitGeo = trackGeo(new THREE.BoxGeometry(0.14, 1.0, 0.14));
+  const chevronGeo = trackGeo(new THREE.BoxGeometry(2.65, 1.18, 0.14));
+  const stepMeters = totalLength / sampleCount;
+
+  // World distances corresponding to 150m / 100m / 50m visual braking rhythm
+  const brakingMarkers: Array<{ distWorld: number; idx: 0 | 1 | 2 }> = [
+    { distWorld: 58, idx: 0 },
+    { distWorld: 38, idx: 1 },
+    { distWorld: 19, idx: 2 },
+  ];
+
+  const brakeTransforms: [THREE.Matrix4[], THREE.Matrix4[], THREE.Matrix4[]] = [[], [], []];
+  const chevRightTransforms: THREE.Matrix4[] = [];
+  const chevLeftTransforms: THREE.Matrix4[] = [];
+  const postTransforms: THREE.Matrix4[] = [];
+  const signDummy = new THREE.Object3D();
+  const signPostOffset = new THREE.Vector3();
+  const signUp = new THREE.Vector3(0, 1, 0);
+
+  const pushPostMatrix = (baseX: number, baseY: number, baseZ: number, yaw: number, localX: number, height: number) => {
+    signPostOffset.set(localX, height * 0.5, 0).applyAxisAngle(signUp, yaw);
+    signDummy.position.set(baseX + signPostOffset.x, baseY + signPostOffset.y, baseZ + signPostOffset.z);
+    signDummy.rotation.set(0, yaw, 0);
+    signDummy.scale.set(1, height, 1);
+    signDummy.updateMatrix();
+    postTransforms.push(signDummy.matrix.clone());
+  };
+
+  corners.forEach((corner) => {
+    const outsideSide = (-corner.turnDir) as -1 | 1;
+
+    // A) 3D Braking Distance Boards (150 / 100 / 50) on heavy/medium braking approaches
+    if (corner.isHeavyBraking || (corner.peakCurvature >= 0.068 && corner.straightRunMeters >= 38)) {
+      brakingMarkers.forEach(({ distWorld, idx }) => {
+        if (corner.straightRunMeters < distWorld * 0.92) return;
+        const backSamples = Math.max(2, Math.round(distWorld / stepMeters));
+        const bIdx = (corner.entryIdx - backSamples + sampleCount * 2) % sampleCount;
+        const sp = samples[bIdx];
+        const pitExtra = getPitBarrierExtra(sp, outsideSide);
+        const lat = outsideSide * (wallDist + pitExtra + 1.05);
+        const pos = sp.point.clone().addScaledVector(sp.right, lat);
+
+        if (sp.inPitZone && Math.sign(sp.pitOffset) === outsideSide && Math.abs(sp.pitOffset) > 0.5) {
+          return;
+        }
+        if (isNearTrack(pos.x, pos.z, halfWidth + 1.4, 7.0)) return;
+
+        const yaw = Math.atan2(-sp.tangent.x, -sp.tangent.z);
+        pushPostMatrix(pos.x, pos.y, pos.z, yaw, -0.75, 2.35);
+        pushPostMatrix(pos.x, pos.y, pos.z, yaw, 0.75, 2.35);
+
+        signDummy.position.set(pos.x, pos.y + 2.22, pos.z);
+        signDummy.rotation.set(0, yaw, 0);
+        signDummy.scale.set(1, 1, 1);
+        signDummy.updateMatrix();
+        brakeTransforms[idx].push(signDummy.matrix.clone());
+      });
+    }
+
+    // B) Outer-Barrier Directional Corner Chevrons (>>> / <<<) on all significant corners
+    if (corner.peakCurvature >= 0.048) {
+      const spanSamples = (corner.exitIdx - corner.entryIdx + sampleCount) % sampleCount;
+      const startOff = -2;
+      const endOff = Math.max(4, Math.round(spanSamples * 0.88));
+      const chevStep = Math.max(4, Math.floor((endOff - startOff) / 4));
+      const chevTarget = corner.turnDir > 0 ? chevRightTransforms : chevLeftTransforms;
+
+      for (let off = startOff; off <= endOff; off += chevStep) {
+        const cIdx = (corner.entryIdx + off + sampleCount * 2) % sampleCount;
+        const sp = samples[cIdx];
+        if (sp.inPitZone && Math.sign(sp.pitOffset) === outsideSide && Math.abs(sp.pitOffset) > 0.5) {
+          continue;
+        }
+        const pitExtra = getPitBarrierExtra(sp, outsideSide);
+        const pos = sp.point
+          .clone()
+          .addScaledVector(sp.right, outsideSide * (wallDist + pitExtra + 0.45));
+        if (isNearTrack(pos.x, pos.z, halfWidth + 1.1, 6.2)) continue;
+
+        const yaw = Math.atan2(-sp.tangent.x, -sp.tangent.z);
+        const chevYaw = yaw - outsideSide * 0.95;
+
+        pushPostMatrix(pos.x, pos.y + wallHeight, pos.z, chevYaw, -0.9, 0.9);
+        pushPostMatrix(pos.x, pos.y + wallHeight, pos.z, chevYaw, 0.9, 0.9);
+
+        signDummy.position.set(pos.x, pos.y + wallHeight + 0.78, pos.z);
+        signDummy.rotation.set(0, chevYaw, 0);
+        signDummy.scale.set(1, 1, 1);
+        signDummy.updateMatrix();
+        chevTarget.push(signDummy.matrix.clone());
+      }
+    }
+  });
+
+  const addInstancedMatrices = (
+    geo: THREE.BufferGeometry,
+    mat: THREE.Material,
+    matrices: THREE.Matrix4[]
+  ) => {
+    if (matrices.length === 0) return;
+    const inst = new THREE.InstancedMesh(geo, mat, matrices.length);
+    for (let i = 0; i < matrices.length; i++) {
+      inst.setMatrixAt(i, matrices[i]);
+    }
+    inst.computeBoundingSphere();
+    group.add(inst);
+  };
+
+  addInstancedMatrices(cornerPostUnitGeo, gantrySteelMat, postTransforms);
+  addInstancedMatrices(cornerBoardGeo, brakeBoardMat150, brakeTransforms[0]);
+  addInstancedMatrices(cornerBoardGeo, brakeBoardMat100, brakeTransforms[1]);
+  addInstancedMatrices(cornerBoardGeo, brakeBoardMat50, brakeTransforms[2]);
+  addInstancedMatrices(chevronGeo, chevronRightMat, chevRightTransforms);
+  addInstancedMatrices(chevronGeo, chevronLeftMat, chevLeftTransforms);
+
   if (pitSeparatedSamples.length > 0) {
     const entryGateSample = pitSeparatedSamples[0];
     const beaconPos = entryGateSample.point
@@ -1055,12 +1294,12 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
     new THREE.MeshStandardMaterial({ color: 0xe2e8f0, roughness: 0.45, metalness: 0.4 })
   );
 
-  // Spectator InstancedMesh (up to 2,600 cheering fans across 9 grandstands)
+  // Spectator InstancedMesh (up to 1,400 cheering fans across grandstands)
   const specBodyGeo = trackGeo(new THREE.BoxGeometry(0.55, 0.85, 0.42));
-  const specHeadGeo = trackGeo(new THREE.SphereGeometry(0.2, 8, 8));
+  const specHeadGeo = trackGeo(new THREE.SphereGeometry(0.2, 6, 6));
   const specBodyMat = trackMat(new THREE.MeshStandardMaterial({ roughness: 0.8 }));
   const specHeadMat = trackMat(new THREE.MeshStandardMaterial({ color: 0xf1c27d, roughness: 0.75 }));
-  const maxSpecs = 2600;
+  const maxSpecs = 1400;
   const specBodies = new THREE.InstancedMesh(specBodyGeo, specBodyMat, maxSpecs);
   const specHeads = new THREE.InstancedMesh(specHeadGeo, specHeadMat, maxSpecs);
   let specIdx = 0;
@@ -1172,11 +1411,11 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
       step.position.set(stepX, (1.2 + tier * 1.05) * 0.5, 0);
       standGroup.add(step);
 
-      // Dense packed spectators across every bleacher tier
-      const cols = Math.floor(gs.length / 1.05);
+      // Packed spectators across every bleacher tier
+      const cols = Math.floor(gs.length / 1.55);
       for (let c = 0; c < cols; c++) {
-        if (specIdx >= maxSpecs || Math.random() < 0.07) continue;
-        const localZ = -gs.length * 0.47 + c * 1.05 + (Math.random() - 0.5) * 0.22;
+        if (specIdx >= maxSpecs || Math.random() < 0.08) continue;
+        const localZ = -gs.length * 0.47 + c * 1.55 + (Math.random() - 0.5) * 0.28;
         const localY = 1.2 + tier * 1.05 + 0.45;
         const localPos = new THREE.Vector3(stepX, localY, localZ);
         localPos.applyAxisAngle(worldUp, yaw).add(pos);
@@ -1235,19 +1474,15 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
   const updateSpectators = (timeSec: number, excitement: number) => {
     const bounceAmp = 0.07 + excitement * 0.22;
     const speed = 4.2 + excitement * 6.5;
+    const bodyArr = specBodies.instanceMatrix.array as Float32Array;
+    const headArr = specHeads.instanceMatrix.array as Float32Array;
+    const tBase = timeSec * speed;
     for (let i = 0; i < specIdx; i++) {
       const d = specBaseData[i];
-      const jump = Math.max(0, Math.sin(timeSec * speed + d.phase)) * bounceAmp;
-      specDummy.position.set(d.x, d.y + jump, d.z);
-      specDummy.rotation.set(0, d.rotY, 0);
-      specDummy.scale.set(1, d.scaleY, 1);
-      specDummy.updateMatrix();
-      specBodies.setMatrixAt(i, specDummy.matrix);
-
-      specDummy.position.y = d.y + jump + 0.58;
-      specDummy.scale.set(1, 1, 1);
-      specDummy.updateMatrix();
-      specHeads.setMatrixAt(i, specDummy.matrix);
+      const jump = Math.max(0, Math.sin(tBase + d.phase)) * bounceAmp;
+      const idx13 = i * 16 + 13;
+      bodyArr[idx13] = d.y + jump;
+      headArr[idx13] = d.y + jump + 0.58;
     }
     specBodies.instanceMatrix.needsUpdate = true;
     specHeads.instanceMatrix.needsUpdate = true;
@@ -1329,7 +1564,7 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
     buildings.computeBoundingSphere();
     group.add(buildings);
 
-    // Night race floodlight gantries + illumination around Marina Bay
+    // Night race floodlight gantries (Instanced poles & emissive panels — zero PointLight PBR cost!)
     if (circuit.isNightRace) {
       const poleMat = trackMat(
         new THREE.MeshStandardMaterial({ color: 0x334155, metalness: 0.75, roughness: 0.3 })
@@ -1342,9 +1577,13 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
           roughness: 0.15,
         })
       );
-      const poleGeo = trackGeo(new THREE.CylinderGeometry(0.16, 0.22, 11.5, 8));
+      const poleGeo = trackGeo(new THREE.CylinderGeometry(0.16, 0.22, 11.5, 6));
       const panelGeo = trackGeo(new THREE.BoxGeometry(0.45, 1.35, 3.4));
-      let lightPlaced = 0;
+      const poleMatrices: THREE.Matrix4[] = [];
+      const panelMatrices: THREE.Matrix4[] = [];
+      const fDummy = new THREE.Object3D();
+      const fLocal = new THREE.Vector3();
+      const fUp = new THREE.Vector3(0, 1, 0);
 
       for (let i = 0; i < sampleCount; i += 24) {
         const sp = samples[i];
@@ -1354,28 +1593,19 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
         const fPos = sp.point.clone().addScaledVector(sp.right, side * (wallDist + pitExtra + 2.8));
         if (isNearTrack(fPos.x, fPos.z, wallDist + 1.2)) continue;
 
-        const tower = new THREE.Group();
-        tower.position.set(fPos.x, fPos.y, fPos.z);
-        tower.rotation.y = yaw;
+        fDummy.position.set(fPos.x, fPos.y + 5.75, fPos.z);
+        fDummy.rotation.set(0, yaw, 0);
+        fDummy.updateMatrix();
+        poleMatrices.push(fDummy.matrix.clone());
 
-        const pole = new THREE.Mesh(poleGeo, poleMat);
-        pole.position.y = 5.75;
-        tower.add(pole);
-
-        const panel = new THREE.Mesh(panelGeo, lampPanelMat);
-        panel.position.set(-side * 0.6, 11.3, 0);
-        panel.rotation.z = side * 0.38;
-        tower.add(panel);
-        group.add(tower);
-
-        // Place 6 high-efficiency circuit floodlights evenly around the track
-        if (lightPlaced < 6 && i % 120 === 0) {
-          const flood = new THREE.PointLight(0xdbeafe, 85, 130, 1.35);
-          flood.position.set(fPos.x, fPos.y + 11.0, fPos.z);
-          group.add(flood);
-          lightPlaced++;
-        }
+        fLocal.set(-side * 0.6, 11.3, 0).applyAxisAngle(fUp, yaw).add(fPos);
+        fDummy.position.copy(fLocal);
+        fDummy.rotation.set(0, yaw, side * 0.38, 'YXZ');
+        fDummy.updateMatrix();
+        panelMatrices.push(fDummy.matrix.clone());
       }
+      addInstancedMatrices(poleGeo, poleMat, poleMatrices);
+      addInstancedMatrices(panelGeo, lampPanelMat, panelMatrices);
     }
   } else {
     const trunkGeo = trackGeo(new THREE.CylinderGeometry(0.4, 0.7, 4, 6));
@@ -1447,11 +1677,10 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
         const pPos = sp.point.clone().addScaledVector(sp.right, side * (halfWidth + 1.1));
         if (isNearLowTrack(pPos.x, pPos.z, sp.point.y)) continue;
         const pier = new THREE.Mesh(
-          trackGeo(new THREE.CylinderGeometry(0.65, 0.85, pierH, 10)),
+          trackGeo(new THREE.CylinderGeometry(0.65, 0.85, pierH, 8)),
           pierMat
         );
         pier.position.set(pPos.x, -0.65 + pierH * 0.5, pPos.z);
-        pier.castShadow = true;
         group.add(pier);
       }
       if (!isNearLowTrack(sp.point.x, sp.point.z, sp.point.y)) {
@@ -1479,18 +1708,16 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
   );
   terrainMesh.rotation.x = -Math.PI / 2;
   terrainMesh.position.y = -0.65;
-  terrainMesh.receiveShadow = true;
   group.add(terrainMesh);
 
   if (circuit.id === 'monaco') {
     const waterMesh = new THREE.Mesh(
       trackGeo(new THREE.PlaneGeometry(2400, 2400)),
       trackMat(
-        new THREE.MeshPhysicalMaterial({
+        new THREE.MeshStandardMaterial({
           color: 0x0b4f6c,
           roughness: 0.16,
-          metalness: 0.1,
-          clearcoat: 0.9,
+          metalness: 0.24,
         })
       )
     );
@@ -2105,6 +2332,76 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
     spireNeedle.position.y = 58;
     spire.add(spireNeedle);
     group.add(spire);
+  } else if (circuit.id === 'miami') {
+    // Hard Rock Stadium oval canopy & turquoise Marina bay
+    const stadiumSpot = findSafeLandmarkSpot(95, -55, 42);
+    const stadium = new THREE.Group();
+    stadium.position.set(stadiumSpot.x, -0.4, stadiumSpot.z);
+    const bowlMat = trackMat(
+      new THREE.MeshStandardMaterial({ color: 0xe2e8f0, roughness: 0.35, metalness: 0.2 })
+    );
+    const canopyMat = trackMat(
+      new THREE.MeshStandardMaterial({ color: 0x0ea5e9, roughness: 0.28, metalness: 0.35 })
+    );
+    const bowl = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(36, 30, 14, 24)), bowlMat);
+    bowl.position.y = 7;
+    bowl.scale.set(1.25, 1, 0.85);
+    stadium.add(bowl);
+    const roofRing = new THREE.Mesh(trackGeo(new THREE.TorusGeometry(34, 4.2, 8, 28)), canopyMat);
+    roofRing.rotation.x = Math.PI / 2;
+    roofRing.scale.set(1.22, 0.82, 1);
+    roofRing.position.y = 14.5;
+    stadium.add(roofRing);
+    group.add(stadium);
+  } else if (circuit.id === 'baku') {
+    // Old Town Medieval Castle Fortress & Maiden Tower overlooking Castle Section
+    const castleSpot = findSafeLandmarkSpot(-495, -20, 32);
+    const castle = new THREE.Group();
+    castle.position.set(castleSpot.x, -0.4, castleSpot.z);
+    const stoneMat = trackMat(
+      new THREE.MeshStandardMaterial({ color: 0xb09a78, roughness: 0.88, metalness: 0.05 })
+    );
+    const tower = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(7.2, 8.2, 26, 16)), stoneMat);
+    tower.position.y = 13;
+    castle.add(tower);
+    const wall = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(10, 14, 46)), stoneMat);
+    wall.position.set(-10, 7, 12);
+    castle.add(wall);
+    group.add(castle);
+  } else if (circuit.id === 'jeddah') {
+    // Red Sea Waterfront & Illuminated Corniche Beacon Tower
+    const seaMesh = new THREE.Mesh(
+      trackGeo(new THREE.PlaneGeometry(2400, 2600)),
+      trackMat(
+        new THREE.MeshStandardMaterial({
+          color: 0x062c43,
+          roughness: 0.14,
+          metalness: 0.25,
+        })
+      )
+    );
+    seaMesh.rotation.x = -Math.PI / 2;
+    seaMesh.position.set(-1255, -0.5, -220);
+    group.add(seaMesh);
+
+    const towerSpot = findSafeLandmarkSpot(-55, -240, 26);
+    const spire = new THREE.Group();
+    spire.position.set(towerSpot.x, -0.4, towerSpot.z);
+    const core = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(3.2, 5.8, 48, 12)), gantrySteelMat);
+    core.position.y = 24;
+    spire.add(core);
+    const crownMat = trackMat(
+      new THREE.MeshStandardMaterial({
+        color: 0x38bdf8,
+        emissive: new THREE.Color(0x0ea5e9),
+        emissiveIntensity: 1.6,
+        roughness: 0.2,
+      })
+    );
+    const crown = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(5.5, 3.6, 7.5, 12)), crownMat);
+    crown.position.y = 48;
+    spire.add(crown);
+    group.add(spire);
   } else {
     // Circuit Race Control & Hospitality Timing Tower for Spa / Monza / Interlagos
     const towerSpot = findSafeLandmarkSpot(
@@ -2309,6 +2606,7 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
     group,
     curve,
     samples,
+    corners,
     totalLength,
     halfWidth,
     wallDist,

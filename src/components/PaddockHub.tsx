@@ -65,6 +65,7 @@ import {
   readGamepadSource,
   selectActiveGamepad,
 } from '../engine/input';
+import { sampleSmoothCircuit2D } from '../engine/trackSpline';
 import GarageViewport from './GarageViewport';
 import MultiplayerLobbyPanel from './MultiplayerLobbyPanel';
 import { useFullscreen } from '../utils/fullscreen';
@@ -106,7 +107,7 @@ function formatLapTime(sec: number | null | undefined): string {
 }
 
 function buildCircuitSvgPath(circuitId: CircuitId): string {
-  const pts = CIRCUITS[circuitId].points;
+  const pts = sampleSmoothCircuit2D(CIRCUITS[circuitId].points, 220);
   let minX = Infinity,
     maxX = -Infinity,
     minZ = Infinity,

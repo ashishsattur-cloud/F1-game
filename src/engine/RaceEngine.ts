@@ -125,6 +125,17 @@ const _camTarget = new THREE.Vector3();
 const _camPos = new THREE.Vector3();
 const _skyColorA = new THREE.Color();
 const _skyColorB = new THREE.Color();
+const _nearbyCars: Array<{ fwd: number; lat: number; trackLat: number; agent: RacerAgent }> = [];
+
+function isNearbyLaneBlocked(candLat: number, ignoreAgent: RacerAgent): boolean {
+  for (let i = 0; i < _nearbyCars.length; i++) {
+    const n = _nearbyCars[i];
+    if (n.agent !== ignoreAgent && n.fwd > -2 && n.fwd < 16 && Math.abs(n.trackLat - candLat) < 2.4) {
+      return true;
+    }
+  }
+  return false;
+}
 
 export function detectSoftwareWebGL(): boolean {
   try {
@@ -220,6 +231,8 @@ export class RaceEngine {
   private resizeObserver?: ResizeObserver;
   private debrisPool: DebrisParticle[] = [];
   private debrisGroup = new THREE.Group();
+  private debrisGeo?: THREE.BoxGeometry;
+  private debrisMat?: THREE.MeshStandardMaterial;
 
   // Penalties & Camera smoothness
   private penaltiesSec = 0;
@@ -251,6 +264,9 @@ export class RaceEngine {
 
   // DNF Spectator Target & Post-Race Telemetry Analytics
   private spectateTargetId: string | null = null;
+  private dnfSpectateLockSec = 0;
+  private cachedEndAnalytics: RaceAnalyticsReport | null = null;
+  private cachedEndAnalyticsAge = 999;
   private playerSpeedAccum = 0;
   private playerSpeedSamples = 0;
   private playerTopSpeedKmh = 0;
@@ -313,7 +329,7 @@ export class RaceEngine {
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
     this.renderer.toneMappingExposure = 1.1;
-    this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    this.renderer.shadowMap.type = THREE.PCFShadowMap;
     this.renderer.setSize(container.clientWidth, container.clientHeight);
     container.appendChild(this.renderer.domElement);
 
@@ -335,23 +351,28 @@ export class RaceEngine {
       2600
     );
 
-    // Warm/Cool Lighting Rig
-    this.hemiLight = new THREE.HemisphereLight(0xa5d8ff, 0x3b4252, 0.72);
+    // Warm/Cool Lighting Rig (night circuits boosted cleanly without multi-PointLight fragment overhead)
+    this.hemiLight = circuitDef.isNightRace
+      ? new THREE.HemisphereLight(0x93c5fd, 0x1e293b, 1.12)
+      : new THREE.HemisphereLight(0xa5d8ff, 0x3b4252, 0.72);
     this.scene.add(this.hemiLight);
 
-    this.sunLight = new THREE.DirectionalLight(0xfff1d6, 1.85);
+    this.sunLight = new THREE.DirectionalLight(
+      circuitDef.isNightRace ? 0xe0f2fe : 0xfff1d6,
+      circuitDef.isNightRace ? 1.65 : 1.85
+    );
     this.sunLight.position.set(160, 260, 120);
     if (!this.isSoftwareGl) {
-      this.sunLight.shadow.mapSize.set(1536, 1536);
+      this.sunLight.shadow.mapSize.set(1024, 1024);
       this.sunLight.shadow.camera.near = 20;
-      this.sunLight.shadow.camera.far = 650;
-      const d = 140;
+      this.sunLight.shadow.camera.far = 360;
+      const d = 72;
       this.sunLight.shadow.camera.left = -d;
       this.sunLight.shadow.camera.right = d;
       this.sunLight.shadow.camera.top = d;
       this.sunLight.shadow.camera.bottom = -d;
-      this.sunLight.shadow.bias = -0.0005;
-      this.sunLight.shadow.normalBias = 0.02;
+      this.sunLight.shadow.bias = -0.0006;
+      this.sunLight.shadow.normalBias = 0.025;
     }
     this.scene.add(this.sunLight);
     this.scene.add(this.sunLight.target);
@@ -410,9 +431,9 @@ export class RaceEngine {
     if (preset === 'low') return 0;
     if (preset === 'medium') return 1;
     if (preset === 'high') return 2;
-    const cores = typeof navigator !== 'undefined' ? (navigator.hardwareConcurrency ?? 8) : 8;
+    const cores = typeof navigator !== 'undefined' ? (navigator.hardwareConcurrency ?? 6) : 6;
     const dpr = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1;
-    return cores <= 4 || dpr > 2.2 ? 1 : 2;
+    return cores >= 8 && dpr <= 1.5 ? 2 : 1;
   }
 
   private applyGraphicsTier(tier: 0 | 1 | 2) {
@@ -423,9 +444,21 @@ export class RaceEngine {
       this.renderer.setPixelRatio(1);
       this.renderer.shadowMap.enabled = false;
       this.sunLight.castShadow = false;
-      this.activeRainCount = 240;
+      this.activeRainCount = 200;
     } else if (tier === 1) {
-      this.renderer.setPixelRatio(Math.min(dpr, 1.25));
+      this.renderer.setPixelRatio(Math.min(dpr, 1.15));
+      this.renderer.shadowMap.enabled = true;
+      this.renderer.shadowMap.autoUpdate = false;
+      this.renderer.shadowMap.needsUpdate = true;
+      this.sunLight.castShadow = true;
+      if (this.sunLight.shadow.mapSize.x !== 768) {
+        this.sunLight.shadow.map?.dispose();
+        this.sunLight.shadow.map = null;
+        this.sunLight.shadow.mapSize.set(768, 768);
+      }
+      this.activeRainCount = 380;
+    } else {
+      this.renderer.setPixelRatio(Math.min(dpr, 1.4));
       this.renderer.shadowMap.enabled = true;
       this.renderer.shadowMap.autoUpdate = false;
       this.renderer.shadowMap.needsUpdate = true;
@@ -435,18 +468,7 @@ export class RaceEngine {
         this.sunLight.shadow.map = null;
         this.sunLight.shadow.mapSize.set(1024, 1024);
       }
-      this.activeRainCount = 500;
-    } else {
-      this.renderer.setPixelRatio(Math.min(dpr, 1.65));
-      this.renderer.shadowMap.enabled = true;
-      this.renderer.shadowMap.autoUpdate = true;
-      this.sunLight.castShadow = true;
-      if (this.sunLight.shadow.mapSize.x !== 1536) {
-        this.sunLight.shadow.map?.dispose();
-        this.sunLight.shadow.map = null;
-        this.sunLight.shadow.mapSize.set(1536, 1536);
-      }
-      this.activeRainCount = 900;
+      this.activeRainCount = 650;
     }
 
     if (this.rainPoints) {
@@ -929,7 +951,7 @@ export class RaceEngine {
   }
 
   public cycleSpectateTarget(delta: -1 | 1) {
-    if (this.racePhase !== 'dnf' || this.racers.length === 0) return;
+    if (this.racePhase !== 'dnf' || this.racers.length === 0 || this.dnfSpectateLockSec > 0) return;
     const ordered = this.getSortedRacers();
     const curIdx = ordered.findIndex((r) => r.id === this.spectateTargetId);
     const startIdx = curIdx >= 0 ? curIdx : 0;
@@ -943,7 +965,7 @@ export class RaceEngine {
   }
 
   public setSpectateTarget(agentId: string) {
-    if (this.racePhase !== 'dnf') return;
+    if (this.racePhase !== 'dnf' || this.dnfSpectateLockSec > 0) return;
     const exists = this.racers.some((r) => r.id === agentId);
     if (exists && agentId !== this.spectateTargetId) {
       this.spectateTargetId = agentId;
@@ -1018,6 +1040,9 @@ export class RaceEngine {
     this.pitGuidedStage = 'none';
     this.playerAgent.pitting = false;
     this.spectateTargetId = this.playerAgent.id;
+    this.dnfSpectateLockSec = 2.5;
+    this.cachedEndAnalytics = null;
+    this.cachedEndAnalyticsAge = 999;
     this.pushRadio(
       'engineer',
       'RACE ENGINEER',
@@ -1233,6 +1258,9 @@ export class RaceEngine {
       }
     }
 
+    this.cachedEndAnalytics = null;
+    this.cachedEndAnalyticsAge = 999;
+
     if (!this.playerAgent.car.retired) {
       this.racePhase = 'finished';
       this.triggerPodiumCeremonyIfEarned();
@@ -1284,10 +1312,19 @@ export class RaceEngine {
   }
 
   private spawnDebris(worldPos: THREE.Vector3, count: number, colorHex = 0x161920) {
-    const geo = new THREE.BoxGeometry(0.18, 0.04, 0.24);
-    const mat = new THREE.MeshStandardMaterial({ color: colorHex, roughness: 0.7 });
+    if (!this.debrisGeo) {
+      this.debrisGeo = new THREE.BoxGeometry(0.18, 0.04, 0.24);
+    }
+    if (!this.debrisMat) {
+      this.debrisMat = new THREE.MeshStandardMaterial({ color: colorHex, roughness: 0.7 });
+    }
+    const maxDebris = 28;
     for (let i = 0; i < count; i++) {
-      const mesh = new THREE.Mesh(geo, mat);
+      if (this.debrisPool.length >= maxDebris) {
+        const oldest = this.debrisPool.shift();
+        if (oldest) this.debrisGroup.remove(oldest.mesh);
+      }
+      const mesh = new THREE.Mesh(this.debrisGeo, this.debrisMat);
       mesh.position.copy(worldPos);
       mesh.position.y += 0.25;
       this.debrisGroup.add(mesh);
@@ -1398,8 +1435,8 @@ export class RaceEngine {
     this.fog.color.copy(_skyColorA);
     if (circuitDef.isNightRace) {
       this.fog.density = THREE.MathUtils.lerp(0.0009, 0.0028, Math.max(overcastMix * 0.4, this.rainIntensity));
-      this.sunLight.intensity = THREE.MathUtils.lerp(0.55, 0.25, Math.max(overcastMix * 0.6, this.rainIntensity));
-      this.hemiLight.intensity = THREE.MathUtils.lerp(0.42, 0.28, this.rainIntensity);
+      this.sunLight.intensity = THREE.MathUtils.lerp(1.65, 0.85, Math.max(overcastMix * 0.5, this.rainIntensity));
+      this.hemiLight.intensity = THREE.MathUtils.lerp(1.12, 0.72, this.rainIntensity);
     } else {
       this.fog.density = THREE.MathUtils.lerp(0.0011, 0.0038, Math.max(overcastMix * 0.5, this.rainIntensity));
       this.sunLight.intensity = THREE.MathUtils.lerp(1.9, 0.62, Math.max(overcastMix * 0.7, this.rainIntensity));
@@ -1829,7 +1866,7 @@ export class RaceEngine {
     let blockingAgent: RacerAgent | null = null;
     let blockingLat = 0;
 
-    const nearbyCars: Array<{ fwd: number; lat: number; trackLat: number; agent: RacerAgent }> = [];
+    _nearbyCars.length = 0;
 
     for (const other of this.racers) {
       if (other === agent || other.car.inPitLane) continue;
@@ -1839,7 +1876,7 @@ export class RaceEngine {
       const otherTrackLat = myTrackLat + relLat;
 
       if (fwdDist > -6 && fwdDist < 36) {
-        nearbyCars.push({ fwd: fwdDist, lat: relLat, trackLat: otherTrackLat, agent: other });
+        _nearbyCars.push({ fwd: fwdDist, lat: relLat, trackLat: otherTrackLat, agent: other });
       }
 
       if (fwdDist > 0.4 && fwdDist < closestAheadDist && Math.abs(relLat) < 3.8) {
@@ -1885,13 +1922,8 @@ export class RaceEngine {
         const rightGap = Math.abs(rightCandidate - aheadLat);
         const leftGap = Math.abs(leftCandidate - aheadLat);
 
-        const isLaneBlocked = (candLat: number) =>
-          nearbyCars.some(
-            (n) => n.agent !== aheadAgent && n.fwd > -2 && n.fwd < 16 && Math.abs(n.trackLat - candLat) < 2.4
-          );
-
-        const rightOpen = rightGap >= 2.5 && !isLaneBlocked(rightCandidate);
-        const leftOpen = leftGap >= 2.5 && !isLaneBlocked(leftCandidate);
+        const rightOpen = rightGap >= 2.5 && !isNearbyLaneBlocked(rightCandidate, aheadAgent);
+        const leftOpen = leftGap >= 2.5 && !isNearbyLaneBlocked(leftCandidate, aheadAgent);
 
         if (rightOpen || leftOpen) {
           desiredLane =
@@ -2649,8 +2681,10 @@ export class RaceEngine {
       this.currentCamFov = THREE.MathUtils.damp(this.currentCamFov, 52, 4, dt);
       this.camera.position.copy(this.smoothCamPos);
       this.camera.lookAt(this.smoothCamLook);
-      this.camera.fov = this.currentCamFov;
-      this.camera.updateProjectionMatrix();
+      if (Math.abs(this.camera.fov - this.currentCamFov) > 0.04) {
+        this.camera.fov = this.currentCamFov;
+        this.camera.updateProjectionMatrix();
+      }
       this.racers.forEach((r) => {
         r.rig.helmetGroup.visible = true;
       });
@@ -2781,8 +2815,10 @@ export class RaceEngine {
       this.camera.rotateZ(this.currentCamRoll + shakeRoll);
     }
 
-    this.camera.fov = this.currentCamFov;
-    this.camera.updateProjectionMatrix();
+    if (Math.abs(this.camera.fov - this.currentCamFov) > 0.04) {
+      this.camera.fov = this.currentCamFov;
+      this.camera.updateProjectionMatrix();
+    }
 
     // Keep Directional sun shadow frustum centered near player car
     this.sunLight.position.set(
@@ -2946,10 +2982,19 @@ export class RaceEngine {
       };
     }
 
-    const analytics =
-      this.racePhase === 'finished' || this.racePhase === 'dnf'
-        ? this.buildRaceAnalyticsReport(sorted)
-        : undefined;
+    let analytics: RaceAnalyticsReport | undefined;
+    if (this.racePhase === 'finished') {
+      if (!this.cachedEndAnalytics) {
+        this.cachedEndAnalytics = this.buildRaceAnalyticsReport(sorted);
+      }
+      analytics = this.cachedEndAnalytics;
+    } else if (this.racePhase === 'dnf') {
+      if (!this.cachedEndAnalytics || this.cachedEndAnalyticsAge >= 1.0) {
+        this.cachedEndAnalytics = this.buildRaceAnalyticsReport(sorted);
+        this.cachedEndAnalyticsAge = 0;
+      }
+      analytics = this.cachedEndAnalytics;
+    }
 
     const snap: TelemetrySnapshot = {
       speedKmh: pSpeedKmh,
@@ -3038,6 +3083,8 @@ export class RaceEngine {
       isMultiplayer: this.isMultiplayer,
       multiplayerPingMs: this.mpPingMs,
       waitingForFinishers: this.mpWaitingForFinishers,
+      dnfSpectateReadyInSec:
+        this.racePhase === 'dnf' ? Number(Math.max(0, this.dnfSpectateLockSec).toFixed(1)) : 0,
     };
 
     this.onTelemetry(snap);
@@ -3083,25 +3130,37 @@ export class RaceEngine {
         this.perfFrameAccumMs += frameMs;
         this.perfFrameCount += 1;
       }
-      if (this.perfFrameAccumMs >= 1200 && this.perfFrameCount >= 12) {
+      if (this.perfFrameAccumMs >= 650 && this.perfFrameCount >= 8) {
+        const elapsedSampleSec = this.perfFrameAccumMs / 1000;
         const avgMs = this.perfFrameAccumMs / this.perfFrameCount;
         this.perfFrameAccumMs = 0;
         this.perfFrameCount = 0;
-        if (avgMs > 22.0 && this.resolvedQuality > 0 && this.perfCooldownSec <= 0) {
-          this.applyGraphicsTier((this.resolvedQuality - 1) as 0 | 1 | 2);
-          this.perfCooldownSec = 3.5;
+        if (avgMs > 29.0 && this.resolvedQuality === 2 && this.perfCooldownSec <= 0) {
+          this.applyGraphicsTier(0);
+          this.perfCooldownSec = 2.0;
           this.perfGoodSeconds = 0;
-        } else if (avgMs < 14.8 && this.resolvedQuality < 2 && this.perfCooldownSec <= 0) {
-          this.perfGoodSeconds += 1.2;
-          if (this.perfGoodSeconds >= 4.5) {
+        } else if (avgMs > 20.5 && this.resolvedQuality > 0 && this.perfCooldownSec <= 0) {
+          this.applyGraphicsTier((this.resolvedQuality - 1) as 0 | 1 | 2);
+          this.perfCooldownSec = 1.6;
+          this.perfGoodSeconds = 0;
+        } else if (avgMs < 13.0 && this.resolvedQuality < 2 && this.perfCooldownSec <= 0) {
+          this.perfGoodSeconds += elapsedSampleSec;
+          if (this.perfGoodSeconds >= 6.0) {
             this.applyGraphicsTier((this.resolvedQuality + 1) as 0 | 1 | 2);
             this.perfCooldownSec = 6.0;
             this.perfGoodSeconds = 0;
           }
-        } else if (avgMs >= 16.5) {
+        } else if (avgMs >= 15.0) {
           this.perfGoodSeconds = 0;
         }
       }
+    }
+
+    if (!this.paused && this.racePhase === 'dnf') {
+      if (this.dnfSpectateLockSec > 0) {
+        this.dnfSpectateLockSec = Math.max(0, this.dnfSpectateLockSec - dt);
+      }
+      this.cachedEndAnalyticsAge += dt;
     }
 
     const playerSpeedMs = this.playerAgent ? this.playerAgent.car.velocity.length() : 0;
@@ -3644,7 +3703,7 @@ export class RaceEngine {
 
       if (this.resolvedQuality > 0) {
         this.spectatorAccum += dt;
-        const spectatorInterval = this.resolvedQuality === 2 ? 0.05 : 0.085;
+        const spectatorInterval = this.resolvedQuality === 2 ? 0.075 : 0.12;
         if (this.spectatorAccum >= spectatorInterval) {
           this.spectatorAccum = 0;
           this.track.updateSpectators(sceneryTime, crowdExcitement);
@@ -3768,14 +3827,15 @@ export class RaceEngine {
     }
 
     this.telemetryThrottle += dt;
-    if (this.telemetryThrottle >= 0.068) {
+    if (this.telemetryThrottle >= 0.085) {
       this.telemetryThrottle = 0;
       this.emitTelemetry(activeInputs);
     }
 
     if (!this.contextLost && !tabHidden) {
-      if (this.resolvedQuality === 1 && !this.isSoftwareGl) {
-        this.shadowFrameParity ^= 1;
+      if (this.resolvedQuality > 0 && !this.isSoftwareGl) {
+        const mod = this.resolvedQuality === 1 ? 3 : 2;
+        this.shadowFrameParity = (this.shadowFrameParity + 1) % mod;
         if (this.shadowFrameParity === 0) {
           this.renderer.shadowMap.needsUpdate = true;
         }
@@ -3816,6 +3876,8 @@ export class RaceEngine {
     this.sparkPoints.geometry.dispose();
     (this.sparkPoints.material as THREE.Material).dispose();
     this.sparkTexture?.dispose();
+    this.debrisGeo?.dispose();
+    this.debrisMat?.dispose();
     this.renderer.dispose();
     if (this.renderer.domElement.parentNode === this.container) {
       this.container.removeChild(this.renderer.domElement);

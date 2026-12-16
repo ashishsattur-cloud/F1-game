@@ -45,6 +45,7 @@ import {
 } from '../store/cloudCareer';
 import { multiplayerClient } from '../store/multiplayerClient';
 import { voiceMesh, type VoiceMeshSnapshot } from '../store/voiceMesh';
+import { sampleSmoothCircuit2D } from '../engine/trackSpline';
 
 interface MultiplayerLobbyPanelProps {
   career: CareerState;
@@ -63,7 +64,7 @@ interface MultiplayerLobbyPanelProps {
 }
 
 function buildMiniPath(circuitId: CircuitId): string {
-  const pts = CIRCUITS[circuitId].points;
+  const pts = sampleSmoothCircuit2D(CIRCUITS[circuitId].points, 200);
   let minX = Infinity,
     maxX = -Infinity,
     minZ = Infinity,
