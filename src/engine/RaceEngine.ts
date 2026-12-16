@@ -750,7 +750,8 @@ export class RaceEngine {
       const car = createInitialCarState(entry.id, startPos, heading, compound, sampleIdx);
       const rig = buildF1CarModel(entry.team, this.textures, compound, carNum);
       rig.root.position.copy(startPos);
-      rig.root.rotation.y = heading;
+      rig.root.rotation.order = 'YXZ';
+      rig.root.rotation.set(0, heading, 0, 'YXZ');
       if (this.isMultiplayer && entry.isHuman && !entry.isPlayer) {
         rig.root.add(this.buildDriverTagSprite(entry.code, carNum, entry.team.primaryColor));
       }
@@ -1551,7 +1552,8 @@ export class RaceEngine {
   private computeAiCornerLimitMs(
     agent: RacerAgent,
     sampleCurvature: number,
-    sampleDist: number
+    sampleDist: number,
+    bankAngle = 0
   ): number {
     const dmg = agent.car.damage;
     const fwAvg = (dmg.frontWingLeft + dmg.frontWingRight) * 0.5;
@@ -1575,6 +1577,7 @@ export class RaceEngine {
     const aeroFactor =
       agent.team.baseAero * agent.team.baseChassis * frontAeroDmg * rearAeroDmg * floorAeroDmg;
     const wetCaution = 1 - this.trackWetness * 0.16;
+    const bankGripBoost = 1 + Math.abs(Math.sin(bankAngle)) * 0.62;
 
     const turnRadius = (5 * sampleDist) / Math.max(0.022, sampleCurvature);
     const baseLatAccel =
@@ -1584,6 +1587,7 @@ export class RaceEngine {
       tireMetrics.tempPenalty *
       aeroFactor *
       wetCaution *
+      bankGripBoost *
       suspDmg *
       (0.78 + 0.22 * frontAeroDmg);
     const denom = Math.max(
@@ -1593,7 +1597,7 @@ export class RaceEngine {
     // Balanced F1 driver pace spread (~0.91 midfield backmarker .. ~0.98 championship contender)
     const paceSkill = 0.91 + (agent.skill - 0.94) * 0.75;
     const vCorner = Math.sqrt(baseLatAccel / denom) * paceSkill;
-    return THREE.MathUtils.clamp(vCorner, 19, straightCapMs);
+    return THREE.MathUtils.clamp(vCorner, 13.2, straightCapMs);
   }
 
   private computeAiInputs(agent: RacerAgent, dt: number): PhysicsInputs {
@@ -1843,7 +1847,10 @@ export class RaceEngine {
       steerSampleB.racingLineOffset,
       lookFrac
     );
-    const maxSafeEdge = this.track.halfWidth - 1.5;
+    const maxSafeEdge = Math.max(
+      2.6,
+      Math.min(curSample.halfWidth, steerSampleA.halfWidth) - 1.5
+    );
     let desiredLane = THREE.MathUtils.clamp(blendedRacingLine, -maxSafeEdge, maxSafeEdge);
 
     // If heavily limping with damage, drift off the main racing line to yield safely
@@ -1912,7 +1919,11 @@ export class RaceEngine {
     if (aheadAgent && !sideBySide && !isLimpMode) {
       const otherSpeed = Math.max(0, aheadAgent.car.velocity.dot(curSample.tangent));
       const closingSpeed = speedMs - otherSpeed;
-      const canPassHere = aheadAgent.car.retired || curSample.curvature < 0.095;
+      const canPassHere =
+        aheadAgent.car.retired ||
+        (curSample.curvature < 0.095 &&
+          curSample.halfWidth >= 5.6 &&
+          steerSampleA.halfWidth >= 5.6);
       if (
         canPassHere &&
         (aheadAgent.car.retired || (closestAheadDist < 22 && closingSpeed > -1.5))
@@ -2010,10 +2021,20 @@ export class RaceEngine {
       (1 - slickStandingWater * 0.3) *
       Math.min(frontAeroDmg, suspDmg);
 
-    let targetSpeedMs = this.computeAiCornerLimitMs(agent, curSample.curvature, sampleDist);
+    let targetSpeedMs = this.computeAiCornerLimitMs(
+      agent,
+      curSample.curvature,
+      sampleDist,
+      curSample.bankAngle
+    );
     for (let k = 1; k <= 36; k++) {
       const sAhead = samples[(curIdx + k) % total];
-      const vLimitK = this.computeAiCornerLimitMs(agent, sAhead.curvature, sampleDist);
+      const vLimitK = this.computeAiCornerLimitMs(
+        agent,
+        sAhead.curvature,
+        sampleDist,
+        sAhead.bankAngle
+      );
       const distAhead = k * sampleDist;
       const vSafeEntry = Math.sqrt(vLimitK * vLimitK + 2 * brakeDecelCap * distAhead);
       if (vSafeEntry < targetSpeedMs) {
@@ -2253,7 +2274,7 @@ export class RaceEngine {
         pitProg < 0.36 &&
         Math.abs(curSample.pitOffset) > 1.5 &&
         Math.sign(playerLat) === Math.sign(curSample.pitOffset) &&
-        Math.abs(playerLat) > this.track.halfWidth - 1.5;
+        Math.abs(playerLat) > curSample.halfWidth - 1.5;
 
       if (this.pitRequested && steeredTowardPitApron) {
         this.pitGuidedStage = 'entry';
@@ -2635,7 +2656,7 @@ export class RaceEngine {
     const anchorSample = this.track.samples[Math.floor(this.track.samples.length * 0.965)];
     // Place podium on main grandstand side facing across start-finish straight
     const stageSide = -pitSide;
-    const stageOffset = Math.min(this.track.wallDist - 1.4, this.track.halfWidth + 1.5);
+    const stageOffset = Math.min(anchorSample.wallDist - 1.4, anchorSample.halfWidth + 1.5);
     const anchorPos = anchorSample.point
       .clone()
       .addScaledVector(anchorSample.right, stageSide * stageOffset);
@@ -2663,13 +2684,14 @@ export class RaceEngine {
       const off = parkOffsets[i];
       const carPos = anchorSample.point
         .clone()
-        .addScaledVector(anchorSample.right, stageSide * (this.track.halfWidth - 3.6 + off.lat * 0.15))
+        .addScaledVector(anchorSample.right, stageSide * (anchorSample.halfWidth - 3.6 + off.lat * 0.15))
         .addScaledVector(anchorSample.tangent, off.fwd);
       r.car.position.copy(carPos);
       r.car.velocity.set(0, 0, 0);
       r.car.heading = Math.atan2(faceDir.x, faceDir.z);
       r.rig.root.position.copy(r.car.position);
-      r.rig.root.rotation.y = r.car.heading;
+      r.rig.root.rotation.order = 'YXZ';
+      r.rig.root.rotation.set(r.car.roadPitch, r.car.heading, r.car.roadRoll, 'YXZ');
     }
   }
 
@@ -2729,40 +2751,42 @@ export class RaceEngine {
     this.racers.forEach((r) => {
       r.rig.helmetGroup.visible = r === activeAgent ? this.cameraMode !== 'cockpit' : true;
     });
+    const cosPitch = Math.cos(pCar.roadPitch);
+    const sinPitch = Math.sin(pCar.roadPitch);
     if (this.cameraMode === 'cockpit') {
-      _v1.set(-sinH, 0, -cosH); // fwd
+      _v1.set(-sinH * cosPitch, sinPitch, -cosH * cosPitch); // fwd pitched along track slope
       _camPos.copy(pCar.position).add(_v2.set(sinH * -0.02 + shakeX * 0.45, 0.71 + shakeY * 0.55, cosH * -0.02));
       _camTarget.copy(_camPos).addScaledVector(_v1, 22);
-      _camTarget.y -= 0.8;
+      _camTarget.y -= 0.78;
       this.currentCamFov = THREE.MathUtils.damp(this.currentCamFov, 73 + (speedKmh / 350) * 14, 8, dt);
       this.camera.position.copy(_camPos);
       this.camera.lookAt(_camTarget);
-      if (shakeRoll !== 0) this.camera.rotateZ(shakeRoll);
+      this.camera.rotateZ(pCar.roadRoll * 0.85 + shakeRoll);
     } else if (this.cameraMode === 'tcam') {
-      _v1.set(-sinH, 0, -cosH);
+      _v1.set(-sinH * cosPitch, sinPitch, -cosH * cosPitch);
       _camPos.copy(pCar.position).add(_v2.set(sinH * 0.42 + shakeX * 0.6, 1.24 + shakeY * 0.7, cosH * 0.42));
       _camTarget.copy(pCar.position).addScaledVector(_v1, 24);
       _camTarget.y += 0.4;
       this.currentCamFov = THREE.MathUtils.damp(this.currentCamFov, 69 + (speedKmh / 350) * 15, 8, dt);
       this.camera.position.copy(_camPos);
       this.camera.lookAt(_camTarget);
-      if (shakeRoll !== 0) this.camera.rotateZ(shakeRoll);
+      this.camera.rotateZ(pCar.roadRoll * 0.85 + shakeRoll);
     } else if (this.cameraMode === 'nose') {
-      _v1.set(-sinH, 0, -cosH);
+      _v1.set(-sinH * cosPitch, sinPitch, -cosH * cosPitch);
       _camPos.copy(pCar.position).add(_v2.set(-sinH * 1.9 + shakeX * 0.5, 0.44 + shakeY * 0.55, -cosH * 1.9));
       _camTarget.copy(pCar.position).addScaledVector(_v1, 28);
       _camTarget.y += 0.25;
       this.currentCamFov = THREE.MathUtils.damp(this.currentCamFov, 77 + (speedKmh / 350) * 14, 8, dt);
       this.camera.position.copy(_camPos);
       this.camera.lookAt(_camTarget);
-      if (shakeRoll !== 0) this.camera.rotateZ(shakeRoll);
+      this.camera.rotateZ(pCar.roadRoll * 0.85 + shakeRoll);
     } else if (this.cameraMode === 'broadcast') {
       if (Math.abs(pCar.lastSampleIdx - this.broadcastSampleIdx) > 48) {
         this.broadcastSampleIdx = pCar.lastSampleIdx;
         const sp = this.track.samples[(pCar.lastSampleIdx + 24) % this.track.samples.length];
         this.broadcastAnchor
           .copy(sp.point)
-          .addScaledVector(sp.right, this.track.halfWidth + 14)
+          .addScaledVector(sp.right, sp.halfWidth + 14)
           .add(_v2.set(0, 11, 0));
       }
       this.camera.position.lerp(this.broadcastAnchor, 1 - Math.exp(-4 * dt));
@@ -2770,7 +2794,7 @@ export class RaceEngine {
       this.camera.lookAt(pCar.position.x, pCar.position.y + 0.6, pCar.position.z);
     } else {
       // Chase Cam with velocity-vector blend, smooth damping, speed FOV widening, curb shake & corner banking
-      _v1.set(-sinH, 0, -cosH);
+      _v1.set(-sinH * cosPitch, sinPitch * 0.65, -cosH * cosPitch);
       const horizSpeedSq = pCar.velocity.x * pCar.velocity.x + pCar.velocity.z * pCar.velocity.z;
       if (horizSpeedSq > 144) {
         _v2.set(pCar.velocity.x, 0, pCar.velocity.z).normalize();
@@ -2804,7 +2828,12 @@ export class RaceEngine {
         6,
         dt
       );
-      this.currentCamRoll = THREE.MathUtils.damp(this.currentCamRoll, pCar.gForceLat * 0.017, 8, dt);
+      this.currentCamRoll = THREE.MathUtils.damp(
+        this.currentCamRoll,
+        pCar.gForceLat * 0.017 + pCar.roadRoll * 0.65,
+        8,
+        dt
+      );
 
       this.camera.position.set(
         this.smoothCamPos.x + shakeX,
@@ -3600,7 +3629,27 @@ export class RaceEngine {
 
               predPos.x += predVel.x * dt;
               predPos.z += predVel.z * dt;
-              predPos.y = THREE.MathUtils.damp(predPos.y, closest.sample.point.y, 16, dt);
+              predPos.y = THREE.MathUtils.damp(
+                predPos.y,
+                closest.sample.point.y + closest.lateralOffset * closest.sample.right.y,
+                16,
+                dt
+              );
+              const rFwdSlope =
+                -Math.sin(agent.car.heading) * closest.sample.tangent.x * closest.sample.tangent.y -
+                Math.cos(agent.car.heading) * closest.sample.tangent.z * closest.sample.tangent.y;
+              agent.car.roadPitch = THREE.MathUtils.damp(
+                agent.car.roadPitch,
+                THREE.MathUtils.clamp(rFwdSlope, -0.4, 0.4),
+                12,
+                dt
+              );
+              agent.car.roadRoll = THREE.MathUtils.damp(
+                agent.car.roadRoll,
+                THREE.MathUtils.clamp(closest.sample.bankAngle, -0.4, 0.4),
+                12,
+                dt
+              );
             } else if (age >= 0.45) {
               // Packet stalled: smoothly coast down rather than flying off-track
               const coast = Math.exp(-3.5 * dt);
@@ -3667,7 +3716,13 @@ export class RaceEngine {
         for (const agent of this.racers) {
           this.updateLapProgress(agent);
           agent.rig.root.position.copy(agent.car.position);
-          agent.rig.root.rotation.y = agent.car.heading;
+          agent.rig.root.rotation.order = 'YXZ';
+          agent.rig.root.rotation.set(
+            agent.car.roadPitch,
+            agent.car.heading,
+            agent.car.roadRoll,
+            'YXZ'
+          );
           agent.rig.setSteerAndSpin(
             agent.car.steerAngle,
             agent.car.wheelSpinAccum,

@@ -799,6 +799,11 @@ export default function PaddockHub({
                   <p className="text-xs text-slate-400 leading-relaxed pt-1">
                     {CIRCUITS[quickCircuit].description}
                   </p>
+                  {CIRCUITS[quickCircuit].signatureFeatures?.signatureTrait && (
+                    <div className="text-[11px] font-medium text-amber-300/90">
+                      Signature: {CIRCUITS[quickCircuit].signatureFeatures.signatureTrait}
+                    </div>
+                  )}
                 </div>
 
                 {/* Driver Identity, Race Setup & Livery */}
@@ -1059,6 +1064,11 @@ export default function PaddockHub({
                         <h2 className="font-display text-xl font-bold text-white mt-0.5">
                           {careerCircuit.name}
                         </h2>
+                        {careerCircuit.signatureFeatures?.signatureTrait && (
+                          <div className="text-[11px] font-medium text-amber-300/90 mt-0.5">
+                            {careerCircuit.signatureFeatures.signatureTrait}
+                          </div>
+                        )}
                       </div>
                       <div className="text-right">
                         <div className="text-xs text-slate-400">Team Budget</div>

@@ -1513,7 +1513,8 @@ export class FirestoreMultiplayerTransport {
   private computeAiCornerLimitMs(
     agent: HostAiAgent,
     sampleCurvature: number,
-    sampleDist: number
+    sampleDist: number,
+    bankAngle = 0
   ): number {
     const dmg = agent.car.damage;
     const fwAvg = (dmg.frontWingLeft + dmg.frontWingRight) * 0.5;
@@ -1537,6 +1538,7 @@ export class FirestoreMultiplayerTransport {
     const aeroFactor =
       agent.team.baseAero * agent.team.baseChassis * frontAeroDmg * rearAeroDmg * floorAeroDmg;
     const wetCaution = 1 - this.hostWetness * 0.16;
+    const bankGripBoost = 1 + Math.abs(Math.sin(bankAngle)) * 0.62;
 
     const turnRadius = (5 * sampleDist) / Math.max(0.022, sampleCurvature);
     const baseLatAccel =
@@ -1546,6 +1548,7 @@ export class FirestoreMultiplayerTransport {
       tireMetrics.tempPenalty *
       aeroFactor *
       wetCaution *
+      bankGripBoost *
       suspDmg *
       (0.78 + 0.22 * frontAeroDmg);
     const denom = Math.max(
@@ -1554,7 +1557,7 @@ export class FirestoreMultiplayerTransport {
     );
     const paceSkill = 0.91 + (agent.skill - 0.94) * 0.75;
     const vCorner = Math.sqrt(baseLatAccel / denom) * paceSkill;
-    return THREE.MathUtils.clamp(vCorner, 19, straightCapMs);
+    return THREE.MathUtils.clamp(vCorner, 13.2, straightCapMs);
   }
 
   private computeHostAiInputs(agent: HostAiAgent, dt: number): PhysicsInputs {
@@ -1630,7 +1633,10 @@ export class FirestoreMultiplayerTransport {
       steerSampleB.racingLineOffset,
       lookFrac
     );
-    const maxSafeEdge = spline.halfWidth - 1.5;
+    const maxSafeEdge = Math.max(
+      2.6,
+      Math.min(curSample.halfWidth, steerSampleA.halfWidth) - 1.5
+    );
     let desiredLane = THREE.MathUtils.clamp(blendedRacingLine, -maxSafeEdge, maxSafeEdge);
 
     if (isLimpMode) {
@@ -1689,7 +1695,10 @@ export class FirestoreMultiplayerTransport {
       );
       const closingSpeed = speedMs - otherSpeed;
       if (
-        (aheadRival.retired || curSample.curvature < 0.095) &&
+        (aheadRival.retired ||
+          (curSample.curvature < 0.095 &&
+            curSample.halfWidth >= 5.6 &&
+            steerSampleA.halfWidth >= 5.6)) &&
         (aheadRival.retired || (closestAheadDist < 22 && closingSpeed > -1.5))
       ) {
         const rightCand = THREE.MathUtils.clamp(aheadLat + 3.15, -maxSafeEdge, maxSafeEdge);
@@ -1736,10 +1745,20 @@ export class FirestoreMultiplayerTransport {
       (1 - slickStandingWater * 0.3) *
       Math.min(frontAeroDmg, suspDmg);
 
-    let targetSpeedMs = this.computeAiCornerLimitMs(agent, curSample.curvature, sampleDist);
+    let targetSpeedMs = this.computeAiCornerLimitMs(
+      agent,
+      curSample.curvature,
+      sampleDist,
+      curSample.bankAngle
+    );
     for (let k = 1; k <= 36; k++) {
       const sAhead = samples[(curIdx + k) % total];
-      const vLimitK = this.computeAiCornerLimitMs(agent, sAhead.curvature, sampleDist);
+      const vLimitK = this.computeAiCornerLimitMs(
+        agent,
+        sAhead.curvature,
+        sampleDist,
+        sAhead.bankAngle
+      );
       const distAhead = k * sampleDist;
       const vSafeEntry = Math.sqrt(vLimitK * vLimitK + 2 * brakeDecelCap * distAhead);
       if (vSafeEntry < targetSpeedMs) targetSpeedMs = vSafeEntry;

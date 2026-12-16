@@ -92,6 +92,17 @@ export interface CircuitPoint {
   banking?: number;
 }
 
+export interface CircuitSignatureFeatures {
+  signatureTrait?: string;
+  curbColors?: string[];
+  tunnelRange?: { startT: number; endT: number };
+  castleBottleneckRange?: { startT: number; endT: number };
+  bridgeArchRanges?: Array<{ startT: number; endT: number; color?: string }>;
+  monzaHistoricBanking?: boolean;
+  miamiInnerMarina?: boolean;
+  runoffAccentPattern?: 'austin_stars' | 'silverstone_union' | 'miami_teal';
+}
+
 export interface CircuitDefinition {
   id: CircuitId;
   name: string;
@@ -110,6 +121,7 @@ export interface CircuitDefinition {
   drsZones: Array<{ startT: number; endT: number }>;
   pitLaneRange: { entryT: number; boxT: number; exitT: number; side: 1 | -1 };
   curbRanges: Array<{ startT: number; endT: number; side: 'left' | 'right' | 'both' }>;
+  signatureFeatures?: CircuitSignatureFeatures;
   targetLapTimeSec: number;
 }
 

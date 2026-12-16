@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import { CircuitDefinition } from '../types/game';
 import { TEAMS } from '../data/teamsAndCircuits';
 import { TextureBundle } from './textures';
@@ -64,6 +65,7 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
   const group = new THREE.Group();
   const geometries: THREE.BufferGeometry[] = [];
   const materials: THREE.Material[] = [];
+  const extraTextures: THREE.Texture[] = [];
 
   const trackGeo = <T extends THREE.BufferGeometry>(g: T): T => {
     geometries.push(g);
@@ -125,17 +127,15 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
       const r1 = offsetRightFn(s1);
 
       const contiguous = prevIdx === i - 1;
-      const p0L = contiguous ? prevP1L.clone() : s0.point.clone().addScaledVector(s0.right, l0);
-      const p0R = contiguous ? prevP1R.clone() : s0.point.clone().addScaledVector(s0.right, r0);
-      if (!contiguous) {
-        p0L.y += yOffset;
-        p0R.y += yOffset;
-      }
+      const p0L = contiguous
+        ? prevP1L.clone()
+        : s0.point.clone().addScaledVector(s0.right, l0).addScaledVector(s0.normal, yOffset);
+      const p0R = contiguous
+        ? prevP1R.clone()
+        : s0.point.clone().addScaledVector(s0.right, r0).addScaledVector(s0.normal, yOffset);
 
-      const p1L = s1.point.clone().addScaledVector(s1.right, l1);
-      const p1R = s1.point.clone().addScaledVector(s1.right, r1);
-      p1L.y += yOffset;
-      p1R.y += yOffset;
+      const p1L = s1.point.clone().addScaledVector(s1.right, l1).addScaledVector(s1.normal, yOffset);
+      const p1R = s1.point.clone().addScaledVector(s1.right, r1).addScaledVector(s1.normal, yOffset);
 
       // Prevent inner-edge vertices on sharp hairpins from crossing backward & flipping triangles
       const minFwd = 0.05;
@@ -197,7 +197,7 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
     })
   );
   const roadMesh = new THREE.Mesh(
-    buildRibbon(() => -halfWidth, () => halfWidth, 0.02, 0.08),
+    buildRibbon((s) => -s.halfWidth, (s) => s.halfWidth, 0.02, 0.08),
     asphaltMaterial
   );
   roadMesh.receiveShadow = true;
@@ -212,11 +212,11 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
       side: THREE.DoubleSide,
     })
   );
-  const deckGeo = buildRibbon(() => -halfWidth - 0.6, () => halfWidth + 0.6, -0.46, 0.05);
+  const deckGeo = buildRibbon((s) => -s.halfWidth - 0.6, (s) => s.halfWidth + 0.6, -0.46, 0.05);
   const deckMesh = new THREE.Mesh(deckGeo, deckMat);
   group.add(deckMesh);
 
-  // 3. Runoff / Gravel Shoulders (kept tight on street circuits so hairpins never clip adjacent roads)
+  // 3. Runoff / Gravel Shoulders (kept tight on street circuits & bottlenecks)
   const shoulderWidth = circuit.barrierStyle === 'street_wall' ? 1.85 : 4.2;
   const shoulderColor =
     circuit.barrierStyle === 'airfield_runoff'
@@ -234,8 +234,8 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
   );
   const leftShoulder = new THREE.Mesh(
     buildRibbon(
-      () => -halfWidth - shoulderWidth,
-      () => -halfWidth - 0.02,
+      (s) => -s.halfWidth - shoulderWidth,
+      (s) => -s.halfWidth - 0.02,
       -0.025,
       0.08,
       (s) => !(s.inPitZone && s.pitOffset < -0.9)
@@ -245,8 +245,8 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
   leftShoulder.receiveShadow = true;
   const rightShoulder = new THREE.Mesh(
     buildRibbon(
-      () => halfWidth + 0.02,
-      () => halfWidth + shoulderWidth,
+      (s) => s.halfWidth + 0.02,
+      (s) => s.halfWidth + shoulderWidth,
       -0.025,
       0.08,
       (s) => !(s.inPitZone && s.pitOffset > 0.9)
@@ -256,10 +256,31 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
   rightShoulder.receiveShadow = true;
   group.add(leftShoulder, rightShoulder);
 
-  // 4. FIA Red/White Apex & Exit Curbs
+  // 4. FIA Country-Themed / Signature Apex & Exit Curbs
+  const sig = circuit.signatureFeatures;
+  let curbMap: THREE.Texture = textures.curb;
+  if (sig?.curbColors && sig.curbColors.length >= 2) {
+    const cCanvas = document.createElement('canvas');
+    cCanvas.width = 128;
+    cCanvas.height = 256;
+    const cCtx = cCanvas.getContext('2d')!;
+    const bandCount = sig.curbColors.length * 2;
+    const bandH = cCanvas.height / bandCount;
+    for (let b = 0; b < bandCount; b++) {
+      cCtx.fillStyle = sig.curbColors[b % sig.curbColors.length];
+      cCtx.fillRect(0, b * bandH, 128, bandH + 1);
+    }
+    const cTex = new THREE.CanvasTexture(cCanvas);
+    cTex.wrapS = THREE.ClampToEdgeWrapping;
+    cTex.wrapT = THREE.RepeatWrapping;
+    cTex.colorSpace = THREE.SRGBColorSpace;
+    extraTextures.push(cTex);
+    curbMap = cTex;
+  }
+
   const curbMat = trackMat(
     new THREE.MeshStandardMaterial({
-      map: textures.curb,
+      map: curbMap,
       roughness: 0.65,
       metalness: 0.05,
       side: THREE.DoubleSide,
@@ -270,8 +291,8 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
   );
   const leftCurbMesh = new THREE.Mesh(
     buildRibbon(
-      () => -halfWidth - 1.38,
-      () => -halfWidth + 0.42,
+      (s) => -s.halfWidth - 1.38,
+      (s) => -s.halfWidth + 0.42,
       0.062,
       0.38,
       (s) => s.hasLeftCurb
@@ -280,8 +301,8 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
   );
   const rightCurbMesh = new THREE.Mesh(
     buildRibbon(
-      () => halfWidth - 0.42,
-      () => halfWidth + 1.38,
+      (s) => s.halfWidth - 0.42,
+      (s) => s.halfWidth + 1.38,
       0.062,
       0.38,
       (s) => s.hasRightCurb
@@ -291,6 +312,96 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
   leftCurbMesh.receiveShadow = true;
   rightCurbMesh.receiveShadow = true;
   group.add(leftCurbMesh, rightCurbMesh);
+
+  // 4b. Signature Colored Runoff Apron Accents (Silverstone Union, Austin Stars, Miami Teal)
+  if (sig?.runoffAccentPattern === 'silverstone_union') {
+    const ukBlueMat = trackMat(
+      new THREE.MeshStandardMaterial({
+        color: 0x1d4ed8,
+        roughness: 0.85,
+        side: THREE.DoubleSide,
+        polygonOffset: true,
+        polygonOffsetFactor: -1,
+        polygonOffsetUnits: -1,
+      })
+    );
+    const ukRedMat = trackMat(
+      new THREE.MeshStandardMaterial({
+        color: 0xdc2626,
+        roughness: 0.85,
+        side: THREE.DoubleSide,
+        polygonOffset: true,
+        polygonOffsetFactor: -1,
+        polygonOffsetUnits: -1,
+      })
+    );
+    const ukFilter = (s: TrackSample) => s.curvature > 0.042 && !s.inPitZone;
+    group.add(
+      new THREE.Mesh(
+        buildRibbon((s) => -s.halfWidth - 3.6, (s) => -s.halfWidth - 1.75, 0.004, 0.05, ukFilter),
+        ukBlueMat
+      ),
+      new THREE.Mesh(
+        buildRibbon((s) => s.halfWidth + 1.75, (s) => s.halfWidth + 3.6, 0.004, 0.05, ukFilter),
+        ukRedMat
+      )
+    );
+  } else if (sig?.runoffAccentPattern === 'austin_stars') {
+    const cotaRedMat = trackMat(
+      new THREE.MeshStandardMaterial({
+        color: 0xdc2626,
+        roughness: 0.82,
+        side: THREE.DoubleSide,
+        polygonOffset: true,
+        polygonOffsetFactor: -1,
+        polygonOffsetUnits: -1,
+      })
+    );
+    const cotaBlueMat = trackMat(
+      new THREE.MeshStandardMaterial({
+        color: 0x1d4ed8,
+        roughness: 0.82,
+        side: THREE.DoubleSide,
+        polygonOffset: true,
+        polygonOffsetFactor: -1,
+        polygonOffsetUnits: -1,
+      })
+    );
+    const cotaFilter = (s: TrackSample) =>
+      (isTInWrappedRange(s.t, 0.05, 0.16) || isTInWrappedRange(s.t, 0.78, 0.92)) && !s.inPitZone;
+    group.add(
+      new THREE.Mesh(
+        buildRibbon((s) => -s.halfWidth - 3.9, (s) => -s.halfWidth - 2.1, 0.004, 0.05, cotaFilter),
+        cotaRedMat
+      ),
+      new THREE.Mesh(
+        buildRibbon((s) => s.halfWidth + 2.1, (s) => s.halfWidth + 3.9, 0.004, 0.05, cotaFilter),
+        cotaBlueMat
+      )
+    );
+  } else if (sig?.runoffAccentPattern === 'miami_teal') {
+    const miamiTealMat = trackMat(
+      new THREE.MeshStandardMaterial({
+        color: 0x06b6d4,
+        roughness: 0.82,
+        side: THREE.DoubleSide,
+        polygonOffset: true,
+        polygonOffsetFactor: -1,
+        polygonOffsetUnits: -1,
+      })
+    );
+    const miamiFilter = (s: TrackSample) => isTInWrappedRange(s.t, 0.2, 0.72) && !s.inPitZone;
+    group.add(
+      new THREE.Mesh(
+        buildRibbon((s) => -s.halfWidth - 3.6, (s) => -s.halfWidth - 1.5, 0.004, 0.05, miamiFilter),
+        miamiTealMat
+      ),
+      new THREE.Mesh(
+        buildRibbon((s) => s.halfWidth + 1.5, (s) => s.halfWidth + 3.6, 0.004, 0.05, miamiFilter),
+        miamiTealMat
+      )
+    );
+  }
 
   // 5. Pit Lane Bypass Asphalt + Solid Deck
   const pitAsphaltMat = trackMat(asphaltMaterial.clone());
@@ -370,7 +481,7 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
     const sIdx = (pitEntrySampleIndex + offset) % sampleCount;
     const sp = samples[sIdx];
     if (!sp.inPitZone) break;
-    if (Math.abs(sp.pitOffset) >= halfWidth + 4.2) {
+    if (Math.abs(sp.pitOffset) >= sp.halfWidth + 4.2) {
       pitSeparatedSamples.push(sp);
     }
   }
@@ -393,7 +504,7 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
 
     // Side glowing bollards (verify each bollard stays strictly outside main road edge)
     [-3.6, 3.6].forEach((sideX) => {
-      if (Math.abs(sp.pitOffset + sideX) < halfWidth + 0.55) return;
+      if (Math.abs(sp.pitOffset + sideX) < sp.halfWidth + 0.55) return;
       const bollard = new THREE.Mesh(
         trackGeo(new THREE.CylinderGeometry(0.18, 0.22, 1.9, 10)),
         chevMat
@@ -410,7 +521,7 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
       arch.rotation.y = yaw;
 
       [-3.7, 3.7].forEach((px) => {
-        if (Math.abs(sp.pitOffset + px) < halfWidth + 0.55) return;
+        if (Math.abs(sp.pitOffset + px) < sp.halfWidth + 0.55) return;
         const leg = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.45, 4.6, 0.45)), archSteelMat);
         leg.position.set(px, 2.3, 0);
         arch.add(leg);
@@ -659,14 +770,22 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
       cTmp.copy(cGreen);
     }
 
-    const l0 = s0.point.clone().addScaledVector(s0.right, s0.racingLineOffset - 0.5);
-    const r0 = s0.point.clone().addScaledVector(s0.right, s0.racingLineOffset + 0.5);
-    const l1 = s1.point.clone().addScaledVector(s1.right, s1.racingLineOffset - 0.5);
-    const r1 = s1.point.clone().addScaledVector(s1.right, s1.racingLineOffset + 0.5);
-    l0.y += 0.05;
-    r0.y += 0.05;
-    l1.y += 0.05;
-    r1.y += 0.05;
+    const l0 = s0.point
+      .clone()
+      .addScaledVector(s0.right, s0.racingLineOffset - 0.5)
+      .addScaledVector(s0.normal, 0.05);
+    const r0 = s0.point
+      .clone()
+      .addScaledVector(s0.right, s0.racingLineOffset + 0.5)
+      .addScaledVector(s0.normal, 0.05);
+    const l1 = s1.point
+      .clone()
+      .addScaledVector(s1.right, s1.racingLineOffset - 0.5)
+      .addScaledVector(s1.normal, 0.05);
+    const r1 = s1.point
+      .clone()
+      .addScaledVector(s1.right, s1.racingLineOffset + 0.5)
+      .addScaledVector(s1.normal, 0.05);
 
     const base = i * 4;
     rlPositions.push(l0.x, l0.y, l0.z, r0.x, r0.y, r0.z, l1.x, l1.y, l1.z, r1.x, r1.y, r1.z);
@@ -690,8 +809,8 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
   racingLineMesh.renderOrder = 2;
   group.add(racingLineMesh);
 
-  // 8. Continuous Perimeter Barriers (Armco / Street Walls)
-  const buildBarrierWall = (side: -1 | 1, height: number, distFromCenter: number) => {
+  // 8. Continuous Perimeter Barriers (Armco / Street Walls aligned to per-sample wallDist & banking)
+  const buildBarrierWall = (side: -1 | 1, height: number) => {
     const positions: number[] = [];
     const indices: number[] = [];
     const colors: number[] = [];
@@ -714,8 +833,8 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
 
       const p0 = prevP1
         ? prevP1.clone()
-        : s0.point.clone().addScaledVector(s0.right, side * (distFromCenter + pitExtra0));
-      const p1 = s1.point.clone().addScaledVector(s1.right, side * (distFromCenter + pitExtra1));
+        : s0.point.clone().addScaledVector(s0.right, side * (s0.wallDist + pitExtra0));
+      const p1 = s1.point.clone().addScaledVector(s1.right, side * (s1.wallDist + pitExtra1));
 
       // Prevent inner barrier vertices on tight hairpins from crossing backward
       const fwd = (p1.x - p0.x) * s0.tangent.x + (p1.z - p0.z) * s0.tangent.z;
@@ -726,12 +845,17 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
       }
       prevP1 = p1;
 
+      const p0B = p0.clone().addScaledVector(s0.normal, -0.14);
+      const p0T = p0.clone().addScaledVector(s0.normal, height);
+      const p1B = p1.clone().addScaledVector(s1.normal, -0.14);
+      const p1T = p1.clone().addScaledVector(s1.normal, height);
+
       const col = Math.floor(i / 6) % 2 === 0 ? cWall1 : cWall2;
       positions.push(
-        p0.x, p0.y - 0.1, p0.z,
-        p0.x, p0.y + height, p0.z,
-        p1.x, p1.y - 0.1, p1.z,
-        p1.x, p1.y + height, p1.z
+        p0B.x, p0B.y, p0B.z,
+        p0T.x, p0T.y, p0T.z,
+        p1B.x, p1B.y, p1B.z,
+        p1T.x, p1T.y, p1T.z
       );
       for (let k = 0; k < 4; k++) colors.push(col.r, col.g, col.b);
       indices.push(v, v + 1, v + 2, v + 1, v + 3, v + 2);
@@ -755,8 +879,8 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
     })
   );
   const wallHeight = circuit.barrierStyle === 'street_wall' ? 1.45 : 1.08;
-  const leftWall = new THREE.Mesh(buildBarrierWall(-1, wallHeight, wallDist), wallMat);
-  const rightWall = new THREE.Mesh(buildBarrierWall(1, wallHeight, wallDist), wallMat);
+  const leftWall = new THREE.Mesh(buildBarrierWall(-1, wallHeight), wallMat);
+  const rightWall = new THREE.Mesh(buildBarrierWall(1, wallHeight), wallMat);
   group.add(leftWall, rightWall);
 
   // Realistic Top Steel Guardrail + FIA Catchfence Stanchions & Mesh
@@ -773,18 +897,18 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
       const pitExtra0 = getPitBarrierExtra(s0, side);
       const pitExtra1 = getPitBarrierExtra(s1, side);
 
-      const d0 = side * (wallDist + pitExtra0);
-      const d1 = side * (wallDist + pitExtra1);
-      const p0Inner = s0.point.clone().addScaledVector(s0.right, d0);
-      const p0Outer = s0.point.clone().addScaledVector(s0.right, d0 + side * 0.38);
-      const p1Inner = s1.point.clone().addScaledVector(s1.right, d1);
-      const p1Outer = s1.point.clone().addScaledVector(s1.right, d1 + side * 0.38);
+      const d0 = side * (s0.wallDist + pitExtra0);
+      const d1 = side * (s1.wallDist + pitExtra1);
+      const p0Inner = s0.point.clone().addScaledVector(s0.right, d0).addScaledVector(s0.normal, wallHeight);
+      const p0Outer = s0.point.clone().addScaledVector(s0.right, d0 + side * 0.38).addScaledVector(s0.normal, wallHeight);
+      const p1Inner = s1.point.clone().addScaledVector(s1.right, d1).addScaledVector(s1.normal, wallHeight);
+      const p1Outer = s1.point.clone().addScaledVector(s1.right, d1 + side * 0.38).addScaledVector(s1.normal, wallHeight);
 
       positions.push(
-        p0Inner.x, p0Inner.y + wallHeight, p0Inner.z,
-        p0Outer.x, p0Outer.y + wallHeight, p0Outer.z,
-        p1Inner.x, p1Inner.y + wallHeight, p1Inner.z,
-        p1Outer.x, p1Outer.y + wallHeight, p1Outer.z
+        p0Inner.x, p0Inner.y, p0Inner.z,
+        p0Outer.x, p0Outer.y, p0Outer.z,
+        p1Inner.x, p1Inner.y, p1Inner.z,
+        p1Outer.x, p1Outer.y, p1Outer.z
       );
       indices.push(v, v + 1, v + 2, v + 1, v + 3, v + 2);
       v += 4;
@@ -800,7 +924,13 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
     new THREE.Mesh(buildTopCapRibbon(1), railMat)
   );
 
-  // Catchfence Stanchion Posts + Translucent Wire Fence Band (on Street Circuits & Pit/Main Straight)
+  // Catchfence Stanchion Posts + Translucent Wire Fence Band (skip inside covered tunnel/castle walls)
+  const inSignatureCorridor = (tVal: number) =>
+    (sig?.tunnelRange ? isTInWrappedRange(tVal, sig.tunnelRange.startT, sig.tunnelRange.endT) : false) ||
+    (sig?.castleBottleneckRange
+      ? isTInWrappedRange(tVal, sig.castleBottleneckRange.startT, sig.castleBottleneckRange.endT)
+      : false);
+
   const postStep = circuit.barrierStyle === 'street_wall' ? 4 : 8;
   const maxPosts = Math.ceil((sampleCount / postStep) * 2) + 8;
   const postGeo = trackGeo(new THREE.BoxGeometry(0.14, 2.75, 0.14));
@@ -813,13 +943,14 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
 
   for (let i = 0; i < sampleCount; i += postStep) {
     const sp = samples[i];
+    if (inSignatureCorridor(sp.t)) continue;
     const yaw = Math.atan2(-sp.tangent.x, -sp.tangent.z);
     for (const side of [-1, 1] as const) {
       if (postIdx >= maxPosts) break;
       const pitExtra = getPitBarrierExtra(sp, side);
       const pPos = sp.point
         .clone()
-        .addScaledVector(sp.right, side * (wallDist + pitExtra + 0.18));
+        .addScaledVector(sp.right, side * (sp.wallDist + pitExtra + 0.18));
       postDummy.position.set(pPos.x, pPos.y + wallHeight + 1.25, pPos.z);
       postDummy.rotation.set(0, yaw, 0);
       postDummy.updateMatrix();
@@ -836,6 +967,7 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
   for (const side of [-1, 1] as const) {
     for (let i = 0; i < sampleCount; i++) {
       const s0 = samples[i];
+      if (inSignatureCorridor(s0.t)) continue;
       const s1 = samples[(i + 1) % sampleCount];
       const includeWire =
         circuit.barrierStyle === 'street_wall' ||
@@ -848,10 +980,10 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
       const pitExtra1 = getPitBarrierExtra(s1, side);
       const p0 = s0.point
         .clone()
-        .addScaledVector(s0.right, side * (wallDist + pitExtra0 + 0.18));
+        .addScaledVector(s0.right, side * (s0.wallDist + pitExtra0 + 0.18));
       const p1 = s1.point
         .clone()
-        .addScaledVector(s1.right, side * (wallDist + pitExtra1 + 0.18));
+        .addScaledVector(s1.right, side * (s1.wallDist + pitExtra1 + 0.18));
       wirePositions.push(
         p0.x, p0.y + wallHeight + 0.05, p0.z,
         p0.x, p0.y + wallHeight + 2.45, p0.z,
@@ -950,7 +1082,7 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
     const idx = Math.floor(zone.startT * sampleCount) % sampleCount;
     const sp = samples[idx];
     const post = new THREE.Mesh(signPostGeo, gantrySteelMat);
-    const boardPos = sp.point.clone().addScaledVector(sp.right, halfWidth + 2.5);
+    const boardPos = sp.point.clone().addScaledVector(sp.right, sp.halfWidth + 2.5);
     post.position.set(boardPos.x, boardPos.y + 1.1, boardPos.z);
     group.add(post);
 
@@ -965,7 +1097,6 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
 
   // 11. Multi-Grandstand Architecture + Instanced Spectators
   const isNearTrack = (x: number, z: number, minDist: number, minPitDist?: number) => {
-    const minDistSq = minDist * minDist;
     const pitClear = minPitDist ?? Math.max(8.0, minDist - halfWidth + 4.8);
     const minPitSq = pitClear * pitClear;
     for (let i = 0; i < sampleCount; i++) {
@@ -973,7 +1104,8 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
       const p = s.point;
       const dx = p.x - x;
       const dz = p.z - z;
-      if (dx * dx + dz * dz < minDistSq) return true;
+      const localMin = Math.max(3.0, minDist + (s.halfWidth - halfWidth));
+      if (dx * dx + dz * dz < localMin * localMin) return true;
       if (s.inPitZone && Math.abs(s.pitOffset) > 0.45) {
         const px = p.x + s.right.x * s.pitOffset;
         const pz = p.z + s.right.z * s.pitOffset;
@@ -1019,13 +1151,13 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
   ];
 
   const pitSide = circuit.pitLaneRange.side;
-  const boardLateralDist = Math.max(halfWidth + 2.35, wallDist + 0.55);
 
   pitBoardSpecs.forEach((spec) => {
     const sIdx = (pitEntrySampleIndex - spec.offsetBack + sampleCount * 2) % sampleCount;
     const sp = samples[sIdx];
-    const bPos = sp.point.clone().addScaledVector(sp.right, pitSide * boardLateralDist);
-    if (isNearTrack(bPos.x, bPos.z, halfWidth + 1.55)) return;
+    const localBoardLat = Math.max(sp.halfWidth + 2.35, sp.wallDist + 0.55);
+    const bPos = sp.point.clone().addScaledVector(sp.right, pitSide * localBoardLat);
+    if (isNearTrack(bPos.x, bPos.z, sp.halfWidth + 1.55)) return;
 
     const yaw = Math.atan2(-sp.tangent.x, -sp.tangent.z);
     const post = new THREE.Mesh(
@@ -1182,13 +1314,14 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
         const bIdx = (corner.entryIdx - backSamples + sampleCount * 2) % sampleCount;
         const sp = samples[bIdx];
         const pitExtra = getPitBarrierExtra(sp, outsideSide);
-        const lat = outsideSide * (wallDist + pitExtra + 1.05);
+        const lat = outsideSide * (sp.wallDist + pitExtra + 1.05);
         const pos = sp.point.clone().addScaledVector(sp.right, lat);
 
         if (sp.inPitZone && Math.sign(sp.pitOffset) === outsideSide && Math.abs(sp.pitOffset) > 0.5) {
           return;
         }
-        if (isNearTrack(pos.x, pos.z, halfWidth + 1.4, 7.0)) return;
+        if (inSignatureCorridor(sp.t)) return;
+        if (isNearTrack(pos.x, pos.z, sp.halfWidth + 1.4, 7.0)) return;
 
         const yaw = Math.atan2(-sp.tangent.x, -sp.tangent.z);
         pushPostMatrix(pos.x, pos.y, pos.z, yaw, -0.75, 2.35);
@@ -1213,14 +1346,15 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
       for (let off = startOff; off <= endOff; off += chevStep) {
         const cIdx = (corner.entryIdx + off + sampleCount * 2) % sampleCount;
         const sp = samples[cIdx];
+        if (inSignatureCorridor(sp.t)) continue;
         if (sp.inPitZone && Math.sign(sp.pitOffset) === outsideSide && Math.abs(sp.pitOffset) > 0.5) {
           continue;
         }
         const pitExtra = getPitBarrierExtra(sp, outsideSide);
         const pos = sp.point
           .clone()
-          .addScaledVector(sp.right, outsideSide * (wallDist + pitExtra + 0.45));
-        if (isNearTrack(pos.x, pos.z, halfWidth + 1.1, 6.2)) continue;
+          .addScaledVector(sp.right, outsideSide * (sp.wallDist + pitExtra + 0.45));
+        if (isNearTrack(pos.x, pos.z, sp.halfWidth + 1.1, 6.2)) continue;
 
         const yaw = Math.atan2(-sp.tangent.x, -sp.tangent.z);
         const chevYaw = yaw - outsideSide * 0.95;
@@ -1344,10 +1478,10 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
     length: number,
     tiers: number
   ): { pos: THREE.Vector3; yaw: number } | null => {
-    // Never place a straight grandstand across the tight inside apex of a corner
-    if (sp.signedCurvature * side > 0.028) return null;
+    // Never place a straight grandstand across the tight inside apex of a corner or tunnel/castle corridor
+    if (inSignatureCorridor(sp.t) || sp.signedCurvature * side > 0.028) return null;
 
-    const dist = wallDist + 5.2;
+    const dist = sp.wallDist + 5.2;
     const pos = sp.point.clone().addScaledVector(sp.right, side * dist);
     const yaw = Math.atan2(-sp.tangent.x, -sp.tangent.z);
 
@@ -1489,7 +1623,6 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
   };
 
   // 12. Instanced Trackside Scenery (City Towers / Pine Trees with strict bounding-radius clearance)
-  const extraTextures: THREE.Texture[] = [];
   if (circuit.barrierStyle === 'street_wall') {
     let nightFacadeTex: THREE.CanvasTexture | null = null;
     if (circuit.isNightRace) {
@@ -1531,7 +1664,7 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
           })
         : new THREE.MeshStandardMaterial({ color: 0xd1d5db, roughness: 0.72, metalness: 0.12 })
     );
-    const count = 90;
+    const count = 75;
     const buildings = new THREE.InstancedMesh(buildingGeo, buildingMat, count);
     const dummy = new THREE.Object3D();
     const bColor = new THREE.Color();
@@ -1540,16 +1673,17 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
     while (placed < count && attempts < 1800) {
       attempts++;
       const s = samples[Math.floor(Math.random() * sampleCount)];
+      if (inSignatureCorridor(s.t)) continue;
       const side = Math.random() > 0.5 ? 1 : -1;
       const w = 10 + Math.random() * 14;
       const h = 14 + Math.random() * 34;
       const d = 10 + Math.random() * 14;
       const halfDiag = 0.5 * Math.hypot(w, d);
 
-      const dist = wallDist + halfDiag + 10 + Math.random() * 55;
+      const dist = s.wallDist + halfDiag + 10 + Math.random() * 55;
       const px = s.point.x + s.right.x * side * dist;
       const pz = s.point.z + s.right.z * side * dist;
-      if (isNearTrack(px, pz, wallDist + halfDiag + 5.5)) continue;
+      if (isNearTrack(px, pz, wallDist + halfDiag + 6.5)) continue;
 
       dummy.position.set(px, h * 0.5 - 0.6, pz);
       dummy.rotation.set(0, Math.random() * Math.PI, 0);
@@ -1587,11 +1721,12 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
 
       for (let i = 0; i < sampleCount; i += 24) {
         const sp = samples[i];
+        if (inSignatureCorridor(sp.t)) continue;
         const yaw = Math.atan2(-sp.tangent.x, -sp.tangent.z);
         const side: -1 | 1 = i % 48 === 0 ? 1 : -1;
         const pitExtra = getPitBarrierExtra(sp, side);
-        const fPos = sp.point.clone().addScaledVector(sp.right, side * (wallDist + pitExtra + 2.8));
-        if (isNearTrack(fPos.x, fPos.z, wallDist + 1.2)) continue;
+        const fPos = sp.point.clone().addScaledVector(sp.right, side * (sp.wallDist + pitExtra + 2.8));
+        if (isNearTrack(fPos.x, fPos.z, sp.wallDist + 1.2)) continue;
 
         fDummy.position.set(fPos.x, fPos.y + 5.75, fPos.z);
         fDummy.rotation.set(0, yaw, 0);
@@ -1664,34 +1799,378 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
         if (overY - sj.point.y < 2.2) continue;
         const dx = sj.point.x - px;
         const dz = sj.point.z - pz;
-        if (dx * dx + dz * dz < (wallDist + 1.5) * (wallDist + 1.5)) return true;
+        const clr = sj.wallDist + 1.5;
+        if (dx * dx + dz * dz < clr * clr) return true;
       }
       return false;
     };
+    const pierGeos: THREE.BufferGeometry[] = [];
     for (let i = 0; i < sampleCount; i += 6) {
       const sp = samples[i];
       if (sp.point.y < 4.5) continue;
       const pierH = sp.point.y + 0.2;
       const yaw = Math.atan2(-sp.tangent.x, -sp.tangent.z);
       for (const side of [-1, 1] as const) {
-        const pPos = sp.point.clone().addScaledVector(sp.right, side * (halfWidth + 1.1));
+        const pPos = sp.point.clone().addScaledVector(sp.right, side * (sp.halfWidth + 1.1));
         if (isNearLowTrack(pPos.x, pPos.z, sp.point.y)) continue;
-        const pier = new THREE.Mesh(
-          trackGeo(new THREE.CylinderGeometry(0.65, 0.85, pierH, 8)),
-          pierMat
-        );
-        pier.position.set(pPos.x, -0.65 + pierH * 0.5, pPos.z);
-        group.add(pier);
+        const pg = new THREE.BoxGeometry(1.3, pierH, 1.3);
+        pg.rotateY(yaw);
+        pg.translate(pPos.x, -0.65 + pierH * 0.5, pPos.z);
+        pierGeos.push(pg);
       }
       if (!isNearLowTrack(sp.point.x, sp.point.z, sp.point.y)) {
-        const beam = new THREE.Mesh(
-          trackGeo(new THREE.BoxGeometry(circuit.trackWidth + 2.4, 0.55, 1.0)),
-          pierMat
-        );
-        beam.position.set(sp.point.x, sp.point.y - 0.72, sp.point.z);
-        beam.rotation.y = yaw;
-        group.add(beam);
+        const bg = new THREE.BoxGeometry(sp.halfWidth * 2 + 2.4, 0.55, 1.0);
+        bg.rotateY(yaw);
+        bg.translate(sp.point.x, sp.point.y - 0.72, sp.point.z);
+        pierGeos.push(bg);
       }
+    }
+    if (pierGeos.length > 0) {
+      const mergedPiers = trackGeo(mergeGeometries(pierGeos, false));
+      pierGeos.forEach((g) => g.dispose());
+      group.add(new THREE.Mesh(mergedPiers, pierMat));
+    }
+  }
+
+  // 13b. CIRCUIT SIGNATURE TRACK STRUCTURES (Monaco Tunnel, Baku Castle Bottleneck, Truss Bridges, Monza Oval, Miami Marina)
+  const makeMergedBoxes = (
+    boxes: THREE.BufferGeometry[],
+    mat: THREE.Material,
+    castShadow = false
+  ) => {
+    if (boxes.length === 0) return null;
+    const merged = trackGeo(mergeGeometries(boxes, false));
+    boxes.forEach((g) => g.dispose());
+    const mesh = new THREE.Mesh(merged, mat);
+    mesh.castShadow = castShadow;
+    group.add(mesh);
+    return mesh;
+  };
+
+  // A) Monaco Harbour Tunnel (curved enclosed roof + cliff wall + open harbor colonnade + ceiling light strips)
+  if (sig?.tunnelRange) {
+    const tStart = sig.tunnelRange.startT;
+    const tEnd = sig.tunnelRange.endT;
+    const wallPos: number[] = [];
+    const wallIdx: number[] = [];
+    const roofPos: number[] = [];
+    const roofIdx: number[] = [];
+    let wVert = 0;
+    let rVert = 0;
+    const roofH = 6.2;
+    const pillarGeos: THREE.BufferGeometry[] = [];
+    const lightTransforms: THREE.Matrix4[] = [];
+    const tDummy = new THREE.Object3D();
+
+    for (let i = 0; i < sampleCount; i++) {
+      const s0 = samples[i];
+      const s1 = samples[(i + 1) % sampleCount];
+      if (!isTInWrappedRange(s0.t, tStart, tEnd)) continue;
+
+      const innerW0 = s0.wallDist + 0.18;
+      const innerW1 = s1.wallDist + 0.18;
+
+      // Landward solid retaining wall (+right side)
+      const lw0B = s0.point.clone().addScaledVector(s0.right, innerW0).addScaledVector(s0.normal, -0.3);
+      const lw0T = s0.point.clone().addScaledVector(s0.right, innerW0).addScaledVector(s0.normal, roofH);
+      const lw1B = s1.point.clone().addScaledVector(s1.right, innerW1).addScaledVector(s1.normal, -0.3);
+      const lw1T = s1.point.clone().addScaledVector(s1.right, innerW1).addScaledVector(s1.normal, roofH);
+      wallPos.push(
+        lw0B.x, lw0B.y, lw0B.z,
+        lw0T.x, lw0T.y, lw0T.z,
+        lw1B.x, lw1B.y, lw1B.z,
+        lw1T.x, lw1T.y, lw1T.z
+      );
+      wallIdx.push(wVert, wVert + 1, wVert + 2, wVert + 1, wVert + 3, wVert + 2);
+      wVert += 4;
+
+      // Harbor-side low concrete parapet plinth (-right side)
+      const hw0B = s0.point.clone().addScaledVector(s0.right, -innerW0).addScaledVector(s0.normal, -0.3);
+      const hw0T = s0.point.clone().addScaledVector(s0.right, -innerW0).addScaledVector(s0.normal, 1.85);
+      const hw1B = s1.point.clone().addScaledVector(s1.right, -innerW1).addScaledVector(s1.normal, -0.3);
+      const hw1T = s1.point.clone().addScaledVector(s1.right, -innerW1).addScaledVector(s1.normal, 1.85);
+      wallPos.push(
+        hw0B.x, hw0B.y, hw0B.z,
+        hw0T.x, hw0T.y, hw0T.z,
+        hw1B.x, hw1B.y, hw1B.z,
+        hw1T.x, hw1T.y, hw1T.z
+      );
+      wallIdx.push(wVert, wVert + 1, wVert + 2, wVert + 1, wVert + 3, wVert + 2);
+      wVert += 4;
+
+      // Overhead concrete tunnel roof slab (double-layered underside + upper roof cap)
+      const rf0L = s0.point.clone().addScaledVector(s0.right, -innerW0 - 0.8).addScaledVector(s0.normal, roofH);
+      const rf0R = s0.point.clone().addScaledVector(s0.right, innerW0 + 0.8).addScaledVector(s0.normal, roofH);
+      const rf1L = s1.point.clone().addScaledVector(s1.right, -innerW1 - 0.8).addScaledVector(s1.normal, roofH);
+      const rf1R = s1.point.clone().addScaledVector(s1.right, innerW1 + 0.8).addScaledVector(s1.normal, roofH);
+      roofPos.push(
+        rf0L.x, rf0L.y, rf0L.z,
+        rf0R.x, rf0R.y, rf0R.z,
+        rf1L.x, rf1L.y, rf1L.z,
+        rf1R.x, rf1R.y, rf1R.z
+      );
+      roofIdx.push(rVert, rVert + 1, rVert + 2, rVert + 1, rVert + 3, rVert + 2);
+      rVert += 4;
+
+      const rf0LT = rf0L.clone().addScaledVector(s0.normal, 1.4);
+      const rf0RT = rf0R.clone().addScaledVector(s0.normal, 1.4);
+      const rf1LT = rf1L.clone().addScaledVector(s1.normal, 1.4);
+      const rf1RT = rf1R.clone().addScaledVector(s1.normal, 1.4);
+      roofPos.push(
+        rf0LT.x, rf0LT.y, rf0LT.z,
+        rf0RT.x, rf0RT.y, rf0RT.z,
+        rf1LT.x, rf1LT.y, rf1LT.z,
+        rf1RT.x, rf1RT.y, rf1RT.z
+      );
+      roofIdx.push(rVert, rVert + 1, rVert + 2, rVert + 1, rVert + 3, rVert + 2);
+      rVert += 4;
+
+      // Harbor colonnade support columns every 3 samples + overhead sodium ceiling lights every 2 samples
+      const yaw = Math.atan2(-s0.tangent.x, -s0.tangent.z);
+      if (i % 3 === 0) {
+        const colPos = s0.point.clone().addScaledVector(s0.right, -(innerW0 + 0.15));
+        const pGeo = new THREE.BoxGeometry(1.15, roofH + 0.4, 2.2);
+        pGeo.rotateY(yaw);
+        pGeo.translate(colPos.x, colPos.y + roofH * 0.5, colPos.z);
+        pillarGeos.push(pGeo);
+      }
+      if (i % 2 === 0) {
+        const lPos = s0.point.clone().addScaledVector(s0.normal, roofH - 0.15);
+        tDummy.position.copy(lPos);
+        tDummy.rotation.set(0, yaw, 0);
+        tDummy.updateMatrix();
+        lightTransforms.push(tDummy.matrix.clone());
+      }
+    }
+
+    const tunnelConcreteMat = trackMat(
+      new THREE.MeshStandardMaterial({
+        color: 0x3b424c,
+        roughness: 0.88,
+        metalness: 0.08,
+        side: THREE.DoubleSide,
+      })
+    );
+    if (wallPos.length > 0) {
+      const wGeo = trackGeo(new THREE.BufferGeometry());
+      wGeo.setAttribute('position', new THREE.Float32BufferAttribute(wallPos, 3));
+      wGeo.setIndex(wallIdx);
+      wGeo.computeVertexNormals();
+      group.add(new THREE.Mesh(wGeo, tunnelConcreteMat));
+    }
+    if (roofPos.length > 0) {
+      const rGeo = trackGeo(new THREE.BufferGeometry());
+      rGeo.setAttribute('position', new THREE.Float32BufferAttribute(roofPos, 3));
+      rGeo.setIndex(roofIdx);
+      rGeo.computeVertexNormals();
+      group.add(new THREE.Mesh(rGeo, tunnelConcreteMat));
+    }
+    makeMergedBoxes(pillarGeos, tunnelConcreteMat);
+
+    const tunnelLightGeo = trackGeo(new THREE.BoxGeometry(4.6, 0.18, 1.4));
+    const tunnelLightMat = trackMat(
+      new THREE.MeshStandardMaterial({
+        color: 0xfef3c7,
+        emissive: new THREE.Color(0xfbbf24),
+        emissiveIntensity: 2.6,
+        roughness: 0.2,
+      })
+    );
+    addInstancedMatrices(tunnelLightGeo, tunnelLightMat, lightTransforms);
+  }
+
+  // B) Baku Old Town Medieval Castle Bottleneck (fortified sandstone walls + battlements + entrance/exit gatehouses)
+  if (sig?.castleBottleneckRange) {
+    const cStart = sig.castleBottleneckRange.startT;
+    const cEnd = sig.castleBottleneckRange.endT;
+    const wallPos: number[] = [];
+    const wallIdx: number[] = [];
+    let cv = 0;
+    const merlonGeos: THREE.BufferGeometry[] = [];
+    const wallH = 7.4;
+
+    let firstSample: TrackSample | null = null;
+    let lastSample: TrackSample | null = null;
+
+    for (let i = 0; i < sampleCount; i++) {
+      const s0 = samples[i];
+      const s1 = samples[(i + 1) % sampleCount];
+      if (!isTInWrappedRange(s0.t, cStart, cEnd)) continue;
+      if (!firstSample) firstSample = s0;
+      lastSample = s0;
+
+      for (const side of [-1, 1] as const) {
+        const d0 = side * (s0.wallDist + 0.35);
+        const d1 = side * (s1.wallDist + 0.35);
+        const p0B = s0.point.clone().addScaledVector(s0.right, d0).addScaledVector(s0.normal, -0.4);
+        const p0T = s0.point.clone().addScaledVector(s0.right, d0).addScaledVector(s0.normal, wallH);
+        const p1B = s1.point.clone().addScaledVector(s1.right, d1).addScaledVector(s1.normal, -0.4);
+        const p1T = s1.point.clone().addScaledVector(s1.right, d1).addScaledVector(s1.normal, wallH);
+        wallPos.push(
+          p0B.x, p0B.y, p0B.z,
+          p0T.x, p0T.y, p0T.z,
+          p1B.x, p1B.y, p1B.z,
+          p1T.x, p1T.y, p1T.z
+        );
+        wallIdx.push(cv, cv + 1, cv + 2, cv + 1, cv + 3, cv + 2);
+        cv += 4;
+
+        // Battlement merlon teeth every 2 samples
+        if (i % 2 === 0) {
+          const yaw = Math.atan2(-s0.tangent.x, -s0.tangent.z);
+          const mPos = s0.point.clone().addScaledVector(s0.right, d0 + side * 0.25);
+          const mGeo = new THREE.BoxGeometry(1.1, 1.35, 2.0);
+          mGeo.rotateY(yaw);
+          mGeo.translate(mPos.x, mPos.y + wallH + 0.55, mPos.z);
+          merlonGeos.push(mGeo);
+        }
+      }
+    }
+
+    // Add iconic fortress gatehouse portal arches at bottleneck entry and exit
+    [firstSample, lastSample].forEach((portalSp) => {
+      if (!portalSp) return;
+      const yaw = Math.atan2(-portalSp.tangent.x, -portalSp.tangent.z);
+      const span = (portalSp.wallDist + 1.2) * 2;
+      for (const side of [-1, 1] as const) {
+        const towerPos = portalSp.point.clone().addScaledVector(portalSp.right, side * (portalSp.wallDist + 1.4));
+        const tGeo = new THREE.BoxGeometry(2.6, 10.2, 3.2);
+        tGeo.rotateY(yaw);
+        tGeo.translate(towerPos.x, towerPos.y + 4.9, towerPos.z);
+        merlonGeos.push(tGeo);
+      }
+      const lintelGeo = new THREE.BoxGeometry(span + 1.8, 2.2, 2.8);
+      lintelGeo.rotateY(yaw);
+      lintelGeo.translate(portalSp.point.x, portalSp.point.y + 7.6, portalSp.point.z);
+      merlonGeos.push(lintelGeo);
+    });
+
+    const castleStoneMat = trackMat(
+      new THREE.MeshStandardMaterial({
+        color: 0xb79f79,
+        roughness: 0.9,
+        metalness: 0.04,
+        side: THREE.DoubleSide,
+      })
+    );
+    if (wallPos.length > 0) {
+      const cwGeo = trackGeo(new THREE.BufferGeometry());
+      cwGeo.setAttribute('position', new THREE.Float32BufferAttribute(wallPos, 3));
+      cwGeo.setIndex(wallIdx);
+      cwGeo.computeVertexNormals();
+      group.add(new THREE.Mesh(cwGeo, castleStoneMat));
+    }
+    makeMergedBoxes(merlonGeos, castleStoneMat);
+  }
+
+  // C) Iconic Steel Truss Bridges (Suzuka Crossover Overpass & Marina Bay Anderson Bridge)
+  if (sig?.bridgeArchRanges && sig.bridgeArchRanges.length > 0) {
+    sig.bridgeArchRanges.forEach((br) => {
+      const trussMat = trackMat(
+        new THREE.MeshStandardMaterial({
+          color: new THREE.Color(br.color),
+          roughness: 0.36,
+          metalness: 0.72,
+        })
+      );
+      const steelGeos: THREE.BufferGeometry[] = [];
+      const bridgeSamples: TrackSample[] = [];
+      for (let i = 0; i < sampleCount; i++) {
+        if (isTInWrappedRange(samples[i].t, br.startT, br.endT)) {
+          bridgeSamples.push(samples[i]);
+        }
+      }
+      if (bridgeSamples.length >= 4) {
+        for (let k = 0; k < bridgeSamples.length; k += 2) {
+          const sp = bridgeSamples[k];
+          const yaw = Math.atan2(-sp.tangent.x, -sp.tangent.z);
+          const span = (sp.wallDist + 0.65) * 2;
+          // Side vertical steel truss columns & longitudinal upper chords
+          for (const side of [-1, 1] as const) {
+            const legPos = sp.point.clone().addScaledVector(sp.right, side * (sp.wallDist + 0.65));
+            const post = new THREE.BoxGeometry(0.46, 6.2, 0.46);
+            post.rotateY(yaw);
+            post.translate(legPos.x, legPos.y + 3.1, legPos.z);
+            steelGeos.push(post);
+
+            const sideGirder = new THREE.BoxGeometry(0.42, 0.55, 8.2);
+            sideGirder.rotateY(yaw);
+            sideGirder.translate(legPos.x, legPos.y + 5.95, legPos.z);
+            steelGeos.push(sideGirder);
+          }
+          // Overhead cross-arch portal tie beams every 4 samples
+          if (k % 4 === 0) {
+            const cross = new THREE.BoxGeometry(span + 0.6, 0.65, 0.62);
+            cross.rotateY(yaw);
+            cross.translate(sp.point.x, sp.point.y + 6.2, sp.point.z);
+            steelGeos.push(cross);
+          }
+        }
+      }
+      makeMergedBoxes(steelGeos, trussMat);
+    });
+  }
+
+  // D) Monza Historic 32° Banked Concrete Oval Relic (visible sweeping beside Rettifilo straight)
+  if (sig?.monzaHistoricBanking) {
+    const relicPts = [
+      new THREE.Vector3(-64, 0.2, 48),
+      new THREE.Vector3(-102, 0.2, -32),
+      new THREE.Vector3(-96, 0.2, -118),
+      new THREE.Vector3(-68, 0.2, -186),
+    ];
+    const relicCurve = new THREE.CatmullRomCurve3(relicPts, false, 'centripetal');
+    const relicCount = 32;
+    const relicPos: number[] = [];
+    const relicIdx: number[] = [];
+    let rv = 0;
+    const bankRad = THREE.MathUtils.degToRad(32);
+
+    for (let i = 0; i < relicCount; i++) {
+      const p0 = relicCurve.getPoint(i / relicCount);
+      const p1 = relicCurve.getPoint((i + 1) / relicCount);
+      if (isNearTrack(p0.x, p0.z, wallDist + 8.5)) continue;
+      const tan0 = relicCurve.getTangent(i / relicCount).normalize();
+      const tan1 = relicCurve.getTangent((i + 1) / relicCount).normalize();
+      const right0 = new THREE.Vector3().crossVectors(tan0, worldUp).normalize();
+      const right1 = new THREE.Vector3().crossVectors(tan1, worldUp).normalize();
+
+      // Banked outer edge rises steeply on the -right (west) side
+      const inner0 = p0.clone().addScaledVector(right0, 6.2);
+      const outer0 = p0
+        .clone()
+        .addScaledVector(right0, -Math.cos(bankRad) * 14.5)
+        .add(new THREE.Vector3(0, Math.sin(bankRad) * 14.5, 0));
+      const inner1 = p1.clone().addScaledVector(right1, 6.2);
+      const outer1 = p1
+        .clone()
+        .addScaledVector(right1, -Math.cos(bankRad) * 14.5)
+        .add(new THREE.Vector3(0, Math.sin(bankRad) * 14.5, 0));
+
+      relicPos.push(
+        inner0.x, inner0.y, inner0.z,
+        outer0.x, outer0.y, outer0.z,
+        inner1.x, inner1.y, inner1.z,
+        outer1.x, outer1.y, outer1.z
+      );
+      relicIdx.push(rv, rv + 1, rv + 2, rv + 1, rv + 3, rv + 2);
+      rv += 4;
+    }
+
+    if (relicPos.length > 0) {
+      const ovalGeo = trackGeo(new THREE.BufferGeometry());
+      ovalGeo.setAttribute('position', new THREE.Float32BufferAttribute(relicPos, 3));
+      ovalGeo.setIndex(relicIdx);
+      ovalGeo.computeVertexNormals();
+      const ovalMat = trackMat(
+        new THREE.MeshStandardMaterial({
+          color: 0x7c7b74,
+          roughness: 0.94,
+          metalness: 0.04,
+          side: THREE.DoubleSide,
+        })
+      );
+      group.add(new THREE.Mesh(ovalGeo, ovalMat));
     }
   }
 
@@ -1876,14 +2355,14 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
   const pitStandSamples: number[] = [];
   for (let i = 0; i < sampleCount; i += 14) {
     const sp = samples[i];
-    if (sp.inPitZone && Math.abs(sp.pitOffset) >= halfWidth + 6.9) {
+    if (sp.inPitZone && Math.abs(sp.pitOffset) >= sp.halfWidth + 6.9) {
       pitStandSamples.push(i);
     }
   }
   for (let idx = 0; idx < pitStandSamples.length; idx += 2) {
     if (idx > 6) break;
     const sp = samples[pitStandSamples[idx]];
-    const islandLat = circuit.pitLaneRange.side * (halfWidth + 1.85);
+    const islandLat = circuit.pitLaneRange.side * (sp.halfWidth + 1.85);
     const pos = sp.point.clone().addScaledVector(sp.right, islandLat);
     const yaw = Math.atan2(-sp.tangent.x, -sp.tangent.z);
 
@@ -1947,12 +2426,13 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
   sponsorArchSpecs.forEach((spec) => {
     const idx = Math.floor(spec.t * sampleCount) % sampleCount;
     const sp = samples[idx];
-    if (sp.curvature > 0.032 || sp.inPitZone) return;
+    const inBridge = sig?.bridgeArchRanges?.some((br) => isTInWrappedRange(sp.t, br.startT, br.endT));
+    if (sp.curvature > 0.032 || sp.inPitZone || inSignatureCorridor(sp.t) || inBridge) return;
 
-    const legLat = wallDist + 1.15;
+    const legLat = sp.wallDist + 1.15;
     const pL = sp.point.clone().addScaledVector(sp.right, -legLat);
     const pR = sp.point.clone().addScaledVector(sp.right, legLat);
-    if (isNearTrack(pL.x, pL.z, halfWidth + 1.1) || isNearTrack(pR.x, pR.z, halfWidth + 1.1)) {
+    if (isNearTrack(pL.x, pL.z, sp.halfWidth + 1.1) || isNearTrack(pR.x, pR.z, sp.halfWidth + 1.1)) {
       return;
     }
 
@@ -1992,10 +2472,11 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
   for (let m = 0; m < 10; m++) {
     const tTarget = (0.08 + m * 0.092) % 1;
     const sp = samples[Math.floor(tTarget * sampleCount) % sampleCount];
+    if (inSignatureCorridor(sp.t)) continue;
     const side: -1 | 1 = sp.signedCurvature >= 0 ? -1 : 1;
     const pitExtra = getPitBarrierExtra(sp, side);
-    const mPos = sp.point.clone().addScaledVector(sp.right, side * (wallDist + pitExtra + 1.9));
-    if (isNearTrack(mPos.x, mPos.z, wallDist + 0.85, 8.5)) continue;
+    const mPos = sp.point.clone().addScaledVector(sp.right, side * (sp.wallDist + pitExtra + 1.9));
+    if (isNearTrack(mPos.x, mPos.z, sp.wallDist + 0.85, 8.5)) continue;
 
     const yaw = Math.atan2(-sp.tangent.x, -sp.tangent.z);
     const kiosk = new THREE.Group();
@@ -2309,31 +2790,31 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
     }
     group.add(wing);
   } else if (circuit.id === 'austin') {
-    // Iconic COTA Observation Spire Tower outside Turn 1 / Main Straight
-    const spireSpot = findSafeLandmarkSpot(-78, -90, 28);
+    // Iconic COTA Observation Spire Tower looming beside the +19 m Turn 1 uphill summit
+    const spireSpot = findSafeLandmarkSpot(-55, -205, 24);
     const spire = new THREE.Group();
     spire.position.set(spireSpot.x, -0.4, spireSpot.z);
     const towerShaft = new THREE.Mesh(
-      trackGeo(new THREE.CylinderGeometry(2.1, 4.2, 52, 12)),
+      trackGeo(new THREE.CylinderGeometry(2.1, 4.2, 58, 12)),
       roofMat
     );
-    towerShaft.position.y = 26;
+    towerShaft.position.y = 29;
     spire.add(towerShaft);
     const obsDeck = new THREE.Mesh(
-      trackGeo(new THREE.CylinderGeometry(8.5, 5.2, 4.5, 16)),
+      trackGeo(new THREE.CylinderGeometry(9.0, 5.4, 4.8, 16)),
       trackMat(new THREE.MeshStandardMaterial({ color: 0xe10600, roughness: 0.35, metalness: 0.4 }))
     );
-    obsDeck.position.y = 48;
+    obsDeck.position.y = 54;
     spire.add(obsDeck);
     const spireNeedle = new THREE.Mesh(
-      trackGeo(new THREE.CylinderGeometry(0.15, 0.8, 16, 8)),
+      trackGeo(new THREE.CylinderGeometry(0.15, 0.8, 18, 8)),
       archSteelMat
     );
-    spireNeedle.position.y = 58;
+    spireNeedle.position.y = 65;
     spire.add(spireNeedle);
     group.add(spire);
   } else if (circuit.id === 'miami') {
-    // Hard Rock Stadium oval canopy & turquoise Marina bay
+    // Hard Rock Stadium oval canopy & signature turquoise Turn 6-8 inner Marina dock
     const stadiumSpot = findSafeLandmarkSpot(95, -55, 42);
     const stadium = new THREE.Group();
     stadium.position.set(stadiumSpot.x, -0.4, stadiumSpot.z);
@@ -2353,6 +2834,46 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
     roofRing.position.y = 14.5;
     stadium.add(roofRing);
     group.add(stadium);
+
+    if (sig?.miamiInnerMarina) {
+      const marinaSpot = findSafeLandmarkSpot(-292, -135, 36);
+      const waterMat = trackMat(
+        new THREE.MeshStandardMaterial({ color: 0x06b6d4, roughness: 0.16, metalness: 0.2 })
+      );
+      const dockMat = trackMat(new THREE.MeshStandardMaterial({ color: 0xb47d4e, roughness: 0.78 }));
+      const yachtMat = trackMat(
+        new THREE.MeshStandardMaterial({ color: 0xf8fafc, roughness: 0.28, metalness: 0.15 })
+      );
+
+      const basin = new THREE.Mesh(trackGeo(new THREE.CircleGeometry(34, 24)), waterMat);
+      basin.rotation.x = -Math.PI / 2;
+      basin.position.set(marinaSpot.x, -0.32, marinaSpot.z);
+      group.add(basin);
+
+      const dockGeos: THREE.BufferGeometry[] = [];
+      const pier = new THREE.BoxGeometry(5.5, 0.4, 52);
+      pier.translate(marinaSpot.x, -0.1, marinaSpot.z);
+      dockGeos.push(pier);
+      makeMergedBoxes(dockGeos, dockMat);
+
+      const mYachtGeos: THREE.BufferGeometry[] = [];
+      [
+        { dx: -13, dz: -12, ry: 0.35 },
+        { dx: 13, dz: -2, ry: -0.4 },
+        { dx: -11, dz: 14, ry: 0.2 },
+      ].forEach((yp) => {
+        const hull = new THREE.BoxGeometry(5.8, 2.0, 18);
+        hull.rotateY(yp.ry);
+        hull.translate(marinaSpot.x + yp.dx, 0.7, marinaSpot.z + yp.dz);
+        mYachtGeos.push(hull);
+
+        const cab = new THREE.BoxGeometry(4.2, 1.8, 9.5);
+        cab.rotateY(yp.ry);
+        cab.translate(marinaSpot.x + yp.dx, 2.4, marinaSpot.z + yp.dz);
+        mYachtGeos.push(cab);
+      });
+      makeMergedBoxes(mYachtGeos, yachtMat);
+    }
   } else if (circuit.id === 'baku') {
     // Old Town Medieval Castle Fortress & Maiden Tower overlooking Castle Section
     const castleSpot = findSafeLandmarkSpot(-495, -20, 32);

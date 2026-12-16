@@ -33,6 +33,8 @@ export interface CarDynamicState {
   wheelSpinAccum: number;
   suspensionPitch: number;
   suspensionRoll: number;
+  roadPitch: number;
+  roadRoll: number;
   gForceLat: number;
   gForceLong: number;
   lastSampleIdx: number;
@@ -184,6 +186,8 @@ export function createInitialCarState(
     wheelSpinAccum: 0,
     suspensionPitch: 0,
     suspensionRoll: 0,
+    roadPitch: 0,
+    roadRoll: 0,
     gForceLat: 0,
     gForceLong: 0,
     lastSampleIdx: sampleIdx,
@@ -330,24 +334,46 @@ export function stepVehiclePhysics(
   car.lastSampleIdx = sample.index;
 
   // Check pit lane vs main track bounds (strictly require being laterally off main asphalt onto separated pit apron)
+  const localHalfWidth = sample.halfWidth;
   const inPitBypass =
     pitModeActive &&
     sample.inPitZone &&
     Math.abs(sample.pitOffset) >= 2.8 &&
     Math.sign(lateralOffset) === Math.sign(sample.pitOffset) &&
     Math.abs(lateralOffset - sample.pitOffset) < 3.6 &&
-    Math.abs(lateralOffset) > track.halfWidth + 0.6;
+    Math.abs(lateralOffset) > localHalfWidth + 0.6;
 
   car.inPitLane = inPitBypass;
   car.pitLimiter = inPitBypass;
 
   const absLat = Math.abs(lateralOffset);
-  car.onCurb = !inPitBypass && absLat >= track.halfWidth - 0.5 && absLat <= track.halfWidth + 1.5;
-  car.offTrack = !inPitBypass && absLat > track.halfWidth + 1.5;
+  car.onCurb = !inPitBypass && absLat >= localHalfWidth - 0.5 && absLat <= localHalfWidth + 1.5;
+  car.offTrack = !inPitBypass && absLat > localHalfWidth + 1.5;
 
-  // Snap Y smoothly to track elevation
-  const targetY = sample.point.y + (car.onCurb ? 0.025 : 0);
-  car.position.y = THREE.MathUtils.damp(car.position.y, targetY, 24, dt);
+  // Snap Y smoothly to track elevation including lateral banking slope
+  const targetY =
+    sample.point.y + lateralOffset * sample.right.y + (car.onCurb ? 0.025 : 0);
+  car.position.y = THREE.MathUtils.damp(car.position.y, targetY, 26, dt);
+
+  // Align car attitude smoothly to road gradient & corner banking
+  const fwdSlope =
+    (_fwd.x * sample.tangent.x + _fwd.z * sample.tangent.z) * sample.tangent.y +
+    (_fwd.x * sample.right.x + _fwd.z * sample.right.z) * sample.right.y;
+  const rightSlope =
+    (_right.x * sample.tangent.x + _right.z * sample.tangent.z) * sample.tangent.y +
+    (_right.x * sample.right.x + _right.z * sample.right.z) * sample.right.y;
+  const targetRoadPitch = THREE.MathUtils.clamp(
+    Math.asin(THREE.MathUtils.clamp(fwdSlope, -0.45, 0.45)),
+    -0.42,
+    0.42
+  );
+  const targetRoadRoll = THREE.MathUtils.clamp(
+    Math.asin(THREE.MathUtils.clamp(rightSlope, -0.45, 0.45)),
+    -0.42,
+    0.42
+  );
+  car.roadPitch = THREE.MathUtils.damp(car.roadPitch, targetRoadPitch, 14, dt);
+  car.roadRoll = THREE.MathUtils.damp(car.roadRoll, targetRoadRoll, 14, dt);
 
   // Retired / DNF car lockout: engine dead, no propulsion or steering, coast smoothly to a halt
   if (car.retired) {
@@ -386,7 +412,7 @@ export function stepVehiclePhysics(
       car.lastSampleIdx
     );
     const rSign = Math.sign(postRetiredSample.lateralOffset) || 1;
-    const rMaxLat = track.wallDist - 0.92;
+    const rMaxLat = postRetiredSample.sample.wallDist - 0.92;
     if (Math.abs(postRetiredSample.lateralOffset) > rMaxLat) {
       const pen = Math.abs(postRetiredSample.lateralOffset) - rMaxLat;
       car.position.addScaledVector(postRetiredSample.sample.right, -rSign * (pen + 0.08));
@@ -527,10 +553,11 @@ export function stepVehiclePhysics(
   // Surface grip
   const surfaceFactor = car.offTrack ? 0.58 : car.onCurb ? 0.93 : 1.0;
 
-  // Aero Downforce (scales with v^2)
+  // Aero Downforce (scales with v^2) & banking normal-load boost
   const drsAeroMult = car.drsActive ? 0.78 : 1.0;
   const aeroRating = team.baseAero * upgrades.aero * frontAeroFactor * rearAeroFactor * floorAeroFactor;
   const downforceFactor = 1.0 + (speedMs * speedMs) * 0.00024 * aeroRating * drsAeroMult;
+  const bankGripBoost = 1 + Math.abs(Math.sin(sample.bankAngle)) * 0.45;
 
   const totalGrip =
     tireMetrics.effectiveCompoundGrip *
@@ -538,6 +565,7 @@ export function stepVehiclePhysics(
     tireMetrics.tempPenalty *
     surfaceFactor *
     downforceFactor *
+    bankGripBoost *
     team.baseChassis *
     upgrades.chassis;
 
@@ -610,15 +638,20 @@ export function stepVehiclePhysics(
     aquaplaneDrag;
   const engineBraking = inputs.throttle < 0.05 && forwardSpeed > 2 ? 1.8 : 0;
 
+  const slopeGravity = -9.81 * fwdSlope;
   const netLongAccel =
-    driveAccel + brakeDecel - Math.sign(forwardSpeed) * (aeroDrag + rollingDrag + engineBraking);
+    driveAccel +
+    brakeDecel +
+    slopeGravity -
+    Math.sign(forwardSpeed) * (aeroDrag + rollingDrag + engineBraking);
 
   const nextForwardSpeed = forwardSpeed + netLongAccel * dt;
 
   // Steering & Weighted Lateral Slip Dynamics
-  // Speed-sensitive steering lock & weighted rack slew rate
+  // Speed-sensitive steering lock + tight <90 km/h hairpin lock allowance
   const speedSteeringDamp = 1 / (1 + speedMs * 0.036);
-  const maxSteerAngle = 0.44 * speedSteeringDamp;
+  const hairpinLockBoost = 1 + 0.34 * THREE.MathUtils.clamp(1 - speedKmh / 90, 0, 1);
+  const maxSteerAngle = 0.44 * speedSteeringDamp * hairpinLockBoost;
   const damagePull =
     ((car.damage.frontWingLeft - car.damage.frontWingRight) * 0.00055 +
       suspDamageRatio * 0.045) *
@@ -658,8 +691,10 @@ export function stepVehiclePhysics(
   const prevFwdZ = -Math.cos(car.heading);
   car.heading += car.angularVel * dt;
 
-  // Lateral friction dampens sideways drift velocity progressively
-  const nextLateralSpeed = THREE.MathUtils.damp(lateralSpeed, 0, gripLateral, dt);
+  // Lateral friction dampens sideways drift velocity progressively + banking centripetal push
+  const bankSpeedScale = THREE.MathUtils.clamp(speedKmh / 25, 0, 1);
+  const bankLatPush = -9.81 * rightSlope * bankSpeedScale * dt;
+  const nextLateralSpeed = THREE.MathUtils.damp(lateralSpeed, 0, gripLateral, dt) + bankLatPush;
   events.lateralSlipRatio = THREE.MathUtils.clamp(
     Math.abs(lateralSpeed) / Math.max(8, speedMs),
     0,
@@ -783,7 +818,7 @@ export function stepVehiclePhysics(
     Math.sign(postSample.sample.pitOffset) === sign
       ? absPitOffset + 4.5 * Math.min(1, absPitOffset / 4.0)
       : 0;
-  const maxAllowedLat = track.wallDist + pitExtra - 0.92;
+  const maxAllowedLat = postSample.sample.wallDist + pitExtra - 0.92;
 
   if (Math.abs(postSample.lateralOffset) > maxAllowedLat) {
     // 1. Clamp strictly inside barrier face

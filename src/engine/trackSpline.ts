@@ -16,6 +16,9 @@ export interface TrackSample {
   hasRightCurb: boolean;
   inPitZone: boolean;
   pitOffset: number;
+  halfWidth: number;
+  wallDist: number;
+  bankAngle: number;
 }
 
 export interface CornerZone {
@@ -62,6 +65,18 @@ export function wrappedProgress(t: number, startT: number, endT: number): number
   const span = startT <= endT ? endT - startT : 1 - startT + endT;
   const dist = startT <= endT ? t - startT : t >= startT ? t - startT : 1 - startT + t;
   return THREE.MathUtils.clamp(dist / Math.max(0.0001, span), 0, 1);
+}
+
+function catmullRom1D(p0: number, p1: number, p2: number, p3: number, t: number): number {
+  const t2 = t * t;
+  const t3 = t2 * t;
+  return (
+    0.5 *
+    (2 * p1 +
+      (-p0 + p2) * t +
+      (2 * p0 - 5 * p1 + 4 * p2 - p3) * t2 +
+      (-p0 + 3 * p1 - 3 * p2 + p3) * t3)
+  );
 }
 
 /**
@@ -239,6 +254,7 @@ export function buildTrackSpline(circuit: CircuitDefinition): TrackSplineData {
   const samples: TrackSample[] = [];
   const halfWidth = circuit.trackWidth * 0.5;
   const wallDist = circuit.barrierStyle === 'street_wall' ? halfWidth + 1.85 : halfWidth + 4.65;
+  const ctrlCount = circuit.points.length;
 
   let minX = Infinity;
   let maxX = -Infinity;
@@ -247,12 +263,49 @@ export function buildTrackSpline(circuit: CircuitDefinition): TrackSplineData {
 
   for (let i = 0; i < sampleCount; i++) {
     const t = i / sampleCount;
+    const tParam = curve.getUtoTmapping(t, 0);
+    const segFloat = ((tParam % 1) + 1) % 1 * ctrlCount;
+    const segIdx = Math.floor(segFloat) % ctrlCount;
+    const segFrac = segFloat - Math.floor(segFloat);
+
+    const pt0 = circuit.points[(segIdx - 1 + ctrlCount) % ctrlCount];
+    const pt1 = circuit.points[segIdx];
+    const pt2 = circuit.points[(segIdx + 1) % ctrlCount];
+    const pt3 = circuit.points[(segIdx + 2) % ctrlCount];
+
+    const interpWidth = catmullRom1D(
+      pt0.width ?? circuit.trackWidth,
+      pt1.width ?? circuit.trackWidth,
+      pt2.width ?? circuit.trackWidth,
+      pt3.width ?? circuit.trackWidth,
+      segFrac
+    );
+    const localHalfWidth = THREE.MathUtils.clamp(interpWidth, 8.6, 22.0) * 0.5;
+    const localWallDist =
+      circuit.barrierStyle === 'street_wall' ? localHalfWidth + 1.85 : localHalfWidth + 4.65;
+
+    const interpBankDeg = THREE.MathUtils.clamp(
+      catmullRom1D(pt0.banking ?? 0, pt1.banking ?? 0, pt2.banking ?? 0, pt3.banking ?? 0, segFrac),
+      -16,
+      16
+    );
+    const bankAngle = THREE.MathUtils.degToRad(interpBankDeg);
+
     const p = spacedPoints[i];
     const prev = spacedPoints[(i - 2 + sampleCount) % sampleCount];
     const next = spacedPoints[(i + 2) % sampleCount];
 
     const tangent = new THREE.Vector3().subVectors(next, prev).normalize();
-    const right = new THREE.Vector3().crossVectors(tangent, worldUp).normalize();
+    const flatRight = new THREE.Vector3().crossVectors(tangent, worldUp).normalize();
+    const baseNormal = new THREE.Vector3().crossVectors(flatRight, tangent).normalize();
+    const right =
+      Math.abs(bankAngle) > 1e-4
+        ? new THREE.Vector3()
+            .copy(flatRight)
+            .multiplyScalar(Math.cos(bankAngle))
+            .addScaledVector(baseNormal, Math.sin(bankAngle))
+            .normalize()
+        : flatRight;
     const normal = new THREE.Vector3().crossVectors(right, tangent).normalize();
 
     const tPrev = new THREE.Vector3()
@@ -266,7 +319,7 @@ export function buildTrackSpline(circuit: CircuitDefinition): TrackSplineData {
     const tNextH = new THREE.Vector2(tNext.x, tNext.z);
     if (tNextH.lengthSq() > 1e-6) tNextH.normalize();
     const angle = Math.acos(THREE.MathUtils.clamp(tPrevH.dot(tNextH), -1, 1));
-    const turnDot = tNextH.x * right.x + tNextH.y * right.z;
+    const turnDot = tNextH.x * flatRight.x + tNextH.y * flatRight.z;
     const signedCurvature = angle * (Math.abs(turnDot) < 0.004 ? 0 : Math.sign(turnDot));
 
     const inDrs = circuit.drsZones.some((z) => isTInWrappedRange(t, z.startT, z.endT));
@@ -287,7 +340,7 @@ export function buildTrackSpline(circuit: CircuitDefinition): TrackSplineData {
       const enterEase = THREE.MathUtils.smoothstep(pProg, 0, 0.24);
       const exitEase = 1 - THREE.MathUtils.smoothstep(pProg, 0.76, 1.0);
       const ramp = enterEase * exitEase;
-      pitOffset = circuit.pitLaneRange.side * (halfWidth + 7.5) * ramp;
+      pitOffset = circuit.pitLaneRange.side * (localHalfWidth + 7.5) * ramp;
     }
 
     if (p.x < minX) minX = p.x;
@@ -310,6 +363,9 @@ export function buildTrackSpline(circuit: CircuitDefinition): TrackSplineData {
       hasRightCurb,
       inPitZone,
       pitOffset,
+      halfWidth: localHalfWidth,
+      wallDist: localWallDist,
+      bankAngle,
     });
   }
 
@@ -340,17 +396,17 @@ export function buildTrackSpline(circuit: CircuitDefinition): TrackSplineData {
     }
   }
 
-  // Precompute smoothed outside -> apex -> outside racing line offset
-  const maxLineOffset = Math.max(1.2, halfWidth - 1.55);
+  // Precompute smoothed outside -> apex -> outside racing line offset scaled by per-sample track width
   let rawLine = new Float32Array(sampleCount);
   for (let i = 0; i < sampleCount; i++) {
     const sCur = samples[i];
+    const localMaxOffset = Math.max(1.1, sCur.halfWidth - 1.55);
     const absCur = Math.abs(sCur.signedCurvature);
     let target = 0;
 
     if (absCur > 0.028) {
       const apexWeight = THREE.MathUtils.clamp((absCur - 0.025) / 0.11, 0, 1);
-      target = Math.sign(sCur.signedCurvature) * maxLineOffset * apexWeight;
+      target = Math.sign(sCur.signedCurvature) * localMaxOffset * apexWeight;
     } else {
       let bestAhead = 0;
       let aheadSign = 0;
@@ -364,7 +420,7 @@ export function buildTrackSpline(circuit: CircuitDefinition): TrackSplineData {
       }
       if (bestAhead > 0.05) {
         const entryWeight = THREE.MathUtils.clamp((bestAhead - 0.045) / 0.14, 0, 0.85);
-        target = -aheadSign * maxLineOffset * entryWeight;
+        target = -aheadSign * localMaxOffset * entryWeight;
       } else {
         let bestBehind = 0;
         let behindSign = 0;
@@ -378,7 +434,7 @@ export function buildTrackSpline(circuit: CircuitDefinition): TrackSplineData {
         }
         if (bestBehind > 0.06) {
           const exitWeight = THREE.MathUtils.clamp((bestBehind - 0.055) / 0.16, 0, 0.72);
-          target = -behindSign * maxLineOffset * exitWeight;
+          target = -behindSign * localMaxOffset * exitWeight;
         }
       }
     }
@@ -399,10 +455,11 @@ export function buildTrackSpline(circuit: CircuitDefinition): TrackSplineData {
   }
 
   for (let i = 0; i < sampleCount; i++) {
+    const localMaxOffset = Math.max(1.1, samples[i].halfWidth - 1.55);
     samples[i].racingLineOffset = THREE.MathUtils.clamp(
       rawLine[i],
-      -maxLineOffset,
-      maxLineOffset
+      -localMaxOffset,
+      localMaxOffset
     );
   }
 
@@ -455,7 +512,7 @@ export function buildTrackSpline(circuit: CircuitDefinition): TrackSplineData {
     }
 
     const sample = samples[bestIdx];
-    _deltaVec.set(x - sample.point.x, 0, z - sample.point.z);
+    _deltaVec.set(x - sample.point.x, y - sample.point.y, z - sample.point.z);
     const lateralOffset = _deltaVec.dot(sample.right);
     return { sample, lateralOffset, distSq: bestScore };
   };
