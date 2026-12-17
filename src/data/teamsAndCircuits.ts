@@ -256,31 +256,31 @@ export const CIRCUITS: Record<CircuitId, CircuitDefinition> = {
       curbColors: ['#E10600', '#FACC15'],
     },
     points: [
-      { x: 0, y: 5.5, z: 30 }, // Start/Finish straight
-      { x: 0, y: 5.5, z: -130 }, // La Source braking
-      { x: 34, y: 4.5, z: -175, width: 15.2 }, // La Source hairpin apex
-      { x: 95, y: -1.4, z: -135, width: 15.6 }, // Steep descent toward Eau Rouge river
-      { x: 165, y: 0.4, z: -115, width: 15.4, banking: 5.5 }, // Eau Rouge bottom compression left
-      { x: 235, y: 19.5, z: -92, width: 15.8, banking: -5.0 }, // Raidillon blind climb crest right
-      { x: 355, y: 25.5, z: -38 }, // Kemmel Straight summit
-      { x: 485, y: 24.0, z: 18 }, // Les Combes heavy braking
-      { x: 525, y: 20.0, z: 78 }, // Les Combes right-left
-      { x: 575, y: 16.0, z: 122 }, // Malmedy right
-      { x: 538, y: 10.0, z: 205 }, // Approach to Bruxelles
-      { x: 462, y: 7.5, z: 225 }, // Bruxelles 180 hairpin
-      { x: 420, y: 6.2, z: 165 }, // Exit toward Speaker's Corner
-      { x: 358, y: 5.0, z: 185 }, // Speaker's Corner (No-Name)
-      { x: 325, y: 3.6, z: 282, banking: 7.0 }, // Pouhon double-left banked entry
-      { x: 245, y: 3.8, z: 345, banking: 6.5 }, // Pouhon apex
-      { x: 158, y: 5.0, z: 315 }, // Pif-Paf / Fagnes entry
-      { x: 96, y: 6.2, z: 365 }, // Fagnes chicane exit
-      { x: 12, y: 8.2, z: 358 }, // Campus right
-      { x: -75, y: 8.0, z: 305 }, // Stavelot sweeping right
-      { x: -165, y: 6.8, z: 242 }, // Paul Frere flat-out
-      { x: -205, y: 5.5, z: 155, banking: 4.5 }, // Blanchimont high-speed left
-      { x: -135, y: 5.2, z: 105 }, // Bus Stop approach
-      { x: -82, y: 5.4, z: 135, width: 15.2 }, // Bus Stop chicane right-left
-      { x: -28, y: 5.5, z: 95 }, // Final exit onto straight
+      { x: 0, y: 7.4, z: 30 }, // Start/Finish straight
+      { x: 0, y: 7.4, z: -130 }, // La Source braking
+      { x: 34, y: 6.4, z: -175, width: 15.2 }, // La Source hairpin apex
+      { x: 95, y: 1.4, z: -135, width: 15.6 }, // Steep descent toward Eau Rouge river valley (cleanly above ground)
+      { x: 165, y: 2.8, z: -115, width: 15.4, banking: 5.5 }, // Eau Rouge bottom compression left
+      { x: 235, y: 21.5, z: -92, width: 15.8, banking: -5.0 }, // Raidillon blind climb crest right
+      { x: 355, y: 27.6, z: -38 }, // Kemmel Straight summit
+      { x: 485, y: 26.0, z: 18 }, // Les Combes heavy braking
+      { x: 525, y: 22.0, z: 78 }, // Les Combes right-left
+      { x: 575, y: 18.0, z: 122 }, // Malmedy right
+      { x: 538, y: 12.0, z: 205 }, // Approach to Bruxelles
+      { x: 462, y: 9.5, z: 225 }, // Bruxelles 180 hairpin
+      { x: 420, y: 8.2, z: 165 }, // Exit toward Speaker's Corner
+      { x: 358, y: 7.0, z: 185 }, // Speaker's Corner (No-Name)
+      { x: 325, y: 5.6, z: 282, banking: 7.0 }, // Pouhon double-left banked entry
+      { x: 245, y: 5.8, z: 345, banking: 6.5 }, // Pouhon apex
+      { x: 158, y: 7.0, z: 315 }, // Pif-Paf / Fagnes entry
+      { x: 96, y: 8.2, z: 365 }, // Fagnes chicane exit
+      { x: 12, y: 10.2, z: 358 }, // Campus right
+      { x: -75, y: 10.0, z: 305 }, // Stavelot sweeping right
+      { x: -165, y: 8.8, z: 242 }, // Paul Frere flat-out
+      { x: -205, y: 7.4, z: 155, banking: 4.5 }, // Blanchimont high-speed left
+      { x: -135, y: 7.1, z: 105 }, // Bus Stop approach
+      { x: -82, y: 7.3, z: 135, width: 15.2 }, // Bus Stop chicane right-left
+      { x: -28, y: 7.4, z: 95 }, // Final exit onto straight
     ],
   },
 
@@ -369,7 +369,7 @@ export const CIRCUITS: Record<CircuitId, CircuitDefinition> = {
     ],
     signatureFeatures: {
       signatureTrait: 'Figure-8 truss crossover bridge · Banked Spoon Curve & 130R',
-      bridgeArchRanges: [{ startT: 0.68, endT: 0.755, color: '#E10600' }],
+      bridgeArchRanges: [{ startT: 0.70, endT: 0.765, color: '#E10600' }],
     },
     points: [
       { x: 0, y: 0.5, z: 25 }, // Main straight
@@ -379,21 +379,21 @@ export const CIRCUITS: Record<CircuitId, CircuitDefinition> = {
       { x: 175, y: 3.4, z: -245 }, // S Curve 3 right
       { x: 232, y: 4.5, z: -195 }, // S Curve 4 left
       { x: 288, y: 6.0, z: -135, banking: 4.5 }, // Dunlop sweeping uphill left
-      { x: 262, y: 3.2, z: -42 }, // Degner 1 right
-      { x: 202, y: 0.5, z: -32 }, // Degner 2 sharp right
-      { x: 145, y: 0.5, z: 25 }, // Underpass straight (directly under truss bridge!)
-      { x: 112, y: 0.9, z: 105 }, // Approach to Hairpin
-      { x: 158, y: 1.8, z: 162, width: 14.2 }, // Hairpin 180 left apex
-      { x: 245, y: 2.5, z: 142 }, // 200R sweeping right
-      { x: 355, y: 3.4, z: 215, banking: 7.5 }, // Approach to Spoon
-      { x: 382, y: 4.2, z: 292, banking: 8.5 }, // Spoon Curve 1 banked
-      { x: 318, y: 5.5, z: 325, banking: 7.5 }, // Spoon Curve 2 exit
-      { x: 228, y: 9.8, z: 185 }, // Back straight climb toward overpass
-      { x: 152, y: 13.8, z: 20 }, // Steel truss overpass bridge (13.3 m above underpass!)
-      { x: 96, y: 9.2, z: -62 }, // Bridge descent toward 130R
-      { x: 24, y: 2.6, z: 138, banking: 6.0 }, // 130R ultra-fast banked left
-      { x: -72, y: 1.0, z: 185, width: 14.5 }, // Casio Triangle entry
-      { x: -78, y: 0.7, z: 118, width: 14.5 }, // Casio Triangle chicane exit
+      { x: 252, y: 3.0, z: -46 }, // Degner 1 right
+      { x: 186, y: 0.5, z: -34 }, // Degner 2 sharp right
+      { x: 148, y: 0.5, z: 25 }, // Underpass straight (directly under truss bridge!)
+      { x: 152, y: 0.9, z: 102 }, // Underpass exit toward Hairpin
+      { x: 196, y: 1.8, z: 156, width: 14.2 }, // Hairpin 180 left apex
+      { x: 272, y: 2.5, z: 138 }, // 200R sweeping right
+      { x: 368, y: 3.4, z: 215, banking: 7.5 }, // Approach to Spoon
+      { x: 386, y: 4.2, z: 294, banking: 8.5 }, // Spoon Curve 1 banked
+      { x: 314, y: 5.5, z: 322, banking: 7.5 }, // Spoon Curve 2 exit
+      { x: 232, y: 9.4, z: 165 }, // Back straight climb toward overpass
+      { x: 148, y: 13.8, z: 25 }, // Steel truss overpass bridge (13.3 m above underpass!)
+      { x: 78, y: 8.4, z: 58 }, // Clean bridge descent toward 130R (clear of underpass & straight)
+      { x: 34, y: 2.6, z: 142, banking: 6.0 }, // 130R ultra-fast banked left
+      { x: -66, y: 1.0, z: 186, width: 14.5 }, // Casio Triangle entry
+      { x: -76, y: 0.7, z: 118, width: 14.5 }, // Casio Triangle chicane exit
       { x: -12, y: 0.5, z: 102 }, // Final corner onto pit straight
     ],
   },

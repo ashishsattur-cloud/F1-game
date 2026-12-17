@@ -274,6 +274,27 @@ export class ProceduralF1Audio {
     osc.stop(now + 0.12);
   }
 
+  public playAchievementUnlock() {
+    if (!this.started || !this.ctx || !this.masterGain) return;
+    const now = this.ctx.currentTime;
+    const freqs = [587.33, 880.0, 1174.66];
+    freqs.forEach((f, idx) => {
+      if (!this.ctx || !this.masterGain) return;
+      const start = now + idx * 0.075;
+      const osc = this.ctx.createOscillator();
+      const g = this.ctx.createGain();
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(f, start);
+      g.gain.setValueAtTime(0.001, start);
+      g.gain.linearRampToValueAtTime(0.13, start + 0.02);
+      g.gain.exponentialRampToValueAtTime(0.001, start + 0.36);
+      osc.connect(g);
+      g.connect(this.masterGain);
+      osc.start(start);
+      osc.stop(start + 0.4);
+    });
+  }
+
   public playPodiumFanfare(isWin: boolean) {
     if (!this.started || !this.ctx || !this.masterGain) return;
     const now = this.ctx.currentTime;

@@ -10,10 +10,27 @@ import {
   WeatherPhase,
 } from '../types/game';
 import { CIRCUIT_ORDER, CIRCUITS, F1_POINTS_TABLE, TEAMS } from '../data/teamsAndCircuits';
+import {
+  DEFAULT_TEAM_ADMIN_CONFIG,
+  sanitizeTeamAdminConfig,
+} from '../data/teamAdminPresets';
+import { ACHIEVEMENT_MAP } from '../data/achievements';
 import { UpgradeMultipliers } from '../engine/physics';
 
 const CAREER_STORAGE_KEY = 'apex_grid_gp_career_v1';
 const ASSISTS_STORAGE_KEY = 'apex_grid_gp_assists_v1';
+
+export function sanitizeAchievements(raw: unknown): Record<string, number> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const clean: Record<string, number> = {};
+  const entries = Object.entries(raw as Record<string, unknown>).slice(0, 32);
+  for (const [k, v] of entries) {
+    if (ACHIEVEMENT_MAP[k] && typeof v === 'number' && Number.isFinite(v) && v > 0) {
+      clean[k] = Math.round(v);
+    }
+  }
+  return clean;
+}
 
 export const DEFAULT_GAMEPAD_MAPPING: GamepadMapping = {
   preferredPadIndex: null,
@@ -197,6 +214,8 @@ export function createNewCareer(
     raceHistory: [],
     bestLapsByCircuit: {},
     lastSeasonSummary: null,
+    achievements: {},
+    teamAdminConfig: sanitizeTeamAdminConfig(DEFAULT_TEAM_ADMIN_CONFIG),
   };
 }
 
@@ -241,6 +260,8 @@ export function loadCareer(): CareerState {
       raceHistory: migratedHistory,
       bestLapsByCircuit: parsed.bestLapsByCircuit ?? {},
       lastSeasonSummary: parsed.lastSeasonSummary ?? null,
+      achievements: sanitizeAchievements(parsed.achievements),
+      teamAdminConfig: sanitizeTeamAdminConfig(parsed.teamAdminConfig),
     };
   } catch {
     return createNewCareer();

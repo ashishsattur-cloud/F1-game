@@ -28,12 +28,18 @@ import {
 import {
   AssistSettings,
   CameraMode,
+  CoolDownShotMode,
   RaceLaunchConfig,
   SectorStatus,
   TelemetrySnapshot,
   TireCompound,
   WeatherPhase,
 } from '../types/game';
+import {
+  ACHIEVEMENT_MAP,
+  AchievementDefinition,
+  evaluateLiveSessionAchievements,
+} from '../data/achievements';
 import { CIRCUITS, TIRE_COMPOUND_SPECS } from '../data/teamsAndCircuits';
 import { UpgradeMultipliers } from '../engine/physics';
 import { RaceEngine } from '../engine/RaceEngine';
@@ -42,12 +48,15 @@ import { multiplayerClient } from '../store/multiplayerClient';
 import { voiceMesh, type VoiceMeshSnapshot } from '../store/voiceMesh';
 import { useFullscreen } from '../utils/fullscreen';
 import PostRaceAnalytics from './PostRaceAnalytics';
+import { AchievementMedallionSvg } from './TrophyCabinetPanel';
 
 interface RaceHUDProps {
   config: RaceLaunchConfig;
   upgrades: UpgradeMultipliers;
   assists: AssistSettings;
   localUid?: string;
+  unlockedAchievements?: Record<string, number>;
+  onUnlockAchievements?: (ids: string[]) => void;
   onUpdateAssists: (next: AssistSettings) => void;
   onRaceFinished: (snap: TelemetrySnapshot) => void;
   onRestartRace: () => void;
@@ -94,6 +103,8 @@ export default function RaceHUD({
   upgrades,
   assists,
   localUid,
+  unlockedAchievements,
+  onUnlockAchievements,
   onUpdateAssists,
   onRaceFinished,
   onRestartRace,
@@ -101,6 +112,7 @@ export default function RaceHUD({
   onReturnToMultiplayerRoom,
 }: RaceHUDProps) {
   const isMultiplayer = config.mode === 'multiplayer_race';
+  const isTestDrive = config.mode === 'test_drive';
   const mountRef = useRef<HTMLDivElement>(null);
   const engineRef = useRef<RaceEngine | null>(null);
   const finishedHandledRef = useRef(false);
@@ -113,9 +125,10 @@ export default function RaceHUD({
   const [showDnfClassification, setShowDnfClassification] = useState(false);
   const [showPodiumStandings, setShowPodiumStandings] = useState(false);
   const [showPostRaceAnalytics, setShowPostRaceAnalytics] = useState(false);
-  const [showLeaderboard, setShowLeaderboard] = useState(true);
+  const [showLeaderboard, setShowLeaderboard] = useState(() => config.mode !== 'test_drive');
   const [towerGapMode, setTowerGapMode] = useState<'interval' | 'leader'>('interval');
   const [lightsOutBanner, setLightsOutBanner] = useState(false);
+  const [coolDownCamMode, setCoolDownCamMode] = useState<CoolDownShotMode>('auto');
   const prevPhaseRef = useRef<string | null>(null);
   const lightsOutTimerRef = useRef<number | null>(null);
   const { isFullscreen, supported: fullscreenSupported, toggleFullscreen } = useFullscreen(false);
@@ -123,6 +136,47 @@ export default function RaceHUD({
   const [minimapPit, setMinimapPit] = useState<ReturnType<RaceEngine['getMinimapInfo']> | null>(
     null
   );
+
+  // Live Achievement Toast Queue
+  const localUnlockedRef = useRef<Record<string, number>>({ ...(unlockedAchievements ?? {}) });
+  const toastedIdsRef = useRef<Set<string>>(new Set(Object.keys(unlockedAchievements ?? {})));
+  const [achievementQueue, setAchievementQueue] = useState<AchievementDefinition[]>([]);
+  const [activeAchievementToast, setActiveAchievementToast] =
+    useState<AchievementDefinition | null>(null);
+  const onUnlockAchievementsRef = useRef(onUnlockAchievements);
+  onUnlockAchievementsRef.current = onUnlockAchievements;
+
+  useEffect(() => {
+    if (!unlockedAchievements) return;
+    const merged = { ...localUnlockedRef.current, ...unlockedAchievements };
+    localUnlockedRef.current = merged;
+    const externalNew: AchievementDefinition[] = [];
+    for (const id of Object.keys(unlockedAchievements)) {
+      if (!toastedIdsRef.current.has(id) && ACHIEVEMENT_MAP[id]) {
+        toastedIdsRef.current.add(id);
+        externalNew.push(ACHIEVEMENT_MAP[id]);
+      }
+    }
+    if (externalNew.length > 0) {
+      setAchievementQueue((q) => [...q, ...externalNew]);
+      engineRef.current?.playAchievementChime();
+    }
+  }, [unlockedAchievements]);
+
+  useEffect(() => {
+    if (activeAchievementToast || achievementQueue.length === 0) return;
+    const [next, ...rest] = achievementQueue;
+    setActiveAchievementToast(next);
+    setAchievementQueue(rest);
+  }, [activeAchievementToast, achievementQueue]);
+
+  useEffect(() => {
+    if (!activeAchievementToast) return;
+    const timer = window.setTimeout(() => {
+      setActiveAchievementToast(null);
+    }, 4500);
+    return () => window.clearTimeout(timer);
+  }, [activeAchievementToast]);
 
   useEffect(() => {
     if (!isMultiplayer) return;
@@ -217,18 +271,35 @@ export default function RaceHUD({
       assistsRef.current,
       (snap) => {
         setTelemetry(snap);
+        const liveUnlocked = evaluateLiveSessionAchievements(snap, config, localUnlockedRef.current);
+        if (liveUnlocked.length > 0) {
+          const nowMs = Date.now();
+          const newIds: string[] = [];
+          for (const def of liveUnlocked) {
+            localUnlockedRef.current[def.id] = nowMs;
+            if (!toastedIdsRef.current.has(def.id)) {
+              toastedIdsRef.current.add(def.id);
+              newIds.push(def.id);
+            }
+          }
+          if (newIds.length > 0) {
+            setAchievementQueue((q) => [...q, ...liveUnlocked]);
+            engine.playAchievementChime();
+            onUnlockAchievementsRef.current?.(newIds);
+          }
+        }
         if (prevPhaseRef.current === 'countdown' && snap.racePhase === 'racing') {
           setLightsOutBanner(true);
           if (lightsOutTimerRef.current) window.clearTimeout(lightsOutTimerRef.current);
           lightsOutTimerRef.current = window.setTimeout(() => setLightsOutBanner(false), 1850);
         }
         prevPhaseRef.current = snap.racePhase;
-        if (snap.racePhase === 'dnf') {
+        if (snap.racePhase === 'dnf' && !finishedHandledRef.current) {
           setDnfSummary(snap);
           setShowPitPanel(false);
         }
         if (snap.racePhase === 'finished') {
-          setFinishSummary(snap);
+          setFinishSummary((prev) => (prev && !prev.waitingForFinishers ? prev : snap));
           if (!snap.waitingForFinishers && !finishedHandledRef.current) {
             finishedHandledRef.current = true;
             setShowPodiumStandings(snap.podiumCeremonyMode === 'none');
@@ -374,10 +445,18 @@ export default function RaceHUD({
         <div className="pointer-events-none absolute top-3 left-3 z-10 flex flex-col gap-1.5">
           <div className="bg-[#0B0D11]/92 border border-white/12 rounded-md px-3.5 py-2 flex items-center gap-4">
             <div>
-              <div className="text-[9px] uppercase tracking-wider text-slate-400">Pos</div>
+              <div className="text-[9px] uppercase tracking-wider text-slate-400">
+                {isTestDrive ? 'Mode' : 'Pos'}
+              </div>
               <div className="font-display text-xl font-bold text-white tabular-nums leading-tight">
-                P{telemetry.position}
-                <span className="text-xs text-slate-400 font-normal">/{telemetry.totalCars}</span>
+                {isTestDrive ? (
+                  <span className="text-cyan-300">TEST</span>
+                ) : (
+                  <>
+                    P{telemetry.position}
+                    <span className="text-xs text-slate-400 font-normal">/{telemetry.totalCars}</span>
+                  </>
+                )}
               </div>
             </div>
             <div className="h-7 w-px bg-white/10" />
@@ -385,7 +464,9 @@ export default function RaceHUD({
               <div className="text-[9px] uppercase tracking-wider text-slate-400">Lap</div>
               <div className="font-display text-xl font-bold text-white tabular-nums leading-tight">
                 {telemetry.lap}
-                <span className="text-xs text-slate-400 font-normal">/{telemetry.totalLaps}</span>
+                {!isTestDrive && (
+                  <span className="text-xs text-slate-400 font-normal">/{telemetry.totalLaps}</span>
+                )}
               </div>
             </div>
             <div className="h-7 w-px bg-white/10" />
@@ -421,34 +502,59 @@ export default function RaceHUD({
             </div>
           </div>
 
-          {/* Dynamic Weather & Wetness Readout */}
-          <div className="bg-[#0B0D11]/90 border border-white/12 rounded-md px-3 py-1.5 flex items-center gap-2.5 text-[11px]">
-            {telemetry.rainIntensity > 0.1 ? (
-              <CloudRain className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
-            ) : (
-              <Sun className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-            )}
-            <div className="font-medium text-white">{weatherLabel(telemetry.weatherPhase)}</div>
-            <span className="text-slate-500">·</span>
-            <div className="font-mono tabular-nums text-cyan-300">
-              Wet {Math.round(telemetry.trackWetness * 100)}%
+          {/* Dynamic Weather & Forecast Timeline Readout */}
+          <div className="bg-[#0B0D11]/90 border border-white/12 rounded-md px-3 py-1.5 flex flex-col gap-1 text-[11px]">
+            <div className="flex items-center gap-2">
+              {telemetry.rainIntensity > 0.1 ? (
+                <CloudRain className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
+              ) : (
+                <Sun className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+              )}
+              <div className="font-medium text-white">{weatherLabel(telemetry.weatherPhase)}</div>
+              <span className="text-slate-500">·</span>
+              <div className="font-mono tabular-nums text-cyan-300">
+                Wet {Math.round(telemetry.trackWetness * 100)}%
+              </div>
+              {telemetry.recommendedCompound && (
+                <>
+                  <span className="text-slate-500">·</span>
+                  <div
+                    className="font-mono font-bold tabular-nums"
+                    style={{ color: TIRE_COMPOUND_SPECS[telemetry.recommendedCompound].color }}
+                  >
+                    Rec {TIRE_COMPOUND_SPECS[telemetry.recommendedCompound].short}
+                  </div>
+                </>
+              )}
+              {telemetry.isMultiplayer && (
+                <>
+                  <span className="text-slate-500">·</span>
+                  <div className="flex items-center gap-1 font-mono tabular-nums text-emerald-300">
+                    <Wifi className="w-3 h-3 shrink-0" />
+                    <span>{telemetry.multiplayerPingMs ? `${telemetry.multiplayerPingMs} ms` : 'Live'}</span>
+                  </div>
+                </>
+              )}
             </div>
-            {telemetry.nextWeatherPhase && telemetry.weatherCountdownSec < 20 && (
-              <>
-                <span className="text-slate-500">·</span>
-                <div className="text-amber-300 font-mono tabular-nums">
-                  {weatherLabel(telemetry.nextWeatherPhase)} ({telemetry.weatherCountdownSec}s)
-                </div>
-              </>
-            )}
-            {telemetry.isMultiplayer && (
-              <>
-                <span className="text-slate-500">·</span>
-                <div className="flex items-center gap-1 font-mono tabular-nums text-emerald-300">
-                  <Wifi className="w-3 h-3 shrink-0" />
-                  <span>{telemetry.multiplayerPingMs ? `${telemetry.multiplayerPingMs} ms` : 'Live'}</span>
-                </div>
-              </>
+            {telemetry.weatherForecast && telemetry.weatherForecast.length > 0 && (
+              <div className="border-t border-white/10 pt-1 flex flex-col gap-0.5 text-[10px] font-mono tabular-nums text-slate-300">
+                {telemetry.weatherForecast.map((w, idx) => (
+                  <div key={`${w.phase}-${idx}`} className="flex items-center justify-between gap-2">
+                    <span className="text-slate-400">{idx === 0 ? 'Next' : 'Later'}</span>
+                    <span className="text-white font-medium">{weatherLabel(w.phase)}</span>
+                    <span className="text-amber-300">
+                      ~{w.startsInSec}s (L{w.estimatedLap})
+                    </span>
+                    <span className="text-cyan-300">{w.rainChancePct}%</span>
+                    <span
+                      className="font-bold"
+                      style={{ color: TIRE_COMPOUND_SPECS[w.recommendedCompound].color }}
+                    >
+                      {TIRE_COMPOUND_SPECS[w.recommendedCompound].short}
+                    </span>
+                  </div>
+                ))}
+              </div>
             )}
           </div>
 
@@ -909,33 +1015,53 @@ export default function RaceHUD({
         </div>
       )}
 
-      {/* Top-Right Stacked Cards below HUD controls: Voice Speakers, Mic Error & Team Radio (never overlap) */}
-      {(telemetry?.podiumCeremonyMode ?? 'none') === 'none' && !showPitPanel && (
+      {/* Top-Right Stacked Cards below HUD controls: Achievement Toast, Voice Speakers, Mic Error & Team Radio */}
+      {!showPitPanel && (
         (() => {
-          const activeSpeakers = isMultiplayer
-            ? (config.multiplayer?.gridOrder ?? [])
-                .filter((g) => {
-                  if (!g.isHuman || !g.uid) return false;
-                  if (g.uid === localUid) return voice.localSpeaking;
-                  return Boolean(voice.peers[g.uid]?.isSpeaking);
-                })
-                .map((g) => g.code)
-            : [];
-          const hasVoiceUi = isMultiplayer && (Boolean(voice.micError) || activeSpeakers.length > 0);
-          const hasRadio = Boolean(telemetry?.activeRadio);
+          const isHudActive = (telemetry?.podiumCeremonyMode ?? 'none') === 'none';
+          const activeSpeakers =
+            isHudActive && isMultiplayer
+              ? (config.multiplayer?.gridOrder ?? [])
+                  .filter((g) => {
+                    if (!g.isHuman || !g.uid) return false;
+                    if (g.uid === localUid) return voice.localSpeaking;
+                    return Boolean(voice.peers[g.uid]?.isSpeaking);
+                  })
+                  .map((g) => g.code)
+              : [];
+          const hasVoiceUi =
+            isHudActive && isMultiplayer && (Boolean(voice.micError) || activeSpeakers.length > 0);
+          const hasRadio = isHudActive && Boolean(telemetry?.activeRadio);
 
-          if (!hasVoiceUi && !hasRadio) return null;
+          if (!activeAchievementToast && !hasVoiceUi && !hasRadio) return null;
 
           return (
-            <div className="pointer-events-none absolute top-16 right-4 z-10 flex flex-col items-end gap-2">
-              {isMultiplayer && activeSpeakers.length > 0 && (
+            <div className="pointer-events-none absolute top-16 right-4 z-20 flex flex-col items-end gap-2">
+              {activeAchievementToast && (
+                <div className="w-80 bg-[#0B0D11]/95 border border-amber-400/55 rounded-lg px-3.5 py-2.5 shadow-2xl flex items-center gap-3">
+                  <AchievementMedallionSvg def={activeAchievementToast} isUnlocked size={38} />
+                  <div className="min-w-0 flex-1">
+                    <div className="text-[10px] font-mono uppercase tracking-wider text-amber-300 font-semibold">
+                      Achievement Unlocked
+                    </div>
+                    <div className="font-display text-xs font-bold text-white truncate">
+                      {activeAchievementToast.title}
+                    </div>
+                    <div className="text-[11px] text-slate-300 leading-tight truncate">
+                      {activeAchievementToast.description}
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {hasVoiceUi && activeSpeakers.length > 0 && (
                 <div className="bg-[#0B0D11]/92 border border-emerald-400/50 rounded-md px-2.5 py-1 flex items-center gap-1.5 text-[11px] font-mono text-emerald-300 shadow-lg">
                   <Volume2 className="w-3.5 h-3.5 shrink-0" />
                   <span>{activeSpeakers.join(' · ')}</span>
                 </div>
               )}
 
-              {isMultiplayer && voice.micError && (
+              {hasVoiceUi && voice.micError && (
                 <div className="pointer-events-auto bg-[#0B0D11]/94 border border-red-500/50 rounded-md px-3 py-1.5 flex items-center gap-2 text-[11px] text-red-200 shadow-lg">
                   <span>{voice.micError}</span>
                   <button
@@ -948,7 +1074,7 @@ export default function RaceHUD({
                 </div>
               )}
 
-              {telemetry?.activeRadio && (
+              {hasRadio && telemetry?.activeRadio && (
                 <div className="w-80 bg-[#0B0D11]/94 border border-white/15 rounded-md px-3.5 py-2.5 shadow-xl">
                   <div className="flex items-center justify-between text-[10px] font-mono uppercase tracking-wider mb-1">
                     <div className="flex items-center gap-1.5 text-white font-semibold">
@@ -990,6 +1116,17 @@ export default function RaceHUD({
               Mandatory 1-stop race (or +20s penalty)
             </div>
           )}
+          {telemetry.recommendedCompound && (
+            <div className="text-[11px] font-mono text-slate-300 flex items-center justify-between border-b border-white/10 pb-2">
+              <span>Engineer Call</span>
+              <span
+                className="font-semibold"
+                style={{ color: TIRE_COMPOUND_SPECS[telemetry.recommendedCompound].color }}
+              >
+                {TIRE_COMPOUND_SPECS[telemetry.recommendedCompound].label}
+              </span>
+            </div>
+          )}
           <div className="text-xs text-slate-400 flex items-center justify-between">
             <span>Next Pit Tire Compound:</span>
             <span className="font-mono text-[10px] text-slate-400">Keys 1–5 / T · D-Dn</span>
@@ -998,6 +1135,7 @@ export default function RaceHUD({
             {(Object.keys(TIRE_COMPOUND_SPECS) as TireCompound[]).map((comp, idx) => {
               const spec = TIRE_COMPOUND_SPECS[comp];
               const active = telemetry.nextPitCompound === comp;
+              const isRec = telemetry.recommendedCompound === comp;
               return (
                 <button
                   key={comp}
@@ -1005,7 +1143,9 @@ export default function RaceHUD({
                   className={`py-2 rounded border text-center cursor-pointer transition-colors ${
                     active
                       ? 'bg-[#1B202C] border-white text-white'
-                      : 'bg-[#0B0D11] border-white/10 text-slate-300 hover:border-white/30'
+                      : isRec
+                        ? 'bg-[#0B0D11] border-cyan-400/70 text-slate-200 hover:border-white'
+                        : 'bg-[#0B0D11] border-white/10 text-slate-300 hover:border-white/30'
                   }`}
                 >
                   <div
@@ -1013,7 +1153,9 @@ export default function RaceHUD({
                     style={{ backgroundColor: spec.color }}
                   />
                   <div className="font-mono text-xs font-bold">{spec.short}</div>
-                  <div className="font-mono text-[9px] text-slate-400">{idx + 1}</div>
+                  <div className={`font-mono text-[9px] ${isRec ? 'text-cyan-300' : 'text-slate-400'}`}>
+                    {isRec ? 'REC' : idx + 1}
+                  </div>
                 </button>
               );
             })}
@@ -1367,9 +1509,11 @@ export default function RaceHUD({
       {paused && !finishSummary && !dnfSummary && (
         <div className="absolute inset-0 z-30 bg-[#0B0D11]/85 flex items-center justify-center p-6">
           <div className="w-full max-w-md bg-[#131720] border border-white/15 rounded-xl p-6 space-y-4">
-            <h2 className="font-display text-2xl font-bold text-white">Race Paused</h2>
+            <h2 className="font-display text-2xl font-bold text-white">
+              {isTestDrive ? 'Test Drive Paused' : 'Race Paused'}
+            </h2>
             <p className="text-xs text-slate-400">
-              {circuit.name} · {config.laps} Laps
+              {circuit.name} · {isTestDrive ? 'Team Admin Engineering Test' : `${config.laps} Laps`}
             </p>
 
             <div className="grid grid-cols-2 gap-2.5 text-xs">
@@ -1422,7 +1566,7 @@ export default function RaceHUD({
                 onClick={togglePause}
                 className="flex-1 py-2.5 bg-[#E10600] hover:bg-[#c50500] text-white text-xs font-semibold uppercase rounded-md cursor-pointer"
               >
-                Resume Race
+                {isTestDrive ? 'Resume Test' : 'Resume Race'}
               </button>
               {!isMultiplayer && (
                 <button
@@ -1434,9 +1578,9 @@ export default function RaceHUD({
               )}
               <button
                 onClick={isMultiplayer ? (onReturnToMultiplayerRoom ?? onExitToPaddock) : onExitToPaddock}
-                className="py-2.5 px-4 bg-[#1B202C] hover:bg-[#252c3b] border border-white/15 text-slate-200 text-xs font-semibold uppercase rounded-md cursor-pointer"
+                className="py-2.5 px-4 bg-[#1B202C] hover:bg-[#252c3b] border border-white/15 text-slate-200 text-xs font-semibold uppercase rounded-md cursor-pointer whitespace-nowrap"
               >
-                {isMultiplayer ? 'Room Lobby' : 'Paddock'}
+                {isMultiplayer ? 'Room Lobby' : isTestDrive ? 'Team Admin Garage' : 'Paddock'}
               </button>
             </div>
           </div>
@@ -1618,63 +1762,102 @@ export default function RaceHUD({
         </div>
       )}
 
-      {/* Live 3D Podium Trophy Celebration Bottom Dock */}
+      {/* Rolling Cool-Down Lap Cinematic Car Shot Bottom Dock */}
       {finishSummary &&
         finishSummary.podiumCeremonyMode !== 'none' &&
         !showPodiumStandings &&
         !showPostRaceAnalytics && (
         <div className="absolute inset-x-0 bottom-5 z-30 flex justify-center px-6">
-          <div className="w-full max-w-4xl bg-[#0B0D11]/92 border border-amber-400/35 rounded-xl px-6 py-4 shadow-2xl flex flex-wrap items-center justify-between gap-4">
-            <div className="flex items-center gap-4">
-              <div className="w-11 h-11 rounded-lg bg-amber-500/15 border border-amber-400/40 flex items-center justify-center shrink-0">
-                {finishSummary.position === 1 ? (
-                  <Trophy className="w-6 h-6 text-amber-400" />
-                ) : (
-                  <Award className="w-6 h-6 text-slate-200" />
-                )}
+          <div className="w-full max-w-5xl bg-[#0B0D11]/92 border border-amber-400/35 rounded-xl px-5 py-4 shadow-2xl space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-4">
+              <div className="flex items-center gap-4">
+                <div className="w-11 h-11 rounded-lg bg-amber-500/15 border border-amber-400/40 flex items-center justify-center shrink-0">
+                  {finishSummary.position === 1 ? (
+                    <Trophy className="w-6 h-6 text-amber-400" />
+                  ) : (
+                    <Award className="w-6 h-6 text-slate-200" />
+                  )}
+                </div>
+                <div>
+                  <div className="text-xs text-amber-300 font-mono uppercase tracking-wider">
+                    {finishSummary.position === 1
+                      ? 'Grand Prix Winner · Rolling Cool-Down Lap'
+                      : `Podium P${finishSummary.position} · Rolling Cool-Down Lap`}
+                  </div>
+                  <div className="font-display text-xl font-bold text-white">
+                    {finishSummary.position === 1
+                      ? `${circuit.name} Victory Lap`
+                      : `${circuit.name} Top 3 Finish`}
+                  </div>
+                </div>
               </div>
-              <div>
-                <div className="text-xs text-amber-300 font-mono uppercase tracking-wider">
-                  {finishSummary.position === 1
-                    ? 'Grand Prix Winner · Championship Trophy'
-                    : `Podium Finish P${finishSummary.position} · ${circuit.name}`}
+
+              <div className="flex flex-wrap items-center gap-2 font-mono tabular-nums text-xs">
+                <div className="text-right mr-2">
+                  <div className="text-emerald-400 font-semibold">
+                    Best {formatClock(finishSummary.bestLapTime)}
+                  </div>
+                  <div className="text-slate-400">
+                    Penalties +{finishSummary.penaltiesSec}s
+                  </div>
                 </div>
-                <div className="font-display text-xl font-bold text-white">
-                  {finishSummary.position === 1
-                    ? `${circuit.name} Champion`
-                    : `Finished P${finishSummary.position} on the Podium`}
-                </div>
+                <button
+                  onClick={() => setShowPostRaceAnalytics(true)}
+                  className="px-4 py-2 bg-[#1B202C] hover:bg-[#252c3b] border border-cyan-500/40 text-cyan-200 text-xs font-semibold uppercase tracking-wide rounded-md cursor-pointer flex items-center gap-1.5 whitespace-nowrap"
+                >
+                  <Activity className="w-3.5 h-3.5" />
+                  Race Analytics
+                </button>
+                <button
+                  onClick={() => setShowPodiumStandings(true)}
+                  className="px-4 py-2 bg-[#1B202C] hover:bg-[#252c3b] border border-white/15 text-white text-xs font-semibold uppercase tracking-wide rounded-md cursor-pointer whitespace-nowrap"
+                >
+                  Race Classification
+                </button>
+                <button
+                  onClick={isMultiplayer ? (onReturnToMultiplayerRoom ?? onExitToPaddock) : onExitToPaddock}
+                  className="px-5 py-2 bg-[#E10600] hover:bg-[#c50500] text-white text-xs font-semibold uppercase tracking-wide rounded-md cursor-pointer whitespace-nowrap"
+                >
+                  {isMultiplayer ? 'Return to Room' : isTestDrive ? 'Team Admin Garage' : 'Return to Paddock'}
+                </button>
               </div>
             </div>
 
-            <div className="flex flex-wrap items-center gap-2.5 font-mono tabular-nums text-xs">
-              <div className="text-right mr-2">
-                <div className="text-emerald-400 font-semibold">
-                  Best {formatClock(finishSummary.bestLapTime)}
-                </div>
-                <div className="text-slate-400">
-                  Penalties +{finishSummary.penaltiesSec}s
-                </div>
+            {/* Cool-Down Lap Camera Director Controls */}
+            <div className="flex flex-wrap items-center justify-between gap-3 pt-2.5 border-t border-white/10 text-xs">
+              <div className="flex items-center gap-2 font-mono text-slate-300">
+                <Camera className="w-3.5 h-3.5 text-cyan-400" />
+                <span>Cool-Down Broadcast Director:</span>
+                <span className="text-cyan-300 uppercase font-semibold">
+                  {telemetry?.coolDownShotMode ?? 'helicopter'}
+                </span>
               </div>
-              <button
-                onClick={() => setShowPostRaceAnalytics(true)}
-                className="px-4 py-2 bg-[#1B202C] hover:bg-[#252c3b] border border-cyan-500/40 text-cyan-200 text-xs font-semibold uppercase tracking-wide rounded-md cursor-pointer flex items-center gap-1.5 whitespace-nowrap"
-              >
-                <Activity className="w-3.5 h-3.5" />
-                Race Analytics
-              </button>
-              <button
-                onClick={() => setShowPodiumStandings(true)}
-                className="px-4 py-2 bg-[#1B202C] hover:bg-[#252c3b] border border-white/15 text-white text-xs font-semibold uppercase tracking-wide rounded-md cursor-pointer whitespace-nowrap"
-              >
-                Race Classification
-              </button>
-              <button
-                onClick={isMultiplayer ? (onReturnToMultiplayerRoom ?? onExitToPaddock) : onExitToPaddock}
-                className="px-5 py-2 bg-[#E10600] hover:bg-[#c50500] text-white text-xs font-semibold uppercase tracking-wide rounded-md cursor-pointer whitespace-nowrap"
-              >
-                {isMultiplayer ? 'Return to Room' : 'Return to Paddock'}
-              </button>
+              <div className="flex items-center rounded-md border border-white/15 bg-[#0B0D11] p-0.5 font-mono text-[11px]">
+                {(
+                  [
+                    { id: 'auto', label: 'Auto Cut' },
+                    { id: 'helicopter', label: 'Helicopter' },
+                    { id: 'trackside', label: 'Trackside Pan' },
+                    { id: 'rolling', label: 'Rolling Car' },
+                  ] as const
+                ).map((cam) => (
+                  <button
+                    key={cam.id}
+                    type="button"
+                    onClick={() => {
+                      setCoolDownCamMode(cam.id);
+                      engineRef.current?.setCoolDownShotMode(cam.id);
+                    }}
+                    className={`px-2.5 py-1 rounded cursor-pointer transition-colors ${
+                      coolDownCamMode === cam.id
+                        ? 'bg-[#E10600] text-white font-semibold'
+                        : 'text-slate-400 hover:text-white'
+                    }`}
+                  >
+                    {cam.label}
+                  </button>
+                ))}
+              </div>
             </div>
           </div>
         </div>
@@ -1811,7 +1994,7 @@ export default function RaceHUD({
                     onClick={() => setShowPodiumStandings(false)}
                     className="px-4 py-2.5 bg-[#1B202C] hover:bg-[#252c3b] border border-white/15 text-white text-xs font-semibold uppercase tracking-wide rounded-md cursor-pointer whitespace-nowrap"
                   >
-                    Watch Trophy Celebration
+                    Watch Cool-Down Lap
                   </button>
                 )}
                 {isDnfModal && !isMultiplayer && (
@@ -1839,7 +2022,7 @@ export default function RaceHUD({
                     onClick={isDnfModal ? handleDnfExitToPaddock : onExitToPaddock}
                     className="px-5 py-2.5 bg-[#E10600] hover:bg-[#c50500] text-white text-xs font-semibold uppercase tracking-wide rounded-md cursor-pointer whitespace-nowrap"
                   >
-                    Return to Paddock
+                    {isTestDrive ? 'Team Admin Garage' : 'Return to Paddock'}
                   </button>
                 )}
               </div>

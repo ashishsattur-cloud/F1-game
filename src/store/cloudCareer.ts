@@ -24,12 +24,14 @@ import {
 } from '../types/game';
 import { FriendSnapshot, FriendshipDoc, RoomInviteDoc } from '../types/multiplayer';
 import { CIRCUIT_ORDER, TEAMS } from '../data/teamsAndCircuits';
+import { sanitizeTeamAdminConfig } from '../data/teamAdminPresets';
 import {
   buildInitialStandings,
   computeConstructorStandings,
   createNewCareer,
   DEFAULT_ASSISTS,
   DEFAULT_GAMEPAD_MAPPING,
+  sanitizeAchievements,
   sanitizeDriverCode,
   sanitizeDriverNumber,
 } from './careerStore';
@@ -172,6 +174,8 @@ function hydrateCareerDoc(
     raceHistory: migratedHistory,
     bestLapsByCircuit: parsed.bestLapsByCircuit ?? {},
     lastSeasonSummary: parsed.lastSeasonSummary ?? null,
+    achievements: sanitizeAchievements(parsed.achievements),
+    teamAdminConfig: sanitizeTeamAdminConfig(parsed.teamAdminConfig),
   };
 }
 
@@ -204,6 +208,8 @@ function buildCareerSaveDocPayload(
     raceHistory: (career.raceHistory ?? []).slice(0, 24),
     bestLapsByCircuit: career.bestLapsByCircuit ?? {},
     lastSeasonSummary: career.lastSeasonSummary ?? null,
+    achievements: sanitizeAchievements(career.achievements),
+    teamAdminConfig: sanitizeTeamAdminConfig(career.teamAdminConfig),
     assists: sanitizeAssists(assists),
     updatedAt: serverTimestamp(),
   };

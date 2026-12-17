@@ -23,7 +23,58 @@ export type CircuitId =
 
 import type { MultiplayerRaceLaunchPayload } from './multiplayer.ts';
 
-export type SessionType = 'quick_race' | 'qualifying' | 'career_race' | 'multiplayer_race';
+export type SessionType =
+  | 'quick_race'
+  | 'qualifying'
+  | 'career_race'
+  | 'multiplayer_race'
+  | 'test_drive';
+
+export type CoolDownShotMode = 'auto' | 'helicopter' | 'trackside' | 'rolling';
+
+export type FrontWingSpec = 'low_drag' | 'balanced' | 'high_downforce';
+export type SidepodSpec = 'slim_zero' | 'downwash' | 'high_cooling';
+export type RearWingSpec = 'low_drag' | 'medium_biplane' | 'max_downforce';
+export type FloorSpec = 'high_clearance' | 'balanced_venturi' | 'extreme_seal';
+export type PowerUnitSpec = 'quali_peak' | 'balanced_hybrid' | 'endurance_ers';
+export type GearSpacingPreset = 'short_accel' | 'balanced' | 'long_top_speed';
+
+export interface TeamAdminBuildSpecs {
+  frontWingSpec: FrontWingSpec;
+  sidepodSpec: SidepodSpec;
+  rearWingSpec: RearWingSpec;
+  floorSpec: FloorSpec;
+  powerUnitSpec: PowerUnitSpec;
+}
+
+export interface TeamAdminSetup {
+  frontWingAngle: number; // 1..50
+  rearWingAngle: number; // 1..50
+  finalDriveRatio: number; // 0.88..1.14
+  gearSpacing: GearSpacingPreset;
+  diffOnThrottle: number; // 50..100 %
+  diffOffThrottle: number; // 40..90 %
+  frontRideHeightMm: number; // 15..45 mm
+  rearRideHeightMm: number; // 35..75 mm
+  frontSuspStiffness: number; // 1..10
+  rearSuspStiffness: number; // 1..10
+  frontCamberDeg: number; // -3.8..-1.8
+  rearCamberDeg: number; // -2.4..-0.8
+  brakeBiasPct: number; // 52..62 %
+  brakeDuctCooling: number; // 1..5
+  ballastFrontPct: number; // 44..48 %
+}
+
+export interface TeamAdminConfig {
+  useCustomCarInRaces: boolean;
+  customTeamName: string;
+  customShortName: string;
+  primaryColor: string;
+  secondaryColor: string;
+  accentColor: string;
+  build: TeamAdminBuildSpecs;
+  setup: TeamAdminSetup;
+}
 
 export interface GamepadInputSource {
   type: 'button' | 'axis';
@@ -209,6 +260,15 @@ export interface RaceAnalyticsReport {
   weatherTimeline: Array<{ lap: number; phase: WeatherPhase; wetnessPct: number }>;
 }
 
+export interface WeatherForecastWindow {
+  phase: WeatherPhase;
+  startsInSec: number;
+  estimatedLap: number;
+  durationSec: number;
+  rainChancePct: number;
+  recommendedCompound: TireCompound;
+}
+
 export interface TelemetrySnapshot {
   speedKmh: number;
   gear: number; // -1 = R, 0 = N, 1..8
@@ -249,6 +309,8 @@ export interface TelemetrySnapshot {
   weatherPhase: WeatherPhase;
   nextWeatherPhase: WeatherPhase | null;
   weatherCountdownSec: number;
+  weatherForecast?: WeatherForecastWindow[];
+  recommendedCompound?: TireCompound;
   trackWetness: number; // 0 - 1
   rainIntensity: number; // 0 - 1
   damage: DamageState;
@@ -259,6 +321,7 @@ export interface TelemetrySnapshot {
   playerRetired: boolean;
   dnfReason: string | null;
   podiumCeremonyMode: 'none' | 'victory' | 'podium';
+  coolDownShotMode?: 'helicopter' | 'trackside' | 'rolling';
   countdownLights: number; // 0..5 red lights, -1 = lights out!
   cameraMode: CameraMode;
   gamepadConnected: boolean;
@@ -301,6 +364,9 @@ export interface TelemetrySnapshot {
   multiplayerPingMs?: number;
   waitingForFinishers?: boolean;
   dnfSpectateReadyInSec?: number;
+  hadPurpleSector?: boolean;
+  maxSpeedKmhReached?: number;
+  hadWetConditions?: boolean;
 }
 
 export interface RnDLevels {
@@ -375,6 +441,8 @@ export interface CareerState {
   raceHistory: CareerRaceRecord[];
   bestLapsByCircuit: Partial<Record<CircuitId, number>>;
   lastSeasonSummary: SeasonChampionSummary | null;
+  achievements: Record<string, number>; // achievementId -> epoch ms unlocked
+  teamAdminConfig: TeamAdminConfig;
 }
 
 export interface RaceLaunchConfig {
@@ -389,6 +457,7 @@ export interface RaceLaunchConfig {
   driverCode: string;
   driverNumber: number;
   multiplayer?: MultiplayerRaceLaunchPayload;
+  teamAdminConfig?: TeamAdminConfig;
 }
 
 export interface CloudAccountMeta {

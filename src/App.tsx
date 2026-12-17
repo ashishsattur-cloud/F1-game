@@ -22,6 +22,10 @@ import {
   saveCareer,
 } from './store/careerStore';
 import {
+  evaluateCareerStateAchievements,
+  evaluatePostRaceAchievements,
+} from './data/achievements';
+import {
   acceptFriendRequest,
   fetchFriendDriverProfiles,
   hydrateUserAccountAndCareer,
@@ -350,8 +354,18 @@ export default function App() {
   };
 
   const handleUpdateCareer = (next: CareerState) => {
-    setCareer(next);
-    saveCareer(next);
+    const unlockedIds = evaluateCareerStateAchievements(next, next.achievements);
+    let finalNext = next;
+    if (unlockedIds.length > 0) {
+      const now = Date.now();
+      const nextAch = { ...next.achievements };
+      for (const id of unlockedIds) {
+        if (!nextAch[id]) nextAch[id] = now;
+      }
+      finalNext = { ...next, achievements: nextAch };
+    }
+    setCareer(finalNext);
+    saveCareer(finalNext);
     if (!accountMetaRef.current) return;
     if (careerDebounceRef.current !== null) {
       window.clearTimeout(careerDebounceRef.current);
@@ -359,22 +373,64 @@ export default function App() {
     setCloudSyncStatus('saving');
     careerDebounceRef.current = window.setTimeout(() => {
       careerDebounceRef.current = null;
-      void persistCloudSnapshot(next, assistsRef.current, activeRaceRef.current ? 'in_race' : 'in_paddock');
+      void persistCloudSnapshot(
+        finalNext,
+        assistsRef.current,
+        activeRaceRef.current ? 'in_race' : 'in_paddock'
+      );
     }, 1800);
   };
+
+  const handleUnlockAchievements = useCallback((ids: string[]) => {
+    if (ids.length === 0) return;
+    const prev = careerRef.current;
+    const now = Date.now();
+    let changed = false;
+    const nextAch = { ...prev.achievements };
+    for (const id of ids) {
+      if (!nextAch[id]) {
+        nextAch[id] = now;
+        changed = true;
+      }
+    }
+    if (!changed) return;
+    const updated: CareerState = { ...prev, achievements: nextAch };
+    careerRef.current = updated;
+    setCareer(updated);
+    saveCareer(updated);
+    if (!accountMetaRef.current) return;
+    if (careerDebounceRef.current !== null) {
+      window.clearTimeout(careerDebounceRef.current);
+    }
+    setCloudSyncStatus('saving');
+    careerDebounceRef.current = window.setTimeout(() => {
+      careerDebounceRef.current = null;
+      void persistCloudSnapshot(
+        careerRef.current,
+        assistsRef.current,
+        activeRaceRef.current ? 'in_race' : 'in_paddock'
+      );
+    }, 1200);
+  }, [persistCloudSnapshot]);
 
   const handleResetCareer = () => {
     const cleanName = careerRef.current.driverName || accountMeta?.displayName || 'Alex Mercer';
     const cleanCode = sanitizeDriverCode(careerRef.current.driverCode || cleanName.slice(0, 3));
     const fresh = createNewCareer(cleanName, cleanCode, careerRef.current.driverNumber);
-    setCareer(fresh);
-    saveCareer(fresh);
+    // Preserve custom engineering & earned achievements across career season reset
+    const preserved: CareerState = {
+      ...fresh,
+      achievements: careerRef.current.achievements,
+      teamAdminConfig: careerRef.current.teamAdminConfig,
+    };
+    setCareer(preserved);
+    saveCareer(preserved);
     if (!accountMetaRef.current) return;
     if (careerDebounceRef.current !== null) {
       window.clearTimeout(careerDebounceRef.current);
       careerDebounceRef.current = null;
     }
-    void persistCloudSnapshot(fresh, assistsRef.current, 'in_paddock');
+    void persistCloudSnapshot(preserved, assistsRef.current, 'in_paddock');
   };
 
   const handleUpdateAssists = (next: AssistSettings) => {
@@ -405,7 +461,23 @@ export default function App() {
         snap.weatherPhase,
         snap.fastestLapDriverId
       );
-      setCareer(res.updated);
+      let finalCareer = res.updated;
+      const postUnlocked = evaluatePostRaceAchievements(
+        snap,
+        activeRace,
+        finalCareer,
+        finalCareer.achievements
+      );
+      if (postUnlocked.length > 0) {
+        const now = Date.now();
+        const nextAch = { ...finalCareer.achievements };
+        for (const def of postUnlocked) {
+          if (!nextAch[def.id]) nextAch[def.id] = now;
+        }
+        finalCareer = { ...finalCareer, achievements: nextAch };
+        saveCareer(finalCareer);
+      }
+      setCareer(finalCareer);
       setLastCareerPayout({
         creditsEarned: res.creditsEarned,
         pointsEarned: res.pointsEarned,
@@ -417,18 +489,40 @@ export default function App() {
           window.clearTimeout(careerDebounceRef.current);
           careerDebounceRef.current = null;
         }
-        void persistCloudSnapshot(res.updated, assistsRef.current, 'in_paddock');
+        void persistCloudSnapshot(finalCareer, assistsRef.current, 'in_paddock');
       }
-    } else if (snap.bestLapTime !== null) {
-      const prev = careerRef.current.bestLapsByCircuit[activeRace.circuitId];
-      if (prev === undefined || snap.bestLapTime < prev) {
-        const updated: CareerState = {
-          ...careerRef.current,
-          bestLapsByCircuit: {
-            ...careerRef.current.bestLapsByCircuit,
-            [activeRace.circuitId]: snap.bestLapTime,
-          },
-        };
+    } else {
+      let updated = careerRef.current;
+      let changed = false;
+      if (snap.bestLapTime !== null && activeRace.mode !== 'test_drive') {
+        const prev = updated.bestLapsByCircuit[activeRace.circuitId];
+        if (prev === undefined || snap.bestLapTime < prev) {
+          updated = {
+            ...updated,
+            bestLapsByCircuit: {
+              ...updated.bestLapsByCircuit,
+              [activeRace.circuitId]: snap.bestLapTime,
+            },
+          };
+          changed = true;
+        }
+      }
+      const postUnlocked = evaluatePostRaceAchievements(
+        snap,
+        activeRace,
+        updated,
+        updated.achievements
+      );
+      if (postUnlocked.length > 0) {
+        const now = Date.now();
+        const nextAch = { ...updated.achievements };
+        for (const def of postUnlocked) {
+          if (!nextAch[def.id]) nextAch[def.id] = now;
+        }
+        updated = { ...updated, achievements: nextAch };
+        changed = true;
+      }
+      if (changed) {
         setCareer(updated);
         saveCareer(updated);
         if (accountMetaRef.current) {
@@ -487,6 +581,11 @@ export default function App() {
   };
 
   const handleExitRace = () => {
+    if (activeRaceRef.current?.mode === 'test_drive') {
+      setPaddockTab('team_admin');
+    } else {
+      setPaddockTab(currentHubTab);
+    }
     setActiveRace(null);
     if (accountMetaRef.current) {
       void updateDriverPresence(accountMetaRef.current.uid, 'in_paddock', true);
@@ -592,6 +691,8 @@ export default function App() {
         upgrades={upgrades}
         assists={assists}
         localUid={accountMeta?.uid}
+        unlockedAchievements={career.achievements}
+        onUnlockAchievements={handleUnlockAchievements}
         onUpdateAssists={handleUpdateAssists}
         onRaceFinished={handleRaceFinished}
         onRestartRace={() => setRaceSessionKey((k) => k + 1)}
@@ -632,9 +733,16 @@ export default function App() {
           void persistCloudSnapshot(career, assists, 'in_paddock');
         }}
         onLaunchRace={(cfg) => {
+          const adminCfg = careerRef.current.teamAdminConfig;
+          const shouldApplyAdmin =
+            cfg.mode === 'test_drive' ||
+            (cfg.mode !== 'multiplayer_race' && Boolean(adminCfg?.useCustomCarInRaces));
+          const finalCfg: RaceLaunchConfig = shouldApplyAdmin
+            ? { ...cfg, teamAdminConfig: cfg.teamAdminConfig ?? adminCfg }
+            : cfg;
           setLastCareerPayout(null);
           setRaceSessionKey((k) => k + 1);
-          setActiveRace(cfg);
+          setActiveRace(finalCfg);
           if (accountMetaRef.current) {
             void updateDriverPresence(accountMetaRef.current.uid, 'in_race', true);
           }

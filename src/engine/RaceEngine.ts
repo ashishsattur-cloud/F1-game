@@ -4,6 +4,7 @@ import type {
   AssistSettings,
   BenchmarkLapEntry,
   CameraMode,
+  CoolDownShotMode,
   DamageState,
   LapAnalyticsEntry,
   RaceAnalyticsReport,
@@ -15,6 +16,7 @@ import type {
   TelemetrySnapshot,
   TireCompound,
   TireStintEntry,
+  WeatherForecastWindow,
   WeatherPhase,
 } from '../types/game';
 import type {
@@ -24,6 +26,10 @@ import type {
   MultiplayerStandingEntry,
 } from '../types/multiplayer';
 import { CIRCUITS, TEAMS, TIRE_COMPOUND_SPECS } from '../data/teamsAndCircuits';
+import {
+  computeTeamAdminDerivedSpecs,
+  type DerivedSetupPhysics,
+} from '../data/teamAdminPresets';
 import { createProceduralTextures, TextureBundle } from './textures';
 import { buildF1CarModel, F1CarRig } from './carModel';
 import { buildCircuit, BuiltTrack } from './trackBuilder';
@@ -114,13 +120,20 @@ interface DebrisParticle {
 }
 
 const CAMERA_MODES: CameraMode[] = ['chase', 'tcam', 'cockpit', 'nose', 'broadcast'];
-const WEATHER_CYCLE: WeatherPhase[] = ['clear', 'overcast', 'light_rain', 'heavy_rain', 'overcast', 'clear'];
 const TIRE_COMPOUND_CYCLE: TireCompound[] = ['soft', 'medium', 'hard', 'inter', 'wet'];
+
+interface WeatherPlanSegment {
+  phase: WeatherPhase;
+  durationSec: number;
+  rainChancePct: number;
+}
 
 // Pre-allocated scratch vectors for zero-GC render loop
 const _v1 = new THREE.Vector3();
 const _v2 = new THREE.Vector3();
 const _v3 = new THREE.Vector3();
+const _v4 = new THREE.Vector3();
+const _v5 = new THREE.Vector3();
 const _camTarget = new THREE.Vector3();
 const _camPos = new THREE.Vector3();
 const _skyColorA = new THREE.Color();
@@ -198,6 +211,13 @@ export class RaceEngine {
   private racePhase: 'countdown' | 'racing' | 'pitting' | 'finished' | 'dnf' = 'countdown';
   private podiumCeremonyMode: 'none' | 'victory' | 'podium' = 'none';
   private podiumElapsed = 0;
+  private coolDownShotMode: CoolDownShotMode = 'auto';
+  private activeCoolDownShot: 'helicopter' | 'trackside' | 'rolling' = 'helicopter';
+  private coolDownTracksideSampleIdx = -999;
+  private coolDownTracksideAnchor = new THREE.Vector3();
+  private playerDerivedSetup: DerivedSetupPhysics | null = null;
+  private hadPurpleSector = false;
+  private hadWetConditions = false;
   private countdownTimer = 0;
   private lastCountdownLight = 0;
   private raceElapsed = 0;
@@ -211,10 +231,13 @@ export class RaceEngine {
   private pitGuidedStage: 'none' | 'entry' | 'box' | 'exit' = 'none';
   private pitPenaltySec = 0;
 
-  // Weather state
+  // Weather state (1-2 realistic synoptic fronts in dynamic mode)
   private weatherPhase: WeatherPhase = 'clear';
-  private weatherCycleIdx = 0;
-  private weatherTimer = 35;
+  private weatherPlan: WeatherPlanSegment[] = [];
+  private weatherPlanIdx = 0;
+  private weatherTimer = 9999;
+  private weatherAlertIdx = -1;
+  private dryingRadioSent = false;
   private rainIntensity = 0;
   private trackWetness = 0;
   private rainPoints!: THREE.Points;
@@ -230,6 +253,7 @@ export class RaceEngine {
   private sparkTexture?: THREE.CanvasTexture;
   private resizeObserver?: ResizeObserver;
   private debrisPool: DebrisParticle[] = [];
+  private debrisCursor = 0;
   private debrisGroup = new THREE.Group();
   private debrisGeo?: THREE.BoxGeometry;
   private debrisMat?: THREE.MeshStandardMaterial;
@@ -495,12 +519,133 @@ export class RaceEngine {
     this.renderer.setSize(w, h);
   };
 
+  private buildDynamicWeatherPlan(): WeatherPlanSegment[] {
+    const circuitDef = CIRCUITS[this.config.circuitId];
+    const estRaceSec = Math.max(150, this.config.laps * circuitDef.targetLapTimeSec);
+    const twoFronts = this.config.laps >= 4 && Math.random() < 0.65;
+
+    if (!twoFronts) {
+      // Single coherent synoptic rain band moving across the circuit
+      const peakRain: WeatherPhase = Math.random() < 0.45 ? 'heavy_rain' : 'light_rain';
+      const leadDry = Math.max(36, Math.round(estRaceSec * (0.28 + Math.random() * 0.08)));
+      const buildOvercast = Math.max(24, Math.round(estRaceSec * 0.16));
+      const rainDur = Math.max(44, Math.round(estRaceSec * 0.32));
+      const trailOvercast = Math.max(26, Math.round(estRaceSec * 0.14));
+      return [
+        { phase: 'clear', durationSec: leadDry, rainChancePct: 12 },
+        { phase: 'overcast', durationSec: buildOvercast, rainChancePct: 55 },
+        { phase: peakRain, durationSec: rainDur, rainChancePct: peakRain === 'heavy_rain' ? 95 : 85 },
+        { phase: 'overcast', durationSec: trailOvercast, rainChancePct: 35 },
+        { phase: 'clear', durationSec: 360, rainChancePct: 8 },
+      ];
+    }
+
+    // Two distinct weather fronts (e.g. passing shower -> brief drying -> heavier second squall)
+    const front1Dur = Math.max(38, Math.round(estRaceSec * 0.22));
+    const breakDur = Math.max(30, Math.round(estRaceSec * 0.18));
+    const front2: WeatherPhase = Math.random() < 0.6 ? 'heavy_rain' : 'light_rain';
+    return [
+      { phase: 'clear', durationSec: Math.max(34, Math.round(estRaceSec * 0.20)), rainChancePct: 15 },
+      { phase: 'overcast', durationSec: Math.max(22, Math.round(estRaceSec * 0.12)), rainChancePct: 50 },
+      { phase: 'light_rain', durationSec: front1Dur, rainChancePct: 85 },
+      { phase: 'overcast', durationSec: breakDur, rainChancePct: 45 },
+      { phase: front2, durationSec: Math.max(40, Math.round(estRaceSec * 0.24)), rainChancePct: front2 === 'heavy_rain' ? 96 : 84 },
+      { phase: 'overcast', durationSec: 36, rainChancePct: 30 },
+      { phase: 'clear', durationSec: 360, rainChancePct: 10 },
+    ];
+  }
+
+  private getRecommendedCompound(lapsRemaining: number): TireCompound {
+    // Check imminent incoming rain within 22s so drivers/AI don't pit onto slicks right before rain
+    let effectiveWet = this.trackWetness;
+    if (this.isMultiplayer && this.mpNextWeatherPhase && this.mpWeatherCountdownSec <= 22) {
+      if (this.mpNextWeatherPhase === 'heavy_rain') effectiveWet = Math.max(effectiveWet, 0.72);
+      else if (this.mpNextWeatherPhase === 'light_rain') effectiveWet = Math.max(effectiveWet, 0.42);
+    } else if (
+      this.config.weatherPreset === 'dynamic' &&
+      this.weatherPlanIdx + 1 < this.weatherPlan.length &&
+      this.weatherTimer <= 22
+    ) {
+      const nextPh = this.weatherPlan[this.weatherPlanIdx + 1].phase;
+      if (nextPh === 'heavy_rain') effectiveWet = Math.max(effectiveWet, 0.72);
+      else if (nextPh === 'light_rain') effectiveWet = Math.max(effectiveWet, 0.42);
+    }
+
+    if (effectiveWet >= 0.68) return 'wet';
+    if (effectiveWet >= 0.28) return 'inter';
+    if (lapsRemaining <= 2) return 'soft';
+    if (lapsRemaining <= 5) return 'medium';
+    return 'hard';
+  }
+
+  private getWeatherForecastWindows(): WeatherForecastWindow[] {
+    const circuitDef = CIRCUITS[this.config.circuitId];
+    const lapSec = Math.max(25, circuitDef.targetLapTimeSec);
+    const curLap = Math.min(this.playerAgent?.lap ?? 1, this.config.laps);
+
+    if (this.isMultiplayer) {
+      if (!this.mpNextWeatherPhase) return [];
+      const eta = Math.max(0, Math.round(this.mpWeatherCountdownSec));
+      const nextPh = this.mpNextWeatherPhase;
+      return [
+        {
+          phase: nextPh,
+          startsInSec: eta,
+          estimatedLap: Math.min(this.config.laps, Math.max(curLap, Math.round(curLap + eta / lapSec))),
+          durationSec: 45,
+          rainChancePct:
+            nextPh === 'heavy_rain' ? 95 : nextPh === 'light_rain' ? 85 : nextPh === 'overcast' ? 45 : 10,
+          recommendedCompound:
+            nextPh === 'heavy_rain' ? 'wet' : nextPh === 'light_rain' ? 'inter' : 'medium',
+        },
+      ];
+    }
+
+    if (this.config.weatherPreset !== 'dynamic' || this.weatherPlan.length === 0) {
+      return [];
+    }
+
+    const out: WeatherForecastWindow[] = [];
+    let accSec = Math.max(0, this.weatherTimer);
+    for (let i = this.weatherPlanIdx + 1; i < this.weatherPlan.length && out.length < 2; i++) {
+      const seg = this.weatherPlan[i];
+      const startsInSec = Math.max(1, Math.round(accSec));
+      const estLap = Math.min(
+        this.config.laps,
+        Math.max(curLap, Math.round(curLap + startsInSec / lapSec))
+      );
+      const recComp: TireCompound =
+        seg.phase === 'heavy_rain'
+          ? 'wet'
+          : seg.phase === 'light_rain'
+            ? 'inter'
+            : seg.phase === 'overcast'
+              ? this.trackWetness > 0.3
+                ? 'inter'
+                : 'medium'
+              : 'medium';
+      out.push({
+        phase: seg.phase,
+        startsInSec,
+        estimatedLap: estLap,
+        durationSec: Math.round(seg.durationSec),
+        rainChancePct: seg.rainChancePct,
+        recommendedCompound: recComp,
+      });
+      accSec += seg.durationSec;
+    }
+    return out;
+  }
+
   private initWeatherAndParticles() {
     if (this.config.weatherPreset === 'dynamic') {
-      this.weatherPhase = 'clear';
-      this.weatherCycleIdx = 0;
-      this.weatherTimer = 28;
+      this.weatherPlan = this.buildDynamicWeatherPlan();
+      this.weatherPlanIdx = 0;
+      this.weatherPhase = this.weatherPlan[0].phase;
+      this.weatherTimer = this.weatherPlan[0].durationSec;
     } else {
+      this.weatherPlan = [];
+      this.weatherPlanIdx = 0;
       this.weatherPhase = this.config.weatherPreset;
       this.weatherTimer = 9999;
     }
@@ -514,6 +659,24 @@ export class RaceEngine {
     } else if (this.weatherPhase === 'overcast') {
       this.rainIntensity = 0;
       this.trackWetness = 0.1;
+    }
+
+    // Pre-allocate fixed carbon-fiber debris ring buffer (zero per-crash Mesh allocations)
+    const maxDebris = 28;
+    this.debrisGeo = new THREE.BoxGeometry(0.18, 0.04, 0.24);
+    this.debrisMat = new THREE.MeshStandardMaterial({ color: 0x161920, roughness: 0.7 });
+    this.debrisPool = [];
+    this.debrisCursor = 0;
+    for (let i = 0; i < maxDebris; i++) {
+      const mesh = new THREE.Mesh(this.debrisGeo, this.debrisMat);
+      mesh.visible = false;
+      this.debrisGroup.add(mesh);
+      this.debrisPool.push({
+        mesh,
+        vel: new THREE.Vector3(),
+        rotVel: new THREE.Vector3(),
+        life: 0,
+      });
     }
 
     // Rain particle streaks
@@ -624,7 +787,21 @@ export class RaceEngine {
   }
 
   private spawnGrid() {
-    const playerTeam = TEAMS.find((t) => t.id === this.config.teamId) ?? TEAMS[0];
+    const basePlayerTeam = TEAMS.find((t) => t.id === this.config.teamId) ?? TEAMS[0];
+    const adminCfg = this.config.teamAdminConfig;
+    const useTeamAdminCar =
+      Boolean(adminCfg) &&
+      !this.isMultiplayer &&
+      (this.config.mode === 'test_drive' || Boolean(adminCfg?.useCustomCarInRaces));
+    const derivedAdmin =
+      useTeamAdminCar && adminCfg
+        ? computeTeamAdminDerivedSpecs(
+            this.config.mode === 'test_drive' ? { ...adminCfg, useCustomCarInRaces: true } : adminCfg,
+            basePlayerTeam
+          )
+        : null;
+    this.playerDerivedSetup = derivedAdmin ? derivedAdmin.physics : null;
+    const playerTeam = derivedAdmin ? derivedAdmin.effectiveTeam : basePlayerTeam;
     const gridDrivers: Array<{
       id: string;
       uid?: string;
@@ -666,7 +843,7 @@ export class RaceEngine {
         const firstHuman = gridDrivers.find((d) => d.isHuman);
         if (firstHuman) firstHuman.isPlayer = true;
       }
-    } else if (this.config.mode === 'qualifying') {
+    } else if (this.config.mode === 'qualifying' || this.config.mode === 'test_drive') {
       gridDrivers.push({
         id: 'player',
         isHuman: true,
@@ -717,15 +894,15 @@ export class RaceEngine {
     }
 
     const totalSamples = this.track.samples.length;
-    const isQuali = this.config.mode === 'qualifying';
+    const isSoloSession = this.config.mode === 'qualifying' || this.config.mode === 'test_drive';
     this.nextPitCompound = this.config.startingCompound;
 
     gridDrivers.forEach((entry, idx) => {
       // Staggered 2-wide F1 starting grid behind start/finish line
-      const rowOffsetSamples = isQuali ? -28 : -(idx * 3 + 4);
+      const rowOffsetSamples = isSoloSession ? -28 : -(idx * 3 + 4);
       const sampleIdx = (rowOffsetSamples + totalSamples * 4) % totalSamples;
       const sample = this.track.samples[sampleIdx];
-      const sideOffset = isQuali ? 0 : idx % 2 === 0 ? -2.6 : 2.6;
+      const sideOffset = isSoloSession ? 0 : idx % 2 === 0 ? -2.6 : 2.6;
 
       const startPos = sample.point.clone().addScaledVector(sample.right, sideOffset);
       const heading = Math.atan2(-sample.tangent.x, -sample.tangent.z);
@@ -747,8 +924,17 @@ export class RaceEngine {
         this.nextPitCompound = compound;
       }
 
-      const car = createInitialCarState(entry.id, startPos, heading, compound, sampleIdx);
-      const rig = buildF1CarModel(entry.team, this.textures, compound, carNum);
+      const carMass =
+        entry.isPlayer && this.playerDerivedSetup ? this.playerDerivedSetup.carMassKg : 798;
+      const car = createInitialCarState(entry.id, startPos, heading, compound, sampleIdx, carMass);
+      const rig = buildF1CarModel(
+        entry.team,
+        this.textures,
+        compound,
+        carNum,
+        entry.isPlayer && useTeamAdminCar ? adminCfg?.build : undefined,
+        entry.isPlayer && useTeamAdminCar ? adminCfg?.setup : undefined
+      );
       rig.root.position.copy(startPos);
       rig.root.rotation.order = 'YXZ';
       rig.root.rotation.set(0, heading, 0, 'YXZ');
@@ -854,13 +1040,22 @@ export class RaceEngine {
     ];
     this.lastWeatherRecordedPhase = this.weatherPhase;
 
-    if (isQuali) {
-      // Flying start for Qualifying hotlap!
+    if (isSoloSession) {
+      // Flying start for Qualifying hotlap & Team Admin track test drive
       this.racePhase = 'racing';
       this.countdownTimer = 99;
       const pSample = this.track.samples[this.playerAgent.car.lastSampleIdx];
-      this.playerAgent.car.velocity.copy(pSample.tangent).multiplyScalar(62); // ~223 km/h flying approach
-      this.playerAgent.car.gear = 6;
+      this.playerAgent.car.velocity
+        .copy(pSample.tangent)
+        .multiplyScalar(this.config.mode === 'test_drive' ? 46 : 62);
+      this.playerAgent.car.gear = this.config.mode === 'test_drive' ? 4 : 6;
+      if (this.config.mode === 'test_drive') {
+        this.pushRadio(
+          'engineer',
+          `${playerTeam.shortName} RACE ENGINEER`,
+          'Track test session green! Full telemetry active — DRS unlocked anywhere on circuit.'
+        );
+      }
     } else {
       this.racePhase = 'countdown';
       this.countdownTimer = 0;
@@ -913,7 +1108,10 @@ export class RaceEngine {
     const pCar = this.playerAgent.car;
     const tireLife = Math.max(0, Math.round(100 - pCar.tires.wear));
     const wetPct = Math.round(this.trackWetness * 100);
-    const pitMandatory = this.config.mode !== 'qualifying' && this.config.laps >= 3;
+    const pitMandatory =
+      this.config.mode !== 'qualifying' &&
+      this.config.mode !== 'test_drive' &&
+      this.config.laps >= 3;
     const pitNote =
       pitMandatory && this.playerAgent.pitStops === 0
         ? `Mandatory stop open at ${this.playerAgent.team.shortName} bay.`
@@ -922,6 +1120,19 @@ export class RaceEngine {
     this.pushRadio('driver', `DRIVER · ${this.playerAgent.code}`, 'Radio check. Give me tire, weather, and pit status.');
     this.pendingEngineerReplyText = `Copy! ${TIRE_COMPOUND_SPECS[pCar.tires.compound].short} tires at ${tireLife}%, track ${wetPct}% wet. ${pitNote}`;
     this.pendingEngineerReplyTimer = 1.9;
+  }
+
+  public setCoolDownShotMode(mode: CoolDownShotMode) {
+    this.coolDownShotMode = mode;
+    if (mode === 'trackside') {
+      this.coolDownTracksideSampleIdx = -999;
+    }
+  }
+
+  public playAchievementChime() {
+    if (!this.assists.muted) {
+      this.audio.playAchievementUnlock();
+    }
   }
 
   public setCameraMode(mode: CameraMode) {
@@ -1035,7 +1246,7 @@ export class RaceEngine {
   }
 
   private handlePlayerRetirement(reason: string | null) {
-    if (this.racePhase === 'dnf' || this.racePhase === 'finished') return;
+    if (this.racePhase === 'dnf' || this.racePhase === 'finished' || this.playerAgent?.finished) return;
     this.racePhase = 'dnf';
     this.pitRequested = false;
     this.pitGuidedStage = 'none';
@@ -1209,7 +1420,7 @@ export class RaceEngine {
     if (!this.isMultiplayer || !this.playerAgent || this.disposed) return;
     if (this.mpHooks?.localUid && event.targetUid !== this.mpHooks.localUid) return;
     const pCar = this.playerAgent.car;
-    if (pCar.retired) return;
+    if (pCar.retired || this.playerAgent.finished || this.racePhase === 'finished') return;
 
     pCar.velocity.x += event.dvx;
     pCar.velocity.z += event.dvz;
@@ -1226,7 +1437,8 @@ export class RaceEngine {
       this.audio.playImpact(event.impactMag);
       const strong = THREE.MathUtils.clamp(event.impactMag / 14, 0.35, 1.0);
       this.inputManager.triggerHaptics(this.assists, strong, Math.min(1, strong * 1.15), 170, true);
-      this.spawnDebris(new THREE.Vector3(event.posX, pCar.position.y, event.posZ), 7, 0x1e293b);
+      _v4.set(event.posX, pCar.position.y, event.posZ);
+      this.spawnDebris(_v4, 7);
       if (retiredNow) {
         this.handlePlayerRetirement(pCar.dnfReason);
       } else {
@@ -1300,6 +1512,7 @@ export class RaceEngine {
   }
 
   private handleAiRetirement(agent: RacerAgent) {
+    if (agent.finished || this.racePhase === 'finished') return;
     agent.pitting = false;
     agent.pitStage = 'none';
     if (this.aiDnfRadioCooldown <= 0 && this.racePhase === 'racing') {
@@ -1312,37 +1525,28 @@ export class RaceEngine {
     }
   }
 
-  private spawnDebris(worldPos: THREE.Vector3, count: number, colorHex = 0x161920) {
-    if (!this.debrisGeo) {
-      this.debrisGeo = new THREE.BoxGeometry(0.18, 0.04, 0.24);
-    }
-    if (!this.debrisMat) {
-      this.debrisMat = new THREE.MeshStandardMaterial({ color: colorHex, roughness: 0.7 });
-    }
-    const maxDebris = 28;
-    for (let i = 0; i < count; i++) {
-      if (this.debrisPool.length >= maxDebris) {
-        const oldest = this.debrisPool.shift();
-        if (oldest) this.debrisGroup.remove(oldest.mesh);
-      }
-      const mesh = new THREE.Mesh(this.debrisGeo, this.debrisMat);
-      mesh.position.copy(worldPos);
-      mesh.position.y += 0.25;
-      this.debrisGroup.add(mesh);
-      this.debrisPool.push({
-        mesh,
-        vel: new THREE.Vector3(
-          (Math.random() - 0.5) * 14,
-          4 + Math.random() * 8,
-          (Math.random() - 0.5) * 14
-        ),
-        rotVel: new THREE.Vector3(
-          (Math.random() - 0.5) * 18,
-          (Math.random() - 0.5) * 18,
-          (Math.random() - 0.5) * 18
-        ),
-        life: 1.6 + Math.random() * 0.8,
-      });
+  private spawnDebris(worldPos: THREE.Vector3, count: number) {
+    const poolLen = this.debrisPool.length;
+    if (poolLen === 0) return;
+    const spawnCount = Math.min(count, poolLen);
+    for (let i = 0; i < spawnCount; i++) {
+      const slot = this.debrisPool[this.debrisCursor];
+      this.debrisCursor = (this.debrisCursor + 1) % poolLen;
+      slot.mesh.position.copy(worldPos);
+      slot.mesh.position.y += 0.25;
+      slot.mesh.rotation.set(0, 0, 0);
+      slot.mesh.visible = true;
+      slot.vel.set(
+        (Math.random() - 0.5) * 14,
+        4 + Math.random() * 8,
+        (Math.random() - 0.5) * 14
+      );
+      slot.rotVel.set(
+        (Math.random() - 0.5) * 18,
+        (Math.random() - 0.5) * 18,
+        (Math.random() - 0.5) * 18
+      );
+      slot.life = 1.6 + Math.random() * 0.8;
     }
   }
 
@@ -1378,12 +1582,17 @@ export class RaceEngine {
 
   private updateWeather(dt: number) {
     if (!this.isMultiplayer) {
-      if (this.config.weatherPreset === 'dynamic' && this.racePhase !== 'countdown') {
+      if (
+        this.config.weatherPreset === 'dynamic' &&
+        this.racePhase !== 'countdown' &&
+        this.weatherPlan.length > 0
+      ) {
         this.weatherTimer -= dt;
-        if (this.weatherTimer <= 0) {
-          this.weatherCycleIdx = (this.weatherCycleIdx + 1) % WEATHER_CYCLE.length;
-          this.weatherPhase = WEATHER_CYCLE[this.weatherCycleIdx];
-          this.weatherTimer = 24 + Math.random() * 14;
+        if (this.weatherTimer <= 0 && this.weatherPlanIdx + 1 < this.weatherPlan.length) {
+          this.weatherPlanIdx += 1;
+          const nextSeg = this.weatherPlan[this.weatherPlanIdx];
+          this.weatherPhase = nextSeg.phase;
+          this.weatherTimer = nextSeg.durationSec;
         }
       }
 
@@ -1395,16 +1604,25 @@ export class RaceEngine {
           : this.weatherPhase === 'light_rain'
             ? 0.55
             : this.weatherPhase === 'overcast'
-              ? Math.max(0.05, this.trackWetness * 0.98)
+              ? Math.max(0.04, this.trackWetness * 0.96)
               : 0;
 
-      this.rainIntensity = THREE.MathUtils.damp(this.rainIntensity, targetRain, 0.35, dt);
-      this.trackWetness = THREE.MathUtils.damp(
-        this.trackWetness,
-        targetWet,
-        targetWet > this.trackWetness ? 0.18 : 0.06,
-        dt
-      );
+      this.rainIntensity = THREE.MathUtils.damp(this.rainIntensity, targetRain, 0.22, dt);
+      const wetRate =
+        targetWet > this.trackWetness
+          ? this.weatherPhase === 'heavy_rain'
+            ? 0.15
+            : 0.095
+          : this.weatherPhase === 'clear'
+            ? 0.025
+            : 0.01;
+      this.trackWetness = THREE.MathUtils.damp(this.trackWetness, targetWet, wetRate, dt);
+    }
+
+    if (this.trackWetness >= 0.25 || this.rainIntensity >= 0.25) {
+      if (this.racePhase === 'racing' || this.racePhase === 'pitting') {
+        this.hadWetConditions = true;
+      }
     }
 
     if (
@@ -1421,6 +1639,7 @@ export class RaceEngine {
         this.rainRadioSent = false;
       } else {
         this.overheatRadioSent = false;
+        this.dryingRadioSent = false;
       }
     }
 
@@ -1514,18 +1733,19 @@ export class RaceEngine {
       this.sparkPoints.geometry.attributes.position.needsUpdate = true;
     }
 
-    // Update carbon-fiber debris particles
-    for (let i = this.debrisPool.length - 1; i >= 0; i--) {
+    // Update pre-allocated carbon-fiber debris ring buffer (zero allocations/removals)
+    for (let i = 0; i < this.debrisPool.length; i++) {
       const d = this.debrisPool[i];
+      if (d.life <= 0) continue;
       d.life -= dt;
+      if (d.life <= 0) {
+        d.mesh.visible = false;
+        continue;
+      }
       d.mesh.position.addScaledVector(d.vel, dt);
       d.vel.y -= 16 * dt;
       d.mesh.rotation.x += d.rotVel.x * dt;
       d.mesh.rotation.y += d.rotVel.y * dt;
-      if (d.life <= 0) {
-        this.debrisGroup.remove(d.mesh);
-        this.debrisPool.splice(i, 1);
-      }
     }
   }
 
@@ -1619,7 +1839,10 @@ export class RaceEngine {
     const total = samples.length;
     const curIdx = car.lastSampleIdx;
     const curSample = samples[curIdx];
-    const pitMandatory = this.config.mode !== 'qualifying' && this.config.laps >= 3;
+    const pitMandatory =
+      this.config.mode !== 'qualifying' &&
+      this.config.mode !== 'test_drive' &&
+      this.config.laps >= 3;
     const lapsRemaining = Math.max(0, this.config.laps - agent.lap);
 
     // Damage metrics matching player physics parity
@@ -1633,18 +1856,41 @@ export class RaceEngine {
       car.damage.suspension < 45 ||
       car.damage.floor < 45;
 
-    // Dynamic Pit Strategy matching weather shifts, tire wear cliffs, damage & mandatory stops
+    // Proactive Dynamic Pit Strategy matching current wetness, imminent weather forecast, tire wear, damage & mandatory stops
     const onSlicks =
       car.tires.compound === 'soft' ||
       car.tires.compound === 'medium' ||
       car.tires.compound === 'hard';
     const onWetTires = car.tires.compound === 'inter' || car.tires.compound === 'wet';
-    const needInter = this.trackWetness >= 0.30 && this.trackWetness < 0.68;
+    const nextPlanPhase =
+      !this.isMultiplayer &&
+      this.config.weatherPreset === 'dynamic' &&
+      this.weatherPlanIdx + 1 < this.weatherPlan.length
+        ? this.weatherPlan[this.weatherPlanIdx + 1].phase
+        : null;
+    const rainImminent =
+      (nextPlanPhase === 'light_rain' || nextPlanPhase === 'heavy_rain') &&
+      this.weatherTimer <= 18;
+    const forecastClearWindow =
+      (nextPlanPhase === null || nextPlanPhase === 'clear' || nextPlanPhase === 'overcast');
+
+    const needInter = this.trackWetness >= 0.28 && this.trackWetness < 0.68;
     const needFullWet = this.trackWetness >= 0.68;
 
+    const proactiveWetPit =
+      onSlicks &&
+      lapsRemaining >= 2 &&
+      (this.trackWetness >= 0.26 || (rainImminent && this.trackWetness >= 0.14));
+    const proactiveDryPit =
+      onWetTires &&
+      lapsRemaining >= 1 &&
+      this.trackWetness < 0.16 &&
+      forecastClearWindow &&
+      !rainImminent;
+
     const wrongTireForWeather =
-      (onSlicks && this.trackWetness >= 0.30 && lapsRemaining >= 1) ||
-      (onWetTires && this.trackWetness < 0.16 && lapsRemaining >= 1) ||
+      proactiveWetPit ||
+      proactiveDryPit ||
       (car.tires.compound === 'inter' && needFullWet && lapsRemaining >= 1) ||
       (car.tires.compound === 'wet' && needInter && lapsRemaining >= 2);
     const tireCliff = car.tires.wear >= 68 && lapsRemaining >= 1;
@@ -1658,11 +1904,12 @@ export class RaceEngine {
         car.severeImpactCount >= 1) &&
       lapsRemaining >= 1;
     const mandatoryStopReady =
-      pitMandatory && agent.pitStops === 0 && agent.lap >= agent.aiPitTargetLap;
+      pitMandatory && agent.pitStops === 0 && agent.lap >= agent.aiPitTargetLap && !rainImminent;
 
     const canEmergencyPit = agent.lap >= 2 || (agent.lap >= 1 && this.raceElapsed > 18);
     const shouldPit =
       this.config.mode !== 'qualifying' &&
+      this.config.mode !== 'test_drive' &&
       ((canEmergencyPit && (wrongTireForWeather || heavyDamage)) ||
         (agent.lap >= 2 && (tireCliff || mandatoryStopReady)));
 
@@ -1751,16 +1998,7 @@ export class RaceEngine {
             car.damage.suspension < 95 ||
             car.damage.powerUnit < 95 ||
             car.severeImpactCount >= 1;
-          const nextComp: TireCompound =
-            this.trackWetness >= 0.68
-              ? 'wet'
-              : this.trackWetness >= 0.32
-                ? 'inter'
-                : lapsRemaining <= 1
-                  ? 'soft'
-                  : lapsRemaining <= 3
-                    ? 'medium'
-                    : 'hard';
+          const nextComp = this.getRecommendedCompound(lapsRemaining);
           agent.pitStage = 'box';
           agent.pitInitialCompound = car.tires.compound;
           agent.pitTargetCompound = nextComp;
@@ -2114,6 +2352,10 @@ export class RaceEngine {
   }
 
   private resolveCarCollisions() {
+    if ((!this.isMultiplayer && this.racePhase === 'finished') || (this.isMultiplayer && this.mpFinishedAll)) {
+      return;
+    }
+
     if (this.isMultiplayer) {
       // Soft non-damaging visual overlap guard for local car while server computes authoritative 798kg impacts & damage
       const p = this.playerAgent;
@@ -2139,7 +2381,7 @@ export class RaceEngine {
         const rb = this.racers[j];
         const a = ra.car;
         const b = rb.car;
-        if (a.inPitLane || b.inPitLane) continue;
+        if (a.inPitLane || b.inPitLane || ra.finished || rb.finished) continue;
         _v1.subVectors(b.position, a.position);
         _v1.y = 0;
         const dist = _v1.length();
@@ -2250,7 +2492,7 @@ export class RaceEngine {
                   );
                 }
                 _v3.copy(a.position).lerp(b.position, 0.5);
-                this.spawnDebris(_v3, 6, 0x1e293b);
+                this.spawnDebris(_v3, 6);
               }
             }
           }
@@ -2457,6 +2699,9 @@ export class RaceEngine {
       this.sessionBestSectorOwners[sectorIdx] = agent.id;
       agent.bestSectorTimes[sectorIdx] = dur;
       status = 'purple';
+      if (agent.isPlayer) {
+        this.hadPurpleSector = true;
+      }
     } else if (persBest === null || dur < persBest) {
       agent.bestSectorTimes[sectorIdx] = dur;
       status = 'green';
@@ -2508,7 +2753,7 @@ export class RaceEngine {
       this.updateSectorProgress(agent, mpT);
       return;
     }
-    if (agent.car.retired) return;
+    if (agent.car.retired || agent.finished) return;
     const t = this.track.samples[agent.car.lastSampleIdx].t;
     const deltaT = t - agent.lastT;
 
@@ -2586,7 +2831,10 @@ export class RaceEngine {
         agent.currentLapStartTime = this.raceElapsed;
         if (agent.lap >= this.config.laps && !agent.finished) {
           agent.finished = true;
-          const pitMandatory = this.config.mode !== 'qualifying' && this.config.laps >= 3;
+          const pitMandatory =
+            this.config.mode !== 'qualifying' &&
+            this.config.mode !== 'test_drive' &&
+            this.config.laps >= 3;
           let extraPen = 0;
           if (agent.isPlayer) {
             if (pitMandatory && agent.pitStops === 0) {
@@ -2604,8 +2852,10 @@ export class RaceEngine {
             if (this.mpFinishedAll) {
               this.triggerPodiumCeremonyIfEarned();
             }
-          } else if (agent.isPlayer && this.config.mode !== 'qualifying') {
-            this.triggerPodiumCeremonyIfEarned();
+          } else if (agent.isPlayer) {
+            if (this.config.mode !== 'qualifying' && this.config.mode !== 'test_drive') {
+              this.triggerPodiumCeremonyIfEarned();
+            }
           }
         } else {
           agent.lap += 1;
@@ -2629,6 +2879,74 @@ export class RaceEngine {
     this.updateSectorProgress(agent, t);
   }
 
+  private computeCoolDownInputs(agent: RacerAgent, dt: number): PhysicsInputs {
+    const car = agent.car;
+    if (car.retired) {
+      return {
+        throttle: 0,
+        brake: 0,
+        steer: 0,
+        shiftUp: false,
+        shiftDown: false,
+        drsToggle: false,
+        ersHold: false,
+      };
+    }
+
+    const samples = this.track.samples;
+    const total = samples.length;
+    const curIdx = car.lastSampleIdx;
+    const curSample = samples[curIdx];
+    const lookSample = samples[(curIdx + 9) % total];
+
+    // Gentle celebratory straight-line tire weave for player car on victory/podium cool-down lap
+    const weave =
+      agent.isPlayer && curSample.curvature < 0.035
+        ? Math.sin(this.podiumElapsed * 1.45) * 1.8
+        : 0;
+    const slotSide = ((this.racers.indexOf(agent) % 3) - 1) * 1.4;
+    const targetOffset = THREE.MathUtils.clamp(
+      slotSide + weave,
+      -lookSample.halfWidth * 0.58,
+      lookSample.halfWidth * 0.58
+    );
+
+    _v2.copy(lookSample.point).addScaledVector(lookSample.right, targetOffset);
+    _v1.subVectors(_v2, car.position);
+    const targetHeading = Math.atan2(-_v1.x, -_v1.z);
+    let angleDiff = targetHeading - car.heading;
+    while (angleDiff > Math.PI) angleDiff -= Math.PI * 2;
+    while (angleDiff < -Math.PI) angleDiff += Math.PI * 2;
+    const steer = THREE.MathUtils.clamp(-angleDiff * 2.2, -0.95, 0.95);
+    agent.aiSteer = THREE.MathUtils.damp(agent.aiSteer, steer, 10, dt);
+
+    const speedMs = car.velocity.length();
+    const cornerCruiseCap =
+      curSample.curvature > 0.14 ? 19 : curSample.curvature > 0.06 ? 25 : 33; // ~68..119 km/h cool-down pace
+    let throttle = 0;
+    let brake = 0;
+    if (speedMs < cornerCruiseCap - 1.2) {
+      throttle = THREE.MathUtils.clamp((cornerCruiseCap - speedMs) * 0.14 + 0.25, 0.2, 0.65);
+    } else if (speedMs > cornerCruiseCap + 2.5) {
+      brake = THREE.MathUtils.clamp((speedMs - cornerCruiseCap) * 0.12, 0.08, 0.45);
+    } else {
+      throttle = 0.24;
+    }
+
+    car.drsActive = false;
+    car.ersActive = false;
+
+    return {
+      throttle,
+      brake,
+      steer: agent.aiSteer,
+      shiftUp: false,
+      shiftDown: false,
+      drsToggle: false,
+      ersHold: false,
+    };
+  }
+
   private triggerPodiumCeremonyIfEarned() {
     const sorted = [...this.racers].sort((a, b) => {
       if (a.car.retired !== b.car.retired) return a.car.retired ? 1 : -1;
@@ -2642,65 +2960,123 @@ export class RaceEngine {
 
     this.podiumCeremonyMode = playerPos === 1 ? 'victory' : 'podium';
     this.podiumElapsed = 0;
+    this.coolDownTracksideSampleIdx = -999;
+    this.camInitialized = false;
     this.audio.playPodiumFanfare(playerPos === 1);
     this.pushRadio(
       'engineer',
       'RACE ENGINEER',
       playerPos === 1
-        ? `Checkered flag P1! Unbelievable drive for ${this.playerAgent.team.name}!`
-        : `P${playerPos} podium finish! Brilliant drive today.`
+        ? `Checkered flag P1! Unbelievable drive for ${this.playerAgent.team.name}! Bring it home on the cool-down lap.`
+        : `P${playerPos} podium finish! Brilliant drive today — bring the car home cleanly.`
     );
 
-    const circuitDef = CIRCUITS[this.config.circuitId];
-    const pitSide = circuitDef.pitLaneRange.side;
-    const anchorSample = this.track.samples[Math.floor(this.track.samples.length * 0.965)];
-    // Place podium on main grandstand side facing across start-finish straight
-    const stageSide = -pitSide;
-    const stageOffset = Math.min(anchorSample.wallDist - 1.4, anchorSample.halfWidth + 1.5);
-    const anchorPos = anchorSample.point
-      .clone()
-      .addScaledVector(anchorSample.right, stageSide * stageOffset);
-    // Local +Z faces toward track center (+pitSide * right)
-    const faceDir = anchorSample.right.clone().multiplyScalar(pitSide);
-    const anchorYaw = Math.atan2(faceDir.x, faceDir.z);
+    const winners: PodiumWinnerInfo[] = [0, 1, 2]
+      .filter((i) => sorted[i])
+      .map((i) => ({
+        position: (i + 1) as 1 | 2 | 3,
+        teamColor: sorted[i].team.primaryColor,
+        accentColor: sorted[i].team.accentColor,
+        isPlayer: sorted[i].isPlayer,
+      }));
 
-    const winners: PodiumWinnerInfo[] = [0, 1, 2].map((i) => ({
-      position: (i + 1) as 1 | 2 | 3,
-      teamColor: sorted[i].team.primaryColor,
-      accentColor: sorted[i].team.accentColor,
-      isPlayer: sorted[i].isPlayer,
-    }));
-
-    this.podiumRig.activate(winners, anchorPos, anchorYaw);
-
-    // Park Top-3 cars in Parc Fermé formation facing the podium stage
-    const parkOffsets = [
-      { lat: 0, fwd: 0 },
-      { lat: -3.2, fwd: -2.4 },
-      { lat: 3.2, fwd: 2.4 },
-    ];
-    for (let i = 0; i < 3 && i < sorted.length; i++) {
-      const r = sorted[i];
-      const off = parkOffsets[i];
-      const carPos = anchorSample.point
-        .clone()
-        .addScaledVector(anchorSample.right, stageSide * (anchorSample.halfWidth - 3.6 + off.lat * 0.15))
-        .addScaledVector(anchorSample.tangent, off.fwd);
-      r.car.position.copy(carPos);
-      r.car.velocity.set(0, 0, 0);
-      r.car.heading = Math.atan2(faceDir.x, faceDir.z);
-      r.rig.root.position.copy(r.car.position);
-      r.rig.root.rotation.order = 'YXZ';
-      r.rig.root.rotation.set(r.car.roadPitch, r.car.heading, r.car.roadRoll, 'YXZ');
-    }
+    this.podiumRig.activate(winners, this.playerAgent.car.position, 0);
   }
 
   private updateCamera(dt: number) {
     if (this.podiumCeremonyMode !== 'none') {
-      this.podiumRig.getCameraPose(this.podiumElapsed, _camPos, _camTarget);
-      this.smoothCamPos.lerp(_camPos, 1 - Math.exp(-3.2 * dt));
-      this.smoothCamLook.lerp(_camTarget, 1 - Math.exp(-4.5 * dt));
-      this.currentCamFov = THREE.MathUtils.damp(this.currentCamFov, 52, 4, dt);
+      const pCar = this.playerAgent.car;
+      const cycleOrder: Array<'helicopter' | 'trackside' | 'rolling'> = [
+        'helicopter',
+        'trackside',
+        'rolling',
+      ];
+      const activeShot: 'helicopter' | 'trackside' | 'rolling' =
+        this.coolDownShotMode === 'auto'
+          ? cycleOrder[Math.floor(this.podiumElapsed / 6.5) % cycleOrder.length]
+          : this.coolDownShotMode;
+      const shotChanged = activeShot !== this.activeCoolDownShot;
+      this.activeCoolDownShot = activeShot;
+      if (shotChanged) {
+        this.camInitialized = false;
+        if (activeShot === 'trackside') {
+          this.coolDownTracksideSampleIdx = -999;
+        }
+      }
+
+      const sinH = Math.sin(pCar.heading);
+      const cosH = Math.cos(pCar.heading);
+      _v1.set(-sinH, 0, -cosH); // forward
+      _v2.set(cosH, 0, -sinH); // right
+
+      let targetFov = 50;
+      let camLerpRate = 4.2;
+
+      if (activeShot === 'helicopter') {
+        const orbitAngle = this.podiumElapsed * 0.24;
+        const radius = 18.5;
+        const height = 13.0 + Math.sin(this.podiumElapsed * 0.35) * 1.6;
+        _camPos.set(
+          pCar.position.x + Math.sin(orbitAngle) * radius,
+          pCar.position.y + height,
+          pCar.position.z + Math.cos(orbitAngle) * radius
+        );
+        _camTarget.copy(pCar.position).addScaledVector(_v1, 2.2);
+        _camTarget.y += 0.6;
+        targetFov = 46;
+        camLerpRate = 4.5;
+      } else if (activeShot === 'trackside') {
+        const total = this.track.samples.length;
+        const fwdDelta =
+          this.coolDownTracksideSampleIdx >= 0
+            ? (this.coolDownTracksideSampleIdx - pCar.lastSampleIdx + total) % total
+            : 999;
+        // Snap camera ahead to next apex / straight when car drives > 18 samples past it
+        if (this.coolDownTracksideSampleIdx < 0 || (fwdDelta > 90 && fwdDelta < total - 18)) {
+          const nextIdx = (pCar.lastSampleIdx + 42) % total;
+          this.coolDownTracksideSampleIdx = nextIdx;
+          const sp = this.track.samples[nextIdx];
+          const sideSign = nextIdx % 2 === 0 ? 1 : -1;
+          const latDist = Math.min(sp.wallDist - 1.2, sp.halfWidth + 5.8);
+          this.coolDownTracksideAnchor
+            .copy(sp.point)
+            .addScaledVector(sp.right, sideSign * latDist);
+          this.coolDownTracksideAnchor.y += 1.65;
+          this.smoothCamPos.copy(this.coolDownTracksideAnchor);
+          this.camInitialized = true;
+        }
+        _camPos.copy(this.coolDownTracksideAnchor);
+        _camTarget.copy(pCar.position);
+        _camTarget.y += 0.45;
+        const camDist = _camPos.distanceTo(pCar.position);
+        targetFov = THREE.MathUtils.clamp(44 - (camDist - 12) * 0.28, 30, 44);
+        camLerpRate = 18;
+      } else {
+        // Low Rolling Hero Quarter Cam pacing beside the front/rear fenders
+        const sideSign = Math.sin(this.podiumElapsed * 0.16) >= 0 ? 1 : -1;
+        const backDist = 4.4 + Math.sin(this.podiumElapsed * 0.3) * 0.6;
+        const sideDist = 2.95 * sideSign;
+        _camPos
+          .copy(pCar.position)
+          .addScaledVector(_v1, -backDist)
+          .addScaledVector(_v2, sideDist);
+        _camPos.y = pCar.position.y + 1.02;
+        _camTarget.copy(pCar.position).addScaledVector(_v1, 1.4);
+        _camTarget.y += 0.48;
+        targetFov = 54;
+        camLerpRate = 7.5;
+      }
+
+      if (!this.camInitialized) {
+        this.smoothCamPos.copy(_camPos);
+        this.smoothCamLook.copy(_camTarget);
+        this.camInitialized = true;
+      } else {
+        this.smoothCamPos.lerp(_camPos, 1 - Math.exp(-camLerpRate * dt));
+        this.smoothCamLook.lerp(_camTarget, 1 - Math.exp(-8.5 * dt));
+      }
+
+      this.currentCamFov = THREE.MathUtils.damp(this.currentCamFov, targetFov, 5, dt);
       this.camera.position.copy(this.smoothCamPos);
       this.camera.lookAt(this.smoothCamLook);
       if (Math.abs(this.camera.fov - this.currentCamFov) > 0.04) {
@@ -2710,6 +3086,12 @@ export class RaceEngine {
       this.racers.forEach((r) => {
         r.rig.helmetGroup.visible = true;
       });
+      this.sunLight.position.set(
+        pCar.position.x + 120,
+        pCar.position.y + 180,
+        pCar.position.z + 90
+      );
+      this.sunLight.target.position.copy(pCar.position);
       return;
     }
 
@@ -2906,13 +3288,20 @@ export class RaceEngine {
           : Math.min(5, Math.floor(this.countdownTimer))
         : -1;
 
+    const weatherForecast = this.getWeatherForecastWindows();
     const nextWeatherPhase = this.isMultiplayer
       ? this.mpNextWeatherPhase
-      : this.config.weatherPreset === 'dynamic'
-        ? WEATHER_CYCLE[(this.weatherCycleIdx + 1) % WEATHER_CYCLE.length]
+      : weatherForecast.length > 0
+        ? weatherForecast[0].phase
         : null;
+    const recommendedCompound = this.getRecommendedCompound(
+      Math.max(0, this.config.laps - Math.min(this.playerAgent.lap, this.config.laps))
+    );
 
-    const pitMandatory = this.config.mode !== 'qualifying' && this.config.laps >= 3;
+    const pitMandatory =
+      this.config.mode !== 'qualifying' &&
+      this.config.mode !== 'test_drive' &&
+      this.config.laps >= 3;
 
     const mappedStandings =
       this.isMultiplayer && this.mpStandings && this.mpStandings.length > 0
@@ -3078,7 +3467,11 @@ export class RaceEngine {
       nextWeatherPhase,
       weatherCountdownSec: this.isMultiplayer
         ? this.mpWeatherCountdownSec
-        : Math.max(0, Math.ceil(this.weatherTimer)),
+        : weatherForecast.length > 0
+          ? weatherForecast[0].startsInSec
+          : 0,
+      weatherForecast,
+      recommendedCompound,
       trackWetness: this.trackWetness,
       rainIntensity: this.rainIntensity,
       damage: { ...pCar.damage },
@@ -3089,6 +3482,7 @@ export class RaceEngine {
       playerRetired: pCar.retired,
       dnfReason: pCar.dnfReason,
       podiumCeremonyMode: this.podiumCeremonyMode,
+      coolDownShotMode: this.activeCoolDownShot,
       countdownLights,
       cameraMode: this.cameraMode,
       gamepadConnected: polled.gamepadConnected,
@@ -3114,6 +3508,9 @@ export class RaceEngine {
       waitingForFinishers: this.mpWaitingForFinishers,
       dnfSpectateReadyInSec:
         this.racePhase === 'dnf' ? Number(Math.max(0, this.dnfSpectateLockSec).toFixed(1)) : 0,
+      hadPurpleSector: this.hadPurpleSector,
+      maxSpeedKmhReached: Math.round(this.playerTopSpeedKmh),
+      hadWetConditions: this.hadWetConditions,
     };
 
     this.onTelemetry(snap);
@@ -3317,11 +3714,13 @@ export class RaceEngine {
           duckFactor
         );
       } else {
-        if (!this.isMultiplayer) {
+        const isPostFinishCoolDown =
+          this.racePhase === 'finished' && (!this.isMultiplayer || this.mpFinishedAll);
+        if (!this.isMultiplayer && !isPostFinishCoolDown) {
           this.raceElapsed += dt;
         }
 
-        // Sub-stepped 120Hz physics
+        // Sub-stepped 120Hz physics (keeps cool-down lap cars rolling smoothly post-finish)
         const subSteps = 2;
         const subDt = dt / subSteps;
 
@@ -3353,16 +3752,8 @@ export class RaceEngine {
                   ersHold: false,
                 };
               } else if (this.racePhase === 'finished') {
-                // Auto-coast after checkered flag
-                pInputs = {
-                  throttle: 0.25,
-                  brake: 0,
-                  steer: 0,
-                  shiftUp: false,
-                  shiftDown: false,
-                  drsToggle: false,
-                  ersHold: false,
-                };
+                // Smooth celebratory rolling cool-down lap after checkered flag
+                pInputs = this.computeCoolDownInputs(agent, subDt);
               } else if (pitInputs) {
                 pInputs = pitInputs;
               } else {
@@ -3380,7 +3771,10 @@ export class RaceEngine {
               }
             } else {
               upgrades = { aero: 1, power: 1, chassis: 1, tireWear: 1 };
-              pInputs = this.computeAiInputs(agent, subDt);
+              pInputs =
+                agent.finished || isPostFinishCoolDown
+                  ? this.computeCoolDownInputs(agent, subDt)
+                  : this.computeAiInputs(agent, subDt);
             }
 
             const events = stepVehiclePhysics(
@@ -3389,7 +3783,7 @@ export class RaceEngine {
               this.track,
               agent.team,
               upgrades,
-              agent.isPlayer
+              agent.isPlayer && !isPostFinishCoolDown
                 ? this.assists
                 : {
                     ...this.assists,
@@ -3398,19 +3792,24 @@ export class RaceEngine {
                     keyboardAssist: false,
                   },
               this.trackWetness,
-              this.config.mode === 'qualifying',
+              this.config.mode === 'qualifying' || this.config.mode === 'test_drive',
               agent.isPlayer
                 ? this.pitGuidedStage !== 'none' || this.pitRequested
                 : agent.pitStage !== 'none',
-              subDt
+              subDt,
+              agent.isPlayer ? (this.playerDerivedSetup ?? undefined) : undefined
             );
 
-            if (events.retiredNow) {
+            if (events.retiredNow && !agent.finished && this.racePhase !== 'finished') {
               if (agent.isPlayer) {
                 this.handlePlayerRetirement(agent.car.dnfReason);
               } else {
                 this.handleAiRetirement(agent);
               }
+            } else if (events.retiredNow && (agent.finished || this.racePhase === 'finished')) {
+              // Ensure finished cars can never flip to retired/DNF
+              agent.car.retired = false;
+              agent.car.dnfReason = null;
             }
 
             if (events.bottomingSparks) {
@@ -3631,8 +4030,8 @@ export class RaceEngine {
               predPos.z += predVel.z * dt;
               predPos.y = THREE.MathUtils.damp(
                 predPos.y,
-                closest.sample.point.y + closest.lateralOffset * closest.sample.right.y,
-                16,
+                closest.centerY + closest.lateralOffset * closest.rightY,
+                22,
                 dt
               );
               const rFwdSlope =
@@ -3753,7 +4152,8 @@ export class RaceEngine {
       // Animate Spectators & Scenery throttled by active graphics tier
       const crowdExcitement =
         this.podiumCeremonyMode !== 'none' ? 1.0 : this.racePhase === 'countdown' ? 0.6 : 0.25;
-      const sceneryTime = this.racePhase === 'countdown' ? this.countdownTimer : this.raceElapsed;
+      const sceneryTime =
+        this.racePhase === 'countdown' ? this.countdownTimer : this.raceElapsed + this.podiumElapsed;
       const hasYellowFlag = this.racers.some((r) => r.car.retired);
 
       if (this.resolvedQuality > 0) {
@@ -3774,7 +4174,7 @@ export class RaceEngine {
 
       if (this.podiumCeremonyMode !== 'none') {
         this.podiumElapsed += dt;
-        this.podiumRig.update(dt, this.podiumElapsed);
+        this.podiumRig.update(dt, this.podiumElapsed, this.playerAgent.car.position);
       }
 
       this.track.pitChevronMats.forEach((mat, idx) => {
@@ -3805,7 +4205,7 @@ export class RaceEngine {
         }
       });
 
-      // Automated Race Engineer Radio Alerts (weather, overheating, tire cliff, wing damage, mandatory pit)
+      // Automated Race Engineer Radio Alerts (proactive weather forecast, drying crossover, overheating, tire cliff, wing damage, mandatory pit)
       if (this.racePhase === 'racing' && this.radioTimer <= 0) {
         const pCar = this.playerAgent.car;
         const onSlicks =
@@ -3820,9 +4220,45 @@ export class RaceEngine {
           this.trackWetness,
           pCar.velocity.length() * 3.6
         );
-        const pitMandatory = this.config.mode !== 'qualifying' && this.config.laps >= 3;
+        const pitMandatory =
+          this.config.mode !== 'qualifying' &&
+          this.config.mode !== 'test_drive' &&
+          this.config.laps >= 3;
+        const lapsRemaining = Math.max(0, this.config.laps - this.playerAgent.lap);
+        const forecastList = this.getWeatherForecastWindows();
+        const nextFront = forecastList[0];
 
-        if (this.rainIntensity > 0.25 && onSlicks && !this.rainRadioSent) {
+        if (
+          nextFront &&
+          (nextFront.phase === 'light_rain' || nextFront.phase === 'heavy_rain') &&
+          nextFront.startsInSec <= 24 &&
+          this.weatherAlertIdx !== this.weatherPlanIdx + 1 &&
+          onSlicks &&
+          lapsRemaining >= 1
+        ) {
+          this.weatherAlertIdx = this.weatherPlanIdx + 1;
+          const compLabel =
+            nextFront.phase === 'heavy_rain' ? 'Full Wet' : 'Intermediate';
+          this.pushRadio(
+            'engineer',
+            'RACE ENGINEER',
+            `Weather radar: ${nextFront.phase === 'heavy_rain' ? 'heavy rain' : 'light rain'} arriving in ~${nextFront.startsInSec}s (Lap ${nextFront.estimatedLap}). Prepare pit call for ${compLabel}s.`
+          );
+        } else if (
+          onGroovedWet &&
+          this.trackWetness < 0.22 &&
+          (this.weatherPhase === 'clear' || this.weatherPhase === 'overcast') &&
+          (!nextFront || nextFront.phase === 'clear' || nextFront.phase === 'overcast') &&
+          !this.dryingRadioSent &&
+          lapsRemaining >= 1
+        ) {
+          this.dryingRadioSent = true;
+          this.pushRadio(
+            'engineer',
+            'RACE ENGINEER',
+            'Dry line is emerging and radar stays clear. Pit window open to switch onto slick tires.'
+          );
+        } else if (this.rainIntensity > 0.25 && onSlicks && !this.rainRadioSent) {
           this.rainRadioSent = true;
           this.pushRadio(
             'engineer',
@@ -3834,7 +4270,7 @@ export class RaceEngine {
           this.pushRadio(
             'engineer',
             'RACE ENGINEER',
-            `Your ${TIRE_COMPOUND_SPECS[pCar.tires.compound].label}s are overheating on dry asphalt! Box for slicks before blistering.`
+            `Your ${TIRE_COMPOUND_SPECS[pCar.tires.compound].label}s are running hot on the drying track! Consider boxing for slicks.`
           );
         } else if (
           (pCar.damage.frontWingLeft < 60 ||
@@ -3919,8 +4355,11 @@ export class RaceEngine {
     this.audio.dispose();
 
     this.racers.forEach((r) => r.rig.dispose());
+    this.racers.length = 0;
     this.nameTagTextures.forEach((t) => t.dispose());
+    this.nameTagTextures.length = 0;
     this.nameTagMaterials.forEach((m) => m.dispose());
+    this.nameTagMaterials.length = 0;
     this.podiumRig.dispose();
     this.track.dispose();
     this.textures.dispose();
@@ -3933,6 +4372,14 @@ export class RaceEngine {
     this.sparkTexture?.dispose();
     this.debrisGeo?.dispose();
     this.debrisMat?.dispose();
+    this.debrisPool.length = 0;
+    this.playerLapAnalytics.length = 0;
+    this.playerStints.length = 0;
+    this.weatherTimeline.length = 0;
+    this.weatherPlan.length = 0;
+    (this.scene.environment as THREE.Texture | null | undefined)?.dispose();
+    this.scene.environment = null;
+    this.renderer.renderLists?.dispose();
     this.renderer.dispose();
     if (this.renderer.domElement.parentNode === this.container) {
       this.container.removeChild(this.renderer.domElement);

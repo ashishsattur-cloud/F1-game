@@ -7,6 +7,7 @@ import type {
   TireState,
 } from '../types/game.ts';
 import { TIRE_COMPOUND_SPECS } from '../data/teamsAndCircuits.ts';
+import type { DerivedSetupPhysics } from '../data/teamAdminPresets.ts';
 import type { TrackSplineData } from './trackSpline.ts';
 
 export const GEAR_RATIOS = [3.25, 2.48, 1.96, 1.59, 1.32, 1.12, 0.97, 0.85]; // Gears 1..8
@@ -297,7 +298,8 @@ export function stepVehiclePhysics(
   trackWetness: number,
   allowDrsAnywhere: boolean,
   pitModeActive: boolean,
-  dt: number
+  dt: number,
+  setupPhysics?: DerivedSetupPhysics
 ): PhysicsStepEvents {
   const events: PhysicsStepEvents = {
     gearChanged: false,
@@ -325,7 +327,7 @@ export function stepVehiclePhysics(
   const speedKmh = speedMs * 3.6;
 
   // Locate car on spline
-  const { sample, lateralOffset } = track.findClosestSample(
+  const { sample, lateralOffset, centerY, rightY, tangentY } = track.findClosestSample(
     car.position.x,
     car.position.y,
     car.position.z,
@@ -350,18 +352,21 @@ export function stepVehiclePhysics(
   car.onCurb = !inPitBypass && absLat >= localHalfWidth - 0.5 && absLat <= localHalfWidth + 1.5;
   car.offTrack = !inPitBypass && absLat > localHalfWidth + 1.5;
 
-  // Snap Y smoothly to track elevation including lateral banking slope
-  const targetY =
-    sample.point.y + lateralOffset * sample.right.y + (car.onCurb ? 0.025 : 0);
-  car.position.y = THREE.MathUtils.damp(car.position.y, targetY, 26, dt);
+  // Snap Y smoothly to continuous interpolated track elevation + banking slope; prevent sinking beneath rising asphalt
+  const targetY = centerY + lateralOffset * rightY + (car.onCurb ? 0.025 : 0);
+  if (car.position.y < targetY) {
+    car.position.y = targetY;
+  } else {
+    car.position.y = THREE.MathUtils.damp(car.position.y, targetY, 34, dt);
+  }
 
-  // Align car attitude smoothly to road gradient & corner banking
+  // Align car attitude smoothly to interpolated road gradient & corner banking
   const fwdSlope =
-    (_fwd.x * sample.tangent.x + _fwd.z * sample.tangent.z) * sample.tangent.y +
-    (_fwd.x * sample.right.x + _fwd.z * sample.right.z) * sample.right.y;
+    (_fwd.x * sample.tangent.x + _fwd.z * sample.tangent.z) * tangentY +
+    (_fwd.x * sample.right.x + _fwd.z * sample.right.z) * rightY;
   const rightSlope =
-    (_right.x * sample.tangent.x + _right.z * sample.tangent.z) * sample.tangent.y +
-    (_right.x * sample.right.x + _right.z * sample.right.z) * sample.right.y;
+    (_right.x * sample.tangent.x + _right.z * sample.tangent.z) * tangentY +
+    (_right.x * sample.right.x + _right.z * sample.right.z) * rightY;
   const targetRoadPitch = THREE.MathUtils.clamp(
     Math.asin(THREE.MathUtils.clamp(fwdSlope, -0.45, 0.45)),
     -0.42,
@@ -404,13 +409,20 @@ export function stepVehiclePhysics(
     car.brakeHeat = THREE.MathUtils.damp(car.brakeHeat, 0, 1.2, dt);
     car.wheelSpinAccum = (coastFwd / 0.34) * dt;
 
-    // Keep coasting DNF car safely inside circuit barriers
+    // Keep coasting DNF car safely inside circuit barriers and seated on road elevation
     const postRetiredSample = track.findClosestSample(
       car.position.x,
       car.position.y,
       car.position.z,
       car.lastSampleIdx
     );
+    const retiredTargetY =
+      postRetiredSample.centerY + postRetiredSample.lateralOffset * postRetiredSample.rightY;
+    if (car.position.y < retiredTargetY) {
+      car.position.y = retiredTargetY;
+    } else {
+      car.position.y = THREE.MathUtils.damp(car.position.y, retiredTargetY, 28, dt);
+    }
     const rSign = Math.sign(postRetiredSample.lateralOffset) || 1;
     const rMaxLat = postRetiredSample.sample.wallDist - 0.92;
     if (Math.abs(postRetiredSample.lateralOffset) > rMaxLat) {
@@ -453,17 +465,19 @@ export function stepVehiclePhysics(
     car.drsActive = false;
   }
 
-  // ERS Overtake logic
+  // ERS Overtake logic (modulated by PU setup harvest/drain efficiency)
+  const ersDrainMult = setupPhysics?.ersDrainMult ?? 1.0;
+  const ersHarvestMult = setupPhysics?.ersHarvestMult ?? 1.0;
   if (inputs.ersHold && car.ersBattery > 1 && inputs.throttle > 0.35 && !car.pitLimiter) {
     car.ersActive = true;
-    car.ersBattery = Math.max(0, car.ersBattery - dt * 16);
+    car.ersBattery = Math.max(0, car.ersBattery - dt * 16 * ersDrainMult);
   } else {
     car.ersActive = false;
     // MGU-K harvest under braking + mild coast recharge
     if (inputs.brake > 0.1 && speedKmh > 60) {
-      car.ersBattery = Math.min(100, car.ersBattery + inputs.brake * dt * 11.5);
+      car.ersBattery = Math.min(100, car.ersBattery + inputs.brake * dt * 11.5 * ersHarvestMult);
     } else {
-      car.ersBattery = Math.min(100, car.ersBattery + dt * 1.4);
+      car.ersBattery = Math.min(100, car.ersBattery + dt * 1.4 * ersHarvestMult);
     }
   }
 
@@ -515,8 +529,9 @@ export function stepVehiclePhysics(
     }
   }
 
-  // Calculate RPM from wheel speed & active gear ratio
-  const gearRatio = car.gear === -1 ? -3.1 : car.gear === 0 ? 0 : GEAR_RATIOS[car.gear - 1];
+  // Calculate RPM from wheel speed & active gear ratio (custom Team Admin ratios if supplied)
+  const activeRatios = setupPhysics?.gearRatios ?? GEAR_RATIOS;
+  const gearRatio = car.gear === -1 ? -3.1 : car.gear === 0 ? 0 : activeRatios[car.gear - 1];
   const wheelRpmFactor = 132; // calibrates 8th gear @ 12200 RPM ~ 345 km/h
   const drivenRpm =
     car.gear === 0
@@ -550,14 +565,24 @@ export function stepVehiclePhysics(
     ? THREE.MathUtils.clamp((trackWetness - 0.22) / 0.78, 0, 1)
     : 0;
 
-  // Surface grip
-  const surfaceFactor = car.offTrack ? 0.58 : car.onCurb ? 0.93 : 1.0;
+  // Surface grip & suspension curb compliance
+  const curbCompliance = setupPhysics?.curbComplianceMult ?? 1.0;
+  const surfaceFactor = car.offTrack
+    ? 0.58
+    : car.onCurb
+      ? THREE.MathUtils.clamp(0.93 * curbCompliance, 0.84, 0.99)
+      : 1.0;
 
-  // Aero Downforce (scales with v^2) & banking normal-load boost
+  // Aero Downforce (scales with v^2), ground effect & banking normal-load boost
   const drsAeroMult = car.drsActive ? 0.78 : 1.0;
-  const aeroRating = team.baseAero * upgrades.aero * frontAeroFactor * rearAeroFactor * floorAeroFactor;
+  const setupFrontAero = setupPhysics?.frontAeroMult ?? 1.0;
+  const setupRearAero = setupPhysics?.rearAeroMult ?? 1.0;
+  const setupGroundEffect = setupPhysics?.groundEffectMult ?? 1.0;
+  const avgSetupAero = setupPhysics ? ((setupFrontAero + setupRearAero) * 0.5 * setupGroundEffect) : 1.0;
+  const aeroRating = team.baseAero * upgrades.aero * frontAeroFactor * rearAeroFactor * floorAeroFactor * avgSetupAero;
   const downforceFactor = 1.0 + (speedMs * speedMs) * 0.00024 * aeroRating * drsAeroMult;
   const bankGripBoost = 1 + Math.abs(Math.sin(sample.bankAngle)) * 0.45;
+  const camberGripMult = setupPhysics?.camberLateralGripMult ?? 1.0;
 
   const totalGrip =
     tireMetrics.effectiveCompoundGrip *
@@ -566,17 +591,20 @@ export function stepVehiclePhysics(
     surfaceFactor *
     downforceFactor *
     bankGripBoost *
+    camberGripMult *
     team.baseChassis *
     upgrades.chassis;
 
-  // Dynamic Longitudinal Weight Transfer (brake pitch forward -> front bite, throttle squat -> rear grip)
+  // Dynamic Longitudinal Weight Transfer & static ballast front %
+  const ballastBiasOffset = ((setupPhysics?.ballastFrontRatio ?? 0.46) - 0.46) * 1.8;
   const longLoad = THREE.MathUtils.clamp(-car.gForceLong * 0.14, -0.2, 0.22);
-  const frontAxleLoad = THREE.MathUtils.clamp(1 + longLoad * 0.72, 0.86, 1.18);
-  const rearAxleLoad = THREE.MathUtils.clamp(1 - longLoad * 0.45, 0.88, 1.14);
+  const frontAxleLoad = THREE.MathUtils.clamp(1 + longLoad * 0.72 + ballastBiasOffset, 0.84, 1.2);
+  const rearAxleLoad = THREE.MathUtils.clamp(1 - longLoad * 0.45 - ballastBiasOffset * 0.7, 0.86, 1.16);
 
-  // Powertrain Propulsion Force
-  const powerRating = team.basePower * upgrades.power * puHealthFactor;
+  // Powertrain Propulsion Force (diff on-throttle lock modulates corner exit drive vs oversteer)
+  const powerRating = team.basePower * upgrades.power * puHealthFactor * (setupPhysics?.powerPeakMult ?? 1.0);
   const ersMult = car.ersActive ? 1.15 : 1.0;
+  const diffOnLock = setupPhysics?.diffOnLock ?? 0.72;
   const torqueBand =
     0.72 + 0.34 * Math.sin(THREE.MathUtils.clamp((car.rpm - 3500) / 8800, 0, 1) * Math.PI * 0.85);
   const revLimiterCut = car.rpm >= effectiveMaxRpm * 0.992 ? 0.25 : 1.0;
@@ -586,18 +614,21 @@ export function stepVehiclePhysics(
     driveAccel = -inputs.throttle * 14.5 * powerRating;
   } else if (car.gear >= 1) {
     // Low gears deliver high torque; higher gears deliver top-end pull
+    const diffExitTraction = 0.97 + diffOnLock * 0.045;
     const gearAccelScale = 19.5 * (gearRatio / 2.2) * torqueBand * revLimiterCut;
-    driveAccel = inputs.throttle * gearAccelScale * powerRating * ersMult * (0.96 + 0.04 * rearAxleLoad);
+    driveAccel =
+      inputs.throttle * gearAccelScale * powerRating * ersMult * (0.96 + 0.04 * rearAxleLoad) * diffExitTraction;
 
     // Wheelspin on wet/damaged rear OR standing water overwhelming slicks
     if (standingWater > 0.12 && inputs.throttle > 0.62 && speedKmh < 195) {
       const tcMitigation = assists.tractionControl ? 0.45 : 1.0;
+      const diffSlipScale = 0.82 + diffOnLock * 0.35;
       driveAccel *= 1 - standingWater * 0.24 * tcMitigation;
-      car.angularVel += (Math.random() - 0.5) * standingWater * 1.9 * tcMitigation * dt;
+      car.angularVel += (Math.random() - 0.5) * standingWater * 1.9 * tcMitigation * diffSlipScale * dt;
     } else if (!assists.tractionControl && inputs.throttle > 0.78 && totalGrip < 1.1 && speedKmh < 160) {
       // Wheelspin reduces forward hook and induces slight yaw kick
       driveAccel *= 0.84;
-      car.angularVel += (Math.random() - 0.5) * (1 - totalGrip) * 1.4 * dt;
+      car.angularVel += (Math.random() - 0.5) * (1 - totalGrip) * 1.4 * (0.85 + diffOnLock * 0.3) * dt;
     }
   }
 
@@ -606,16 +637,20 @@ export function stepVehiclePhysics(
     driveAccel = Math.min(driveAccel, -16);
   }
 
-  // Braking Force (with optional ABS lockup simulation & standing-water slick distance penalty)
+  // Braking Force (modulated by brake bias balance & brake fade if ducts undercooled)
   let brakeDecel = 0;
   if (inputs.brake > 0.02) {
     if (car.gear === -1 && forwardSpeed < 0.5) {
       brakeDecel = inputs.brake * 18;
     } else if (forwardSpeed > 0.3) {
-      const maxBrake = 36 * Math.min(1.85, totalGrip);
-      const lockupRisk = !assists.abs && inputs.brake > 0.88 && trackWetness > 0.35;
+      const biasDev = Math.abs((setupPhysics?.brakeBiasFrontRatio ?? 0.57) - 0.57);
+      const biasEff = 1 - biasDev * 1.25;
+      const thermalFade = car.brakeHeat > 0.88 ? 1 - (car.brakeHeat - 0.88) * 1.2 : 1.0;
+      const maxBrake = 36 * Math.min(1.85, totalGrip) * biasEff * thermalFade;
+      const lockupBias = setupPhysics && setupPhysics.brakeBiasFrontRatio >= 0.6 ? 0.8 : 0.88;
+      const lockupRisk = !assists.abs && inputs.brake > lockupBias && (trackWetness > 0.35 || biasDev > 0.035);
       const slickWaterBrakeMult = isSlickTire ? 1 - standingWater * 0.34 : 1.0;
-      brakeDecel = -inputs.brake * maxBrake * (lockupRisk ? 0.72 : 1.0) * slickWaterBrakeMult;
+      brakeDecel = -inputs.brake * maxBrake * (lockupRisk ? 0.74 : 1.0) * slickWaterBrakeMult;
     }
   }
 
@@ -623,6 +658,7 @@ export function stepVehiclePhysics(
   const drsDragMult = car.drsActive ? 0.74 : 1.0;
   const slipstreamDragMult = 1 - THREE.MathUtils.clamp(inputs.slipstream ?? 0, 0, 1) * 0.19;
   const wingDamageDrag = 1 + (1 - floorAeroFactor) * 0.32 + (1 - frontAeroFactor) * 0.14;
+  const setupDragMult = setupPhysics?.dragMult ?? 1.0;
   const aeroDrag =
     0.00295 *
     speedMs *
@@ -630,6 +666,7 @@ export function stepVehiclePhysics(
     drsDragMult *
     slipstreamDragMult *
     wingDamageDrag *
+    setupDragMult *
     (2 - team.baseAero * 0.5);
   const aquaplaneDrag = isSlickTire ? standingWater * speedMs * speedMs * 0.00115 : 0;
   const rollingDrag =
@@ -662,24 +699,33 @@ export function stepVehiclePhysics(
   const steerSlewRate = THREE.MathUtils.lerp(11.0, 6.2, THREE.MathUtils.clamp(speedKmh / 310, 0, 1));
   car.steerAngle = THREE.MathUtils.damp(car.steerAngle, targetSteerAngle, steerSlewRate, dt);
 
-  // Desired yaw rate from bicycle kinematics modulated by front axle load transfer & aquaplaning washout
+  // Desired yaw rate from bicycle kinematics modulated by front axle load transfer, front aero balance & off-throttle diff
   const wheelbase = 3.24;
   const speedFactor = THREE.MathUtils.clamp(Math.abs(forwardSpeed) / 6, 0, 1);
+  const frontRearAeroBias = setupPhysics ? setupFrontAero / Math.max(0.5, setupRearAero) : 1.0;
+  const diffOffTurnFactor =
+    inputs.throttle < 0.2 && setupPhysics
+      ? 1.0 + (0.58 - setupPhysics.diffOffLock) * 0.22
+      : 1.0;
   const understeerPenalty =
     frontAeroFactor *
     frontAxleLoad *
+    THREE.MathUtils.clamp(0.85 + 0.15 * frontRearAeroBias, 0.9, 1.12) *
+    diffOffTurnFactor *
     (car.offTrack ? 0.72 : 1.0) *
     (1 - tireMetrics.aquaplaneFactor * 0.32);
   const desiredAngularVel =
     (forwardSpeed / wheelbase) * Math.tan(car.steerAngle) * understeerPenalty * speedFactor;
 
-  // Lateral grip saturation & rotational yaw inertia scaled by chassis mass (798 kg F1 baseline)
-  const massRatio = THREE.MathUtils.clamp(car.massKg / 798, 0.85, 1.25);
+  // Lateral grip saturation & rotational yaw inertia scaled by chassis mass & suspension stiffness
+  const activeMass = setupPhysics?.carMassKg ?? car.massKg;
+  const massRatio = THREE.MathUtils.clamp(activeMass / 798, 0.85, 1.25);
   const latLoadSat = 1 / (1 + Math.abs(car.gForceLat) * 0.042 * massRatio);
   const gripLateral =
     (9.6 * totalGrip * latLoadSat * rearAxleLoad * (car.damage.rearWing < 55 ? 0.88 : 1.0)) /
     Math.sqrt(massRatio);
-  const yawResponse = THREE.MathUtils.clamp((gripLateral * 0.82) / massRatio, 3.8, 13.5);
+  const suspTurnResponse = setupPhysics ? THREE.MathUtils.clamp(0.92 + setupPhysics.suspRollStiffMult * 0.08, 0.94, 1.08) : 1.0;
+  const yawResponse = THREE.MathUtils.clamp((gripLateral * 0.82 * suspTurnResponse) / massRatio, 3.8, 13.5);
   car.angularVel = THREE.MathUtils.damp(car.angularVel, desiredAngularVel, yawResponse, dt);
 
   // Oversteer snap if rear wing heavily damaged under fast cornering
@@ -720,41 +766,54 @@ export function stepVehiclePhysics(
   // Integrate position
   car.position.addScaledVector(car.velocity, dt);
 
-  // Tire Wear & Temperature Physics (with dry-asphalt overheating & blistering for wet/inter tires)
+  // Natural Physics-Driven Tire Thermal Energy Balance & Wear Physics
   const lateralLoad = Math.abs(car.angularVel * speedMs);
-  const dryMismatchWet =
-    isFullWetTire && trackWetness < 0.28 ? (0.28 - trackWetness) / 0.28 : 0;
-  const dryMismatchInter =
-    isInterTire && trackWetness < 0.14 ? (0.14 - trackWetness) / 0.14 : 0;
+  const ambientTrackTemp = 34 - trackWetness * 14;
+  const rollingWork = speedMs * 0.34;
+  const cornerWork = lateralLoad * 0.72 + Math.abs(lateralSpeed) * speedMs * 0.04;
+  const brakeWork =
+    inputs.brake > 0.05 && forwardSpeed > 2 ? inputs.brake * speedMs * 0.32 : 0;
+  const driveWork =
+    inputs.throttle > 0.1 && forwardSpeed > 2 ? inputs.throttle * speedMs * 0.1 : 0;
 
-  const wetCooling = trackWetness * (isFullWetTire || isInterTire ? 4 : 26);
-  const dryOverheatPush = dryMismatchWet * 46 + dryMismatchInter * 28;
-  const targetTireTemp =
-    tireSpec.optimalTemp -
-    wetCooling +
-    dryOverheatPush +
-    lateralLoad * (0.35 + dryMismatchWet * 0.35 + dryMismatchInter * 0.2);
-  const tempDampRate = dryMismatchWet > 0 || dryMismatchInter > 0 ? 0.55 : 0.35;
-  car.tires.temp = THREE.MathUtils.damp(car.tires.temp, targetTireTemp, tempDampRate, dt);
+  // Compound tread shear hysteresis (tall wet/inter blocks deform more under load; slicks dissipate less)
+  const shearCoeff = isFullWetTire
+    ? 1.44
+    : isInterTire
+      ? 1.28
+      : car.tires.compound === 'soft'
+        ? 1.14
+        : car.tires.compound === 'medium'
+          ? 1.0
+          : 0.9;
+  const camberThermalMult = setupPhysics?.camberThermalMult ?? 1.0;
+  const surfaceHeatMult = car.onCurb ? 1.12 : 1.0;
+  const heatFlux = (rollingWork + cornerWork + brakeWork + driveWork) * shearCoeff * surfaceHeatMult * camberThermalMult;
 
+  // Convective airflow cooling + evaporative standing-water cooling on wet asphalt
+  const airCoolCoeff = 0.24 + speedMs * 0.0062;
+  const waterCoolCoeff = trackWetness * (isFullWetTire ? 0.66 : isInterTire ? 0.68 : 0.72);
+  const coolFlux = (car.tires.temp - ambientTrackTemp) * (airCoolCoeff + waterCoolCoeff);
+
+  const thermalCap = isFullWetTire ? 13.0 : isInterTire ? 14.0 : 16.0;
+  car.tires.temp = THREE.MathUtils.clamp(
+    car.tires.temp + ((heatFlux - coolFlux) / thermalCap) * dt,
+    18,
+    155
+  );
+
+  // Wear scales naturally with actual rubber temperature exceeding optimal window + slip/load
   const overheatWearMult =
-    1 + Math.max(0, car.tires.temp - (tireSpec.optimalTemp + 10)) * 0.062;
-  const dryGrooveScrub =
-    isFullWetTire && trackWetness < 0.24
-      ? 1.45
-      : isInterTire && trackWetness < 0.12
-        ? 1.25
-        : 1.0;
+    1 + Math.max(0, car.tires.temp - (tireSpec.optimalTemp + 10)) * 0.048;
   const wearDelta =
     ((speedMs * 0.011 + lateralLoad * 0.014) *
       tireSpec.wearRate *
       overheatWearMult *
-      dryGrooveScrub *
       dt) /
     (team.baseTireWear * upgrades.tireWear);
   car.tires.wear = Math.min(100, car.tires.wear + wearDelta);
 
-  // Visual Suspension Pitch/Roll & G-Forces (stiff F1 suspension without excessive center-axis roll)
+  // Visual Suspension Pitch/Roll & G-Forces (scaled by Team Admin spring stiffness)
   car.gForceLong = THREE.MathUtils.damp(car.gForceLong, netLongAccel / 9.81, 9, dt);
   car.gForceLat = THREE.MathUtils.damp(car.gForceLat, (car.angularVel * forwardSpeed) / 9.81, 9, dt);
   car.wheelSpinAccum = (forwardSpeed / 0.34) * dt;
@@ -771,34 +830,41 @@ export function stepVehiclePhysics(
       ? Math.cos(curbSpatialPhase * 0.9) * 0.013 * speedShakeScale
       : 0;
 
+  const pitchStiffDiv = setupPhysics?.suspPitchStiffMult ?? 1.0;
+  const rollStiffDiv = setupPhysics?.suspRollStiffMult ?? 1.0;
   car.suspensionPitch = THREE.MathUtils.damp(
     car.suspensionPitch,
-    car.gForceLong * 0.011 + (car.onCurb ? 0.004 : 0) + curbBounce,
+    (car.gForceLong * 0.011) / pitchStiffDiv + (car.onCurb ? 0.004 : 0) + curbBounce,
     18,
     dt
   );
   car.suspensionRoll = THREE.MathUtils.damp(
     car.suspensionRoll,
-    -car.gForceLat * 0.013 + curbRollBounce,
+    (-car.gForceLat * 0.013) / rollStiffDiv + curbRollBounce,
     18,
     dt
   );
 
-  // Carbon brake disc heating under heavy braking & aerodynamic airflow cooling
+  // Carbon brake disc heating under heavy braking & aerodynamic airflow cooling (with brake duct cooling setting)
   const brakeSpeedFactor = THREE.MathUtils.clamp(speedKmh / 240, 0, 1.3);
   const brakeHeatGen =
     inputs.brake > 0.04 && forwardSpeed > 1.5 ? inputs.brake * brakeSpeedFactor * 2.35 : 0;
-  const brakeCoolRate = 0.42 + speedKmh * 0.0046;
+  const brakeCoolRate = (0.42 + speedKmh * 0.0046) * (setupPhysics?.brakeCoolMult ?? 1.0);
   car.brakeHeat = THREE.MathUtils.clamp(
     car.brakeHeat + (brakeHeatGen - car.brakeHeat * brakeCoolRate) * dt,
     0,
     1
   );
 
-  // High-speed titanium skid-plank sparks on compressions, curbs, or heavy aero squat
+  // High-speed titanium skid-plank sparks on compressions, curbs, heavy aero squat, or low ride height
+  const bottomingSpeedThreshold =
+    220 * THREE.MathUtils.clamp(setupPhysics?.bottomingClearanceRatio ?? 1.0, 0.72, 1.35);
   if (
-    speedKmh > 220 &&
-    (car.onCurb || Math.abs(sample.tangent.y) > 0.042 || Math.abs(car.suspensionPitch) > 0.012)
+    speedKmh > bottomingSpeedThreshold &&
+    (car.onCurb ||
+      Math.abs(sample.tangent.y) > 0.042 ||
+      Math.abs(car.suspensionPitch) > 0.012 ||
+      (setupPhysics !== undefined && setupPhysics.bottomingClearanceRatio < 0.85 && speedKmh > 255))
   ) {
     events.bottomingSparks = true;
   }

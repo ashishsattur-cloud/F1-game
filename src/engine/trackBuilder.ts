@@ -50,6 +50,9 @@ export interface BuiltTrack {
     sample: TrackSample;
     lateralOffset: number;
     distSq: number;
+    centerY: number;
+    rightY: number;
+    tangentY: number;
   };
   getPitLaneCenter: (sample: TrackSample, target: THREE.Vector3) => THREE.Vector3;
   updateSpectators: (timeSec: number, excitement: number) => void;
@@ -1096,15 +1099,31 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
   });
 
   // 11. Multi-Grandstand Architecture + Instanced Spectators
-  const isNearTrack = (x: number, z: number, minDist: number, minPitDist?: number) => {
+  const wrappedSampleDist = (aIdx: number, bIdx: number) => {
+    const d = Math.abs(aIdx - bIdx);
+    return Math.min(d, sampleCount - d);
+  };
+
+  const isNearTrack = (
+    x: number,
+    z: number,
+    minDist: number,
+    minPitDist?: number,
+    excludeSampleIdx?: number,
+    excludeRadius = 0
+  ) => {
+    const extraMargin = minDist - halfWidth;
     const pitClear = minPitDist ?? Math.max(8.0, minDist - halfWidth + 4.8);
     const minPitSq = pitClear * pitClear;
     for (let i = 0; i < sampleCount; i++) {
+      if (excludeSampleIdx !== undefined && wrappedSampleDist(i, excludeSampleIdx) <= excludeRadius) {
+        continue;
+      }
       const s = samples[i];
       const p = s.point;
       const dx = p.x - x;
       const dz = p.z - z;
-      const localMin = Math.max(3.0, minDist + (s.halfWidth - halfWidth));
+      const localMin = Math.max(3.0, s.halfWidth + extraMargin, minDist);
       if (dx * dx + dz * dz < localMin * localMin) return true;
       if (s.inPitZone && Math.abs(s.pitOffset) > 0.45) {
         const px = p.x + s.right.x * s.pitOffset;
@@ -1788,40 +1807,59 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
     group.add(trunks, canopies);
   }
 
-  // 13. Suzuka Crossover Bridge Support Piers (grounded to terrain, strictly clear of lower roads)
+  // 13. Suzuka Crossover Bridge Support Piers (strictly clear of ALL crossing/adjacent roads)
   if (circuit.id === 'suzuka') {
     const pierMat = trackMat(
       new THREE.MeshStandardMaterial({ color: 0x475569, roughness: 0.85, metalness: 0.15 })
     );
-    const isNearLowTrack = (px: number, pz: number, overY: number) => {
-      for (let j = 0; j < sampleCount; j += 2) {
+    const isPierClearOfOtherTracks = (px: number, pz: number, bridgeIdx: number, clearanceExtra: number) => {
+      for (let j = 0; j < sampleCount; j++) {
+        // Ignore the bridge span's own local neighborhood; check every other road segment regardless of height
+        if (wrappedSampleDist(j, bridgeIdx) <= 12) continue;
         const sj = samples[j];
-        if (overY - sj.point.y < 2.2) continue;
         const dx = sj.point.x - px;
         const dz = sj.point.z - pz;
-        const clr = sj.wallDist + 1.5;
-        if (dx * dx + dz * dz < clr * clr) return true;
+        const clr = sj.wallDist + clearanceExtra;
+        if (dx * dx + dz * dz < clr * clr) return false;
+        if (sj.inPitZone && Math.abs(sj.pitOffset) > 0.45) {
+          const pdx = sj.point.x + sj.right.x * sj.pitOffset - px;
+          const pdz = sj.point.z + sj.right.z * sj.pitOffset - pz;
+          const pClr = 5.2 + clearanceExtra;
+          if (pdx * pdx + pdz * pdz < pClr * pClr) return false;
+        }
       }
-      return false;
+      return true;
     };
     const pierGeos: THREE.BufferGeometry[] = [];
-    for (let i = 0; i < sampleCount; i += 6) {
+    for (let i = 0; i < sampleCount; i += 8) {
       const sp = samples[i];
-      if (sp.point.y < 4.5) continue;
-      const pierH = sp.point.y + 0.2;
+      if (sp.point.y < 6.0) continue;
+      const pierH = sp.point.y + 0.3;
       const yaw = Math.atan2(-sp.tangent.x, -sp.tangent.z);
-      for (const side of [-1, 1] as const) {
-        const pPos = sp.point.clone().addScaledVector(sp.right, side * (sp.halfWidth + 1.1));
-        if (isNearLowTrack(pPos.x, pPos.z, sp.point.y)) continue;
-        const pg = new THREE.BoxGeometry(1.3, pierH, 1.3);
+      const pPosL = sp.point.clone().addScaledVector(sp.right, -(sp.halfWidth + 1.65));
+      const pPosR = sp.point.clone().addScaledVector(sp.right, sp.halfWidth + 1.65);
+      const leftClear = isPierClearOfOtherTracks(pPosL.x, pPosL.z, i, 2.4);
+      const rightClear = isPierClearOfOtherTracks(pPosR.x, pPosR.z, i, 2.4);
+      const centerClear =
+        leftClear &&
+        rightClear &&
+        isPierClearOfOtherTracks(sp.point.x, sp.point.z, i, sp.halfWidth + 2.2);
+      if (leftClear) {
+        const pg = new THREE.BoxGeometry(1.25, pierH, 1.25);
         pg.rotateY(yaw);
-        pg.translate(pPos.x, -0.65 + pierH * 0.5, pPos.z);
+        pg.translate(pPosL.x, -0.65 + pierH * 0.5, pPosL.z);
         pierGeos.push(pg);
       }
-      if (!isNearLowTrack(sp.point.x, sp.point.z, sp.point.y)) {
-        const bg = new THREE.BoxGeometry(sp.halfWidth * 2 + 2.4, 0.55, 1.0);
+      if (rightClear) {
+        const pg = new THREE.BoxGeometry(1.25, pierH, 1.25);
+        pg.rotateY(yaw);
+        pg.translate(pPosR.x, -0.65 + pierH * 0.5, pPosR.z);
+        pierGeos.push(pg);
+      }
+      if (centerClear) {
+        const bg = new THREE.BoxGeometry(sp.halfWidth * 2 + 2.8, 0.5, 0.95);
         bg.rotateY(yaw);
-        bg.translate(sp.point.x, sp.point.y - 0.72, sp.point.z);
+        bg.translate(sp.point.x, sp.point.y - 0.78, sp.point.z);
         pierGeos.push(bg);
       }
     }
@@ -2085,17 +2123,18 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
           const sp = bridgeSamples[k];
           const yaw = Math.atan2(-sp.tangent.x, -sp.tangent.z);
           const span = (sp.wallDist + 0.65) * 2;
-          // Side vertical steel truss columns & longitudinal upper chords
+          // Side vertical steel truss columns & longitudinal upper chords (kept clear of other tracks)
           for (const side of [-1, 1] as const) {
-            const legPos = sp.point.clone().addScaledVector(sp.right, side * (sp.wallDist + 0.65));
+            const legPos = sp.point.clone().addScaledVector(sp.right, side * (sp.wallDist + 0.75));
+            if (isNearTrack(legPos.x, legPos.z, 2.2, 6.0, sp.index, 12)) continue;
             const post = new THREE.BoxGeometry(0.46, 6.2, 0.46);
             post.rotateY(yaw);
-            post.translate(legPos.x, legPos.y + 3.1, legPos.z);
+            post.translate(legPos.x, sp.point.y + 3.1, legPos.z);
             steelGeos.push(post);
 
             const sideGirder = new THREE.BoxGeometry(0.42, 0.55, 8.2);
             sideGirder.rotateY(yaw);
-            sideGirder.translate(legPos.x, legPos.y + 5.95, legPos.z);
+            sideGirder.translate(legPos.x, sp.point.y + 5.95, legPos.z);
             steelGeos.push(sideGirder);
           }
           // Overhead cross-arch portal tie beams every 4 samples
@@ -2174,7 +2213,13 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
     }
   }
 
-  // 14. Expansive Ground Terrain extending out to horizon fog (kept cleanly below low road points)
+  // 14. Expansive Ground Terrain extending out to horizon fog (strictly below lowest circuit valley)
+  let minTrackY = Infinity;
+  for (let i = 0; i < sampleCount; i++) {
+    if (samples[i].point.y < minTrackY) minTrackY = samples[i].point.y;
+  }
+  const groundFloorY = Math.min(-0.65, minTrackY - 2.2);
+
   const terrainMesh = new THREE.Mesh(
     trackGeo(new THREE.PlaneGeometry(5500, 5500)),
     trackMat(
@@ -2186,7 +2231,7 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
     )
   );
   terrainMesh.rotation.x = -Math.PI / 2;
-  terrainMesh.position.y = -0.65;
+  terrainMesh.position.y = groundFloorY;
   group.add(terrainMesh);
 
   if (circuit.id === 'monaco') {
@@ -2364,6 +2409,7 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
     const sp = samples[pitStandSamples[idx]];
     const islandLat = circuit.pitLaneRange.side * (sp.halfWidth + 1.85);
     const pos = sp.point.clone().addScaledVector(sp.right, islandLat);
+    if (isNearTrack(pos.x, pos.z, sp.halfWidth + 0.85, 3.6, sp.index, 14)) continue;
     const yaw = Math.atan2(-sp.tangent.x, -sp.tangent.z);
 
     const stand = new THREE.Group();

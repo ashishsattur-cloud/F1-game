@@ -50,6 +50,9 @@ export interface TrackSplineData {
     sample: TrackSample;
     lateralOffset: number;
     distSq: number;
+    centerY: number;
+    rightY: number;
+    tangentY: number;
   };
   getPitLaneCenter: (sample: TrackSample, target: THREE.Vector3) => THREE.Vector3;
 }
@@ -514,7 +517,23 @@ export function buildTrackSpline(circuit: CircuitDefinition): TrackSplineData {
     const sample = samples[bestIdx];
     _deltaVec.set(x - sample.point.x, y - sample.point.y, z - sample.point.z);
     const lateralOffset = _deltaVec.dot(sample.right);
-    return { sample, lateralOffset, distSq: bestScore };
+    const longOffset = _deltaVec.x * sample.tangent.x + _deltaVec.z * sample.tangent.z;
+    const neighborIdx =
+      longOffset >= 0
+        ? (bestIdx + 1) % sampleCount
+        : (bestIdx - 1 + sampleCount) % sampleCount;
+    const neighbor = samples[neighborIdx];
+    const segDx = neighbor.point.x - sample.point.x;
+    const segDz = neighbor.point.z - sample.point.z;
+    const segHorizLen = Math.hypot(segDx, segDz);
+    const alpha =
+      segHorizLen > 0.05
+        ? THREE.MathUtils.clamp(Math.abs(longOffset) / segHorizLen, 0, 1)
+        : 0;
+    const centerY = THREE.MathUtils.lerp(sample.point.y, neighbor.point.y, alpha);
+    const rightY = THREE.MathUtils.lerp(sample.right.y, neighbor.right.y, alpha);
+    const tangentY = THREE.MathUtils.lerp(sample.tangent.y, neighbor.tangent.y, alpha);
+    return { sample, lateralOffset, distSq: bestScore, centerY, rightY, tangentY };
   };
 
   const getPitLaneCenter = (sample: TrackSample, target: THREE.Vector3) => {

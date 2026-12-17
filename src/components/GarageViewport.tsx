@@ -2,7 +2,8 @@ import { useEffect, useRef } from 'react';
 import * as THREE from 'three';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import { TEAMS } from '../data/teamsAndCircuits';
-import { TireCompound } from '../types/game';
+import { computeTeamAdminDerivedSpecs } from '../data/teamAdminPresets';
+import { TeamAdminConfig, TireCompound } from '../types/game';
 import { createProceduralTextures } from '../engine/textures';
 import { buildF1CarModel, F1CarRig } from '../engine/carModel';
 import { detectSoftwareWebGL } from '../engine/RaceEngine';
@@ -11,9 +12,17 @@ interface GarageViewportProps {
   teamId: string;
   compound: TireCompound;
   driverNumber?: number;
+  teamAdminConfig?: TeamAdminConfig;
+  forceCustomPreview?: boolean;
 }
 
-export default function GarageViewport({ teamId, compound, driverNumber }: GarageViewportProps) {
+export default function GarageViewport({
+  teamId,
+  compound,
+  driverNumber,
+  teamAdminConfig,
+  forceCustomPreview = false,
+}: GarageViewportProps) {
   const mountRef = useRef<HTMLDivElement>(null);
   const sceneRef = useRef<THREE.Scene | null>(null);
   const carRef = useRef<F1CarRig | null>(null);
@@ -108,8 +117,25 @@ export default function GarageViewport({ teamId, compound, driverNumber }: Garag
     const textures = createProceduralTextures(renderer.capabilities.getMaxAnisotropy());
     texturesRef.current = textures;
 
-    const initialTeam = TEAMS.find((t) => t.id === teamId) ?? TEAMS[0];
-    const rig = buildF1CarModel(initialTeam, textures, compound, driverNumber);
+    const baseTeam = TEAMS.find((t) => t.id === teamId) ?? TEAMS[0];
+    const effectiveAdmin =
+      teamAdminConfig && (forceCustomPreview || teamAdminConfig.useCustomCarInRaces)
+        ? teamAdminConfig
+        : undefined;
+    const derived = effectiveAdmin
+      ? computeTeamAdminDerivedSpecs(
+          forceCustomPreview ? { ...effectiveAdmin, useCustomCarInRaces: true } : effectiveAdmin,
+          baseTeam
+        )
+      : null;
+    const rig = buildF1CarModel(
+      derived ? derived.effectiveTeam : baseTeam,
+      textures,
+      compound,
+      driverNumber,
+      effectiveAdmin?.build,
+      effectiveAdmin?.setup
+    );
     rig.root.position.y = 0.14;
     scene.add(rig.root);
     carRef.current = rig;
@@ -206,7 +232,23 @@ export default function GarageViewport({ teamId, compound, driverNumber }: Garag
     };
   }, []);
 
-  // Swap car livery when teamId changes
+  // Swap car livery or 3D aero build when team or Team Admin spec changes
+  const adminVisualKey =
+    teamAdminConfig && (forceCustomPreview || teamAdminConfig.useCustomCarInRaces)
+      ? JSON.stringify({
+          use: forceCustomPreview || teamAdminConfig.useCustomCarInRaces,
+          short: teamAdminConfig.customShortName,
+          p: teamAdminConfig.primaryColor,
+          s: teamAdminConfig.secondaryColor,
+          a: teamAdminConfig.accentColor,
+          b: teamAdminConfig.build,
+          fw: teamAdminConfig.setup.frontWingAngle,
+          rw: teamAdminConfig.setup.rearWingAngle,
+          frh: teamAdminConfig.setup.frontRideHeightMm,
+          rrh: teamAdminConfig.setup.rearRideHeightMm,
+        })
+      : '';
+
   useEffect(() => {
     const scene = sceneRef.current;
     const textures = texturesRef.current;
@@ -217,13 +259,32 @@ export default function GarageViewport({ teamId, compound, driverNumber }: Garag
       scene.remove(carRef.current.root);
       carRef.current.dispose();
     }
-    const nextTeam = TEAMS.find((t) => t.id === teamId) ?? TEAMS[0];
-    const nextRig = buildF1CarModel(nextTeam, textures, compound, driverNumber);
+    const nextBaseTeam = TEAMS.find((t) => t.id === teamId) ?? TEAMS[0];
+    const effectiveAdmin =
+      teamAdminConfig && (forceCustomPreview || teamAdminConfig.useCustomCarInRaces)
+        ? teamAdminConfig
+        : undefined;
+    const derived = effectiveAdmin
+      ? computeTeamAdminDerivedSpecs(
+          forceCustomPreview ? { ...effectiveAdmin, useCustomCarInRaces: true } : effectiveAdmin,
+          nextBaseTeam
+        )
+      : null;
+
+    const nextRig = buildF1CarModel(
+      derived ? derived.effectiveTeam : nextBaseTeam,
+      textures,
+      compound,
+      driverNumber,
+      effectiveAdmin?.build,
+      effectiveAdmin?.setup
+    );
     nextRig.root.position.y = 0.14;
     nextRig.root.rotation.y = prevRot;
     scene.add(nextRig.root);
     carRef.current = nextRig;
-  }, [teamId, driverNumber]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [teamId, driverNumber, adminVisualKey]);
 
   useEffect(() => {
     carRef.current?.setTireCompound(compound);

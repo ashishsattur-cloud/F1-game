@@ -90,6 +90,12 @@
         "lastSeasonSummary": {
           "type": "object"
         },
+        "achievements": {
+          "type": "object"
+        },
+        "teamAdminConfig": {
+          "type": "object"
+        },
         "assists": {
           "type": "object"
         },

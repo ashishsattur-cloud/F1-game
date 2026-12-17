@@ -68,9 +68,17 @@ import {
 import { sampleSmoothCircuit2D } from '../engine/trackSpline';
 import GarageViewport from './GarageViewport';
 import MultiplayerLobbyPanel from './MultiplayerLobbyPanel';
+import TeamAdminPanel from './TeamAdminPanel';
+import TrophyCabinetPanel from './TrophyCabinetPanel';
 import { useFullscreen } from '../utils/fullscreen';
 
-export type HubTab = 'quick_gp' | 'career' | 'multiplayer' | 'standings' | 'profile';
+export type HubTab =
+  | 'quick_gp'
+  | 'career'
+  | 'team_admin'
+  | 'multiplayer'
+  | 'standings'
+  | 'profile';
 
 interface PaddockHubProps {
   career: CareerState;
@@ -161,7 +169,7 @@ export default function PaddockHub({
   onLaunchRace,
 }: PaddockHubProps) {
   const [activeTab, setActiveTab] = useState<HubTab>(initialTab ?? 'quick_gp');
-  const [profileSubTab, setProfileSubTab] = useState<'account' | 'controls'>('account');
+  const [profileSubTab, setProfileSubTab] = useState<'trophies' | 'account' | 'controls'>('trophies');
   const [inspectCarOnly, setInspectCarOnly] = useState(false);
   const [mpRoom, setMpRoom] = useState<MultiplayerRoomState | null>(() => multiplayerClient.getRoom());
   const { isFullscreen, supported: fullscreenSupported, toggleFullscreen } = useFullscreen(false);
@@ -169,6 +177,9 @@ export default function PaddockHub({
     teamId: career.teamId,
     compound: 'medium',
   });
+  const [testDriveCircuit, setTestDriveCircuit] = useState<CircuitId>('silverstone');
+  const [testDriveWeather, setTestDriveWeather] = useState<WeatherPreset>('clear');
+  const [testDriveCompound, setTestDriveCompound] = useState<TireCompound>('soft');
 
   useEffect(() => {
     if (initialTab) {
@@ -476,7 +487,9 @@ export default function PaddockHub({
       ? quickCompound
       : activeTab === 'multiplayer'
         ? mpPreview.compound
-        : careerCompound;
+        : activeTab === 'team_admin'
+          ? testDriveCompound
+          : careerCompound;
 
   const careerCircuitId = CIRCUIT_ORDER[career.roundIndex % CIRCUIT_ORDER.length];
   const careerCircuit = CIRCUITS[careerCircuitId];
@@ -494,7 +507,27 @@ export default function PaddockHub({
   const mpIsHost = mpRoom && accountMeta ? mpRoom.hostUid === accountMeta.uid : false;
   const mpMe = accountMeta ? mpRoom?.players.find((p) => p.uid === accountMeta.uid) ?? null : null;
 
+  const launchTestDrive = () => {
+    onLaunchRace({
+      mode: 'test_drive',
+      circuitId: testDriveCircuit,
+      teamId: career.teamId,
+      laps: 99,
+      weatherPreset: testDriveWeather,
+      startingCompound: testDriveCompound,
+      gridStartPosition: 1,
+      driverName: career.driverName,
+      driverCode: career.driverCode,
+      driverNumber: career.driverNumber,
+      teamAdminConfig: career.teamAdminConfig,
+    });
+  };
+
   const handlePrimaryLaunch = () => {
+    if (activeTab === 'team_admin') {
+      launchTestDrive();
+      return;
+    }
     if (activeTab === 'multiplayer') {
       if (isGuest || !accountMeta) {
         onRequestSignIn?.();
@@ -583,6 +616,8 @@ export default function PaddockHub({
           teamId={showcaseTeamId}
           compound={showcaseCompound}
           driverNumber={career.driverNumber}
+          teamAdminConfig={career.teamAdminConfig}
+          forceCustomPreview={activeTab === 'team_admin'}
         />
       </div>
 
@@ -591,8 +626,8 @@ export default function PaddockHub({
         <div className="pointer-events-none absolute inset-x-0 bottom-0 h-2/3 bg-gradient-to-t from-[#0B0D11] via-[#0B0D11]/70 to-transparent z-[1]" />
       )}
 
-      {/* Top Navigation Bar (Strict 3-Zone Contract) */}
-      <header className="relative z-20 flex items-center justify-between gap-8 px-6 py-4 bg-[#0B0D11]/90 border-b border-white/10">
+      {/* Top Navigation Bar (Strict 3-Zone Contract · 5 concise links) */}
+      <header className="relative z-20 flex items-center justify-between gap-6 px-6 py-4 bg-[#0B0D11]/90 border-b border-white/10">
         {/* Zone 1: Single text brand wordmark */}
         <div className="font-display text-xl font-bold tracking-wider uppercase text-white whitespace-nowrap shrink-0">
           Apex Grid GP
@@ -601,8 +636,13 @@ export default function PaddockHub({
         {/* Zone 2: Clean single-line navigation links */}
         <nav className="flex items-center gap-6 text-sm font-medium">
           {[
-            { id: 'quick_gp', label: 'Quick Grand Prix' },
-            { id: 'career', label: 'Championship' },
+            { id: 'quick_gp', label: 'Quick GP', isActive: activeTab === 'quick_gp' },
+            {
+              id: 'career',
+              label: 'Championship',
+              isActive: activeTab === 'career' || activeTab === 'standings',
+            },
+            { id: 'team_admin', label: 'Team Admin', isActive: activeTab === 'team_admin' },
             {
               id: 'multiplayer',
               label:
@@ -611,14 +651,15 @@ export default function PaddockHub({
                   : mpRoom
                     ? `Multiplayer · ${mpRoom.roomCode}`
                     : 'Multiplayer',
+              isActive: activeTab === 'multiplayer',
             },
-            { id: 'standings', label: 'Standings' },
             {
               id: 'profile',
               label:
                 incomingFriendRequests.length > 0
-                  ? `Driver Profile (${incomingFriendRequests.length})`
-                  : 'Driver Profile',
+                  ? `Trophies & Profile (${incomingFriendRequests.length})`
+                  : 'Trophies & Profile',
+              isActive: activeTab === 'profile',
             },
           ].map((tab) => (
             <button
@@ -628,7 +669,7 @@ export default function PaddockHub({
                 setActiveTab(tab.id as HubTab);
               }}
               className={`py-1 transition-colors whitespace-nowrap shrink-0 border-b-2 cursor-pointer ${
-                activeTab === tab.id && !inspectCarOnly
+                tab.isActive && !inspectCarOnly
                   ? 'text-white border-[#E10600]'
                   : 'text-slate-400 border-transparent hover:text-white'
               }`}
@@ -659,19 +700,21 @@ export default function PaddockHub({
             onClick={handlePrimaryLaunch}
             className="px-5 py-2 text-xs font-semibold tracking-wide uppercase bg-[#E10600] hover:bg-[#c50500] text-white rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
           >
-            {activeTab === 'multiplayer'
-              ? isGuest || !accountMeta
-                ? 'Sign In to Race Online'
-                : mpRoom
-                  ? mpIsHost
-                    ? 'Start Online Race'
-                    : mpMe?.ready
-                      ? 'Cancel Ready'
-                      : 'Mark Ready'
-                  : 'Host Private Room'
-              : activeTab === 'career' || activeTab === 'standings'
-                ? `Start Round ${career.roundIndex + 1}`
-                : 'Launch Grand Prix'}
+            {activeTab === 'team_admin'
+              ? 'Test Drive Car'
+              : activeTab === 'multiplayer'
+                ? isGuest || !accountMeta
+                  ? 'Sign In to Race Online'
+                  : mpRoom
+                    ? mpIsHost
+                      ? 'Start Online Race'
+                      : mpMe?.ready
+                        ? 'Cancel Ready'
+                        : 'Mark Ready'
+                    : 'Host Private Room'
+                : activeTab === 'career' || activeTab === 'standings'
+                  ? `Start Round ${career.roundIndex + 1}`
+                  : 'Launch Grand Prix'}
           </button>
         </div>
       </header>
@@ -998,7 +1041,40 @@ export default function PaddockHub({
               </div>
             )}
 
-            {/* TAB 2: CHAMPIONSHIP MODE */}
+            {/* TAB 2: CHAMPIONSHIP MODE (with sub-tabs for Race & R&D vs Standings) */}
+            {(activeTab === 'career' || activeTab === 'standings') && (
+              <div className="flex items-center justify-between border-b border-white/10 pb-3 mb-4">
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('career')}
+                    className={`px-3.5 py-1.5 rounded-md text-xs font-semibold transition-colors cursor-pointer ${
+                      activeTab === 'career'
+                        ? 'bg-[#E10600] text-white'
+                        : 'bg-[#0B0D11] text-slate-400 hover:text-white border border-white/10'
+                    }`}
+                  >
+                    Race Prep &amp; R&amp;D
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('standings')}
+                    className={`px-3.5 py-1.5 rounded-md text-xs font-semibold transition-colors cursor-pointer flex items-center gap-1.5 ${
+                      activeTab === 'standings'
+                        ? 'bg-[#E10600] text-white'
+                        : 'bg-[#0B0D11] text-slate-400 hover:text-white border border-white/10'
+                    }`}
+                  >
+                    <Trophy className="w-3.5 h-3.5" />
+                    Standings &amp; History
+                  </button>
+                </div>
+                <span className="text-xs font-mono text-slate-400 hidden sm:inline">
+                  Season {career.season} · Round {career.roundIndex + 1}/{CIRCUIT_ORDER.length}
+                </span>
+              </div>
+            )}
+
             {activeTab === 'career' && (
               <div className="space-y-4">
                 {career.lastSeasonSummary && (
@@ -1317,6 +1393,27 @@ export default function PaddockHub({
               </div>
             )}
 
+            {/* TAB 2B: TEAM ADMINISTRATOR (REAL F1 CAR BUILDER & TEST DRIVE) */}
+            {activeTab === 'team_admin' && (
+              <TeamAdminPanel
+                config={career.teamAdminConfig}
+                baseTeamId={career.teamId}
+                testCircuit={testDriveCircuit}
+                testWeather={testDriveWeather}
+                testCompound={testDriveCompound}
+                onChangeTestCircuit={setTestDriveCircuit}
+                onChangeTestWeather={setTestDriveWeather}
+                onChangeTestCompound={setTestDriveCompound}
+                onUpdateConfig={(nextCfg) =>
+                  onUpdateCareer({
+                    ...career,
+                    teamAdminConfig: nextCfg,
+                  })
+                }
+                onLaunchTestDrive={launchTestDrive}
+              />
+            )}
+
             {/* TAB 3: ONLINE MULTIPLAYER */}
             {activeTab === 'multiplayer' && (
               isGuest || !accountMeta ? (
@@ -1536,11 +1633,22 @@ export default function PaddockHub({
               </div>
             )}
 
-            {/* TAB 5: DRIVER PROFILE, CLOUD ACCOUNT & CONTROLS */}
+            {/* TAB 5: TROPHY CABINET, DRIVER PROFILE, CLOUD ACCOUNT & CONTROLS */}
             {activeTab === 'profile' && (
               <div className="space-y-4">
                 <div className="flex items-center justify-between border-b border-white/10 pb-3">
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      onClick={() => setProfileSubTab('trophies')}
+                      className={`px-3.5 py-1.5 rounded-md text-xs font-semibold transition-colors cursor-pointer flex items-center gap-1.5 ${
+                        profileSubTab === 'trophies'
+                          ? 'bg-[#E10600] text-white'
+                          : 'bg-[#0B0D11] text-slate-400 hover:text-white border border-white/10'
+                      }`}
+                    >
+                      <Trophy className="w-3.5 h-3.5" />
+                      Trophy Cabinet ({Object.keys(career.achievements).length}/15)
+                    </button>
                     <button
                       onClick={() => setProfileSubTab('account')}
                       className={`px-3.5 py-1.5 rounded-md text-xs font-semibold transition-colors cursor-pointer ${
@@ -1567,6 +1675,10 @@ export default function PaddockHub({
                     {accountMeta ? accountMeta.friendCode : 'GUEST · LOCAL SAVE'}
                   </span>
                 </div>
+
+                {profileSubTab === 'trophies' && (
+                  <TrophyCabinetPanel unlocked={career.achievements} />
+                )}
 
                 {profileSubTab === 'controls' && (
               <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">

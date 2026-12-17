@@ -5,7 +5,7 @@
 2. **Parent-Bound Career Saves**: `/users/{userId}/saveData/{saveId}` must belong to an existing parent `/users/{userId}` document (`exists(...)`), enforce `saveId == 'career'`, and keep `uid == request.auth.uid` immutable.
 3. **PII-Free Multiplayer Profiles**: `/driverProfiles/{userId}` never stores `email` or credentials. Any signed-in user may look up bounded profiles (`limit <= 10` when listing where `isPublicProfile == true`), while writes are strictly limited to the owning UID.
 4. **Immutable Ownership & Temporal Integrity**: `uid` and `createdAt` cannot change after creation; `createdAt` and `updatedAt` must equal `request.time`.
-5. **Bounded Sizes & Arrays**: All strings have strict max lengths, `driverNumber` is bounded `1..99`, and `driverStandings` (`<= 10`), `constructorStandings` (`<= 5`), and `raceHistory` (`<= 24`) have strict array size limits.
+5. **Bounded Sizes & Arrays**: All strings have strict max lengths, `driverNumber` is bounded `1..99`, `driverStandings` (`<= 10`), `constructorStandings` (`<= 5`), and `raceHistory` (`<= 24`) have strict array size limits, and optional `achievements` (`<= 32` keys) and `teamAdminConfig` (`<= 16` keys with strict sub-map bounds) are key-allowlisted.
 
 ## 2. Adversarial "Dirty Dozen" Payloads (Expected: PERMISSION_DENIED)
 1. **Unauthenticated Read on `/users/u1`**: `request.auth == null` -> Denied.

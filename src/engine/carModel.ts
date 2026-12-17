@@ -1,6 +1,12 @@
 import * as THREE from 'three';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
-import { DamageState, TeamSpecs, TireCompound } from '../types/game';
+import {
+  DamageState,
+  TeamAdminBuildSpecs,
+  TeamAdminSetup,
+  TeamSpecs,
+  TireCompound,
+} from '../types/game';
 import { TextureBundle } from './textures';
 
 export interface F1CarRig {
@@ -37,12 +43,18 @@ export function buildF1CarModel(
   team: TeamSpecs,
   textures: TextureBundle,
   initialCompound: TireCompound = 'medium',
-  driverNumber?: number
+  driverNumber?: number,
+  buildSpecs?: TeamAdminBuildSpecs,
+  setup?: TeamAdminSetup
 ): F1CarRig {
   const root = new THREE.Group();
   const extraTextures: THREE.Texture[] = [];
+  const frontRhMm = setup?.frontRideHeightMm ?? 26;
+  const rearRhMm = setup?.rearRideHeightMm ?? 52;
+  const baseChassisY = 0.28 + (frontRhMm - 26) * 0.0014;
+  const baseRakePitch = THREE.MathUtils.clamp(((rearRhMm - frontRhMm) - 26) * 0.00055, -0.015, 0.015);
   const chassisGroup = new THREE.Group();
-  chassisGroup.position.y = 0.28;
+  chassisGroup.position.y = baseChassisY;
   root.add(chassisGroup);
   const chassisBodyAnchor = new THREE.Group();
   chassisBodyAnchor.position.y = -0.28;
@@ -301,12 +313,18 @@ export function buildF1CarModel(
   floorDeckGeo.dispose();
 
   // Venturi tunnel fences + floor-edge aero winglet trim
-  const bargeGeo = new THREE.BoxGeometry(0.03, 0.17, 0.56);
-  const edgeWingGeo = new THREE.BoxGeometry(0.055, 0.04, 1.68);
-  const cutoutGeo = new THREE.BoxGeometry(0.06, 0.08, 0.65);
+  const floorEdgeScale =
+    buildSpecs?.floorSpec === 'extreme_seal'
+      ? 1.07
+      : buildSpecs?.floorSpec === 'high_clearance'
+        ? 0.92
+        : 1.0;
+  const bargeGeo = new THREE.BoxGeometry(0.03, 0.17 * floorEdgeScale, 0.56);
+  const edgeWingGeo = new THREE.BoxGeometry(0.055 * floorEdgeScale, 0.04, 1.68);
+  const cutoutGeo = new THREE.BoxGeometry(0.06, 0.08 * floorEdgeScale, 0.65);
   [-1, 1].forEach((side) => {
     bakeInto(carbonGeos, bargeGeo, side * 0.62, 0.15, -0.74, 0, side * -0.18, 0);
-    bakeInto(accentGeos, edgeWingGeo, side * 0.87, 0.115, 0.18, 0, side * 0.04, 0);
+    bakeInto(accentGeos, edgeWingGeo, side * (0.85 + 0.02 * floorEdgeScale), 0.115, 0.18, 0, side * 0.04, 0);
     bakeInto(carbonGeos, cutoutGeo, side * 0.66, 0.13, 1.38, 0, side * 0.16, 0);
   });
   bargeGeo.dispose();
@@ -450,29 +468,67 @@ export function buildF1CarModel(
     })
   );
 
-  const intakeMouthGeo = new THREE.BoxGeometry(0.36, 0.16, 0.08);
-  const overbiteGeo = new THREE.BoxGeometry(0.42, 0.032, 0.16);
-  const louverGeo = new THREE.BoxGeometry(0.18, 0.014, 0.042);
+  const sidepodWidthScale =
+    buildSpecs?.sidepodSpec === 'slim_zero'
+      ? 0.84
+      : buildSpecs?.sidepodSpec === 'high_cooling'
+        ? 1.15
+        : 1.0;
+
+  const intakeMouthGeo = new THREE.BoxGeometry(0.36 * sidepodWidthScale, 0.16, 0.08);
+  const overbiteGeo = new THREE.BoxGeometry(0.42 * sidepodWidthScale, 0.032, 0.16);
+  const louverGeo = new THREE.BoxGeometry(0.18 * sidepodWidthScale, 0.014, 0.042);
 
   [-1, 1].forEach((side) => {
-    bakeInto(primaryGeos, sidepodGeo, side > 0 ? 0.26 : -0.64, 0.07, -0.58, 0, side * -0.09, 0);
-    bakeInto(matteCarbonGeos, intakeMouthGeo, side * 0.48, 0.36, -0.56, 0, side * -0.08, 0);
-    bakeInto(secondaryGeos, overbiteGeo, side * 0.48, 0.46, -0.6, 0, side * -0.08, 0);
+    bakeInto(
+      primaryGeos,
+      sidepodGeo,
+      side > 0 ? 0.25 : -0.25 - 0.38 * sidepodWidthScale,
+      0.07,
+      -0.58,
+      0,
+      side * -0.09,
+      0,
+      sidepodWidthScale,
+      1,
+      1
+    );
+    bakeInto(
+      matteCarbonGeos,
+      intakeMouthGeo,
+      side * (0.28 + 0.2 * sidepodWidthScale),
+      0.36,
+      -0.56,
+      0,
+      side * -0.08,
+      0
+    );
+    bakeInto(
+      secondaryGeos,
+      overbiteGeo,
+      side * (0.28 + 0.2 * sidepodWidthScale),
+      0.46,
+      -0.6,
+      0,
+      side * -0.08,
+      0
+    );
 
     // Sponsor livery decal along sidepod flank
     const podDecal = new THREE.Mesh(trackGeo(new THREE.PlaneGeometry(1.48, 0.24)), sponsorMat);
-    podDecal.position.set(side * 0.67, 0.33, 0.35);
+    podDecal.position.set(side * (0.29 + 0.38 * sidepodWidthScale), 0.33, 0.35);
     podDecal.rotation.y = (side > 0 ? Math.PI / 2 : -Math.PI / 2) + side * -0.09;
     chassisBodyAnchor.add(podDecal);
 
     // Cooling gill louver slats on top of each sidepod shoulder
-    for (let l = 0; l < 6; l++) {
+    const louverCount = buildSpecs?.sidepodSpec === 'high_cooling' ? 8 : buildSpecs?.sidepodSpec === 'slim_zero' ? 4 : 6;
+    for (let l = 0; l < louverCount; l++) {
       bakeInto(
         matteCarbonGeos,
         louverGeo,
-        side * 0.42,
-        0.485 - l * 0.015,
-        -0.08 + l * 0.12,
+        side * (0.26 + 0.16 * sidepodWidthScale),
+        0.485 - l * 0.014,
+        -0.12 + l * 0.11,
         0.12,
         side * 0.22,
         0
@@ -647,24 +703,38 @@ export function buildF1CarModel(
   bakeInto(carbonGeos, fwCenterGeo, 0, 0.125, -2.54);
   fwCenterGeo.dispose();
 
+  const fwChordScale =
+    buildSpecs?.frontWingSpec === 'high_downforce'
+      ? 1.18
+      : buildSpecs?.frontWingSpec === 'low_drag'
+        ? 0.82
+        : 1.0;
+  const fwAnglePitch = ((setup?.frontWingAngle ?? 26) - 26) * 0.0055;
+
   const buildWingHalf = (side: -1 | 1) => {
     const g = new THREE.Group();
     g.position.set(side * 0.21, 0.135, -2.52);
 
-    const mainPlaneGeo = new THREE.BoxGeometry(0.76, 0.032, 0.36);
+    const mainPlaneGeo = new THREE.BoxGeometry(0.76, 0.032, 0.36 * fwChordScale);
     const wingPrimaryBucket: THREE.BufferGeometry[] = [];
     bakeInto(wingPrimaryBucket, mainPlaneGeo, side * 0.36, -0.01, -0.03, 0, side * 0.09, 0);
     mainPlaneGeo.dispose();
 
-    const upperFlap = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.72, 0.024, 0.18)), paintSecondary);
+    const upperFlap = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(0.72, 0.024, 0.18 * fwChordScale)),
+      paintSecondary
+    );
     upperFlap.position.set(side * 0.35, 0.032, 0.07);
-    upperFlap.rotation.x = 0.24;
+    upperFlap.rotation.x = THREE.MathUtils.clamp(0.24 + fwAnglePitch, 0.08, 0.46);
     upperFlap.rotation.y = side * 0.09;
     g.add(upperFlap);
 
-    const upperCascade = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.64, 0.02, 0.13)), paintAccent);
+    const upperCascade = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(0.64, 0.02, 0.13 * fwChordScale)),
+      paintAccent
+    );
     upperCascade.position.set(side * 0.36, 0.062, 0.14);
-    upperCascade.rotation.x = 0.36;
+    upperCascade.rotation.x = THREE.MathUtils.clamp(0.36 + fwAnglePitch * 1.25, 0.12, 0.62);
     upperCascade.rotation.y = side * 0.09;
     g.add(upperCascade);
 
@@ -697,6 +767,18 @@ export function buildF1CarModel(
   chassisBodyAnchor.add(frontWingLeft, frontWingRight);
 
   // 8. Rear Wing Assembly with articulated trailing-edge DRS hinge, Swan-Neck Pylon & Sponsor Endplates
+  const rwChordScale =
+    buildSpecs?.rearWingSpec === 'max_downforce'
+      ? 1.22
+      : buildSpecs?.rearWingSpec === 'low_drag'
+        ? 0.74
+        : 1.0;
+  const closedDrsAngle = THREE.MathUtils.clamp(
+    0.26 + ((setup?.rearWingAngle ?? 25) - 25) * 0.006,
+    0.08,
+    0.48
+  );
+
   const rearWingGroup = new THREE.Group();
   rearWingGroup.position.set(0, 0.67, 2.05);
 
@@ -704,7 +786,10 @@ export function buildF1CarModel(
   rearPylon.position.set(0, -0.18, -0.06);
   rearWingGroup.add(rearPylon);
 
-  const mainRearPlane = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(1.16, 0.038, 0.26)), paintPrimary);
+  const mainRearPlane = new THREE.Mesh(
+    trackGeo(new THREE.BoxGeometry(1.16, 0.038, 0.26 * rwChordScale)),
+    paintPrimary
+  );
   mainRearPlane.position.set(0, 0.06, 0);
   mainRearPlane.castShadow = true;
   rearWingGroup.add(mainRearPlane);
@@ -715,9 +800,12 @@ export function buildF1CarModel(
 
   const drsPivot = new THREE.Group();
   drsPivot.position.set(0, 0.195, 0.135);
-  drsPivot.rotation.x = 0.26;
+  drsPivot.rotation.x = closedDrsAngle;
 
-  const drsFlap = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(1.14, 0.03, 0.19)), paintAccent);
+  const drsFlap = new THREE.Mesh(
+    trackGeo(new THREE.BoxGeometry(1.14, 0.03, 0.19 * rwChordScale)),
+    paintAccent
+  );
   drsFlap.position.set(0, -0.025, -0.075);
   drsFlap.castShadow = true;
   drsPivot.add(drsFlap);
@@ -905,7 +993,7 @@ export function buildF1CarModel(
   const suspArmsMesh = new THREE.Mesh(mergeNormalized(suspArmGeos), carbonMat);
   root.add(suspArmsMesh);
 
-  let currentDrsAngle = 0.26;
+  let currentDrsAngle = closedDrsAngle;
   let currentJackLift = 0;
 
   return {
@@ -979,7 +1067,7 @@ export function buildF1CarModel(
       }
     },
     setDrsOpen: (open: boolean, dt: number) => {
-      const targetAngle = open ? -0.34 : 0.26;
+      const targetAngle = open ? -0.34 : closedDrsAngle;
       currentDrsAngle = THREE.MathUtils.damp(currentDrsAngle, targetAngle, 15, dt);
       drsPivot.rotation.x = currentDrsAngle;
     },
@@ -1008,7 +1096,7 @@ export function buildF1CarModel(
       }
       currentJackLift = THREE.MathUtils.damp(currentJackLift, targetLift, 16, dt);
       const liftY = currentJackLift * 0.18;
-      chassisGroup.position.y = 0.28 + liftY;
+      chassisGroup.position.y = baseChassisY + liftY;
       fl.pivot.position.y = fl.baseY + liftY;
       fr.pivot.position.y = fr.baseY + liftY;
       rl.pivot.position.y = rl.baseY + liftY;
@@ -1037,7 +1125,7 @@ export function buildF1CarModel(
       rr.spin.rotation.x -= spinDelta;
 
       chassisGroup.rotation.z = THREE.MathUtils.clamp(suspensionRoll, -0.045, 0.045);
-      chassisGroup.rotation.x = THREE.MathUtils.clamp(suspensionPitch, -0.04, 0.04);
+      chassisGroup.rotation.x = THREE.MathUtils.clamp(baseRakePitch + suspensionPitch, -0.045, 0.045);
     },
     dispose: () => {
       extraTextures.forEach((t) => t.dispose());

@@ -64,7 +64,8 @@ service cloud.firestore {
           'uid', 'driverName', 'driverCode', 'driverNumber', 'teamId',
           'season', 'roundIndex', 'credits', 'reputation', 'rnd',
           'driverStandings', 'constructorStandings', 'raceHistory',
-          'bestLapsByCircuit', 'lastSeasonSummary', 'assists', 'updatedAt'
+          'bestLapsByCircuit', 'lastSeasonSummary', 'achievements',
+          'teamAdminConfig', 'assists', 'updatedAt'
         ])
         && data.uid is string
         && data.uid == request.auth.uid
@@ -88,6 +89,23 @@ service cloud.firestore {
         && (data.raceHistory.size() == 0 || data.raceHistory[0] is map)
         && data.bestLapsByCircuit is map
         && (!('lastSeasonSummary' in data) || data.lastSeasonSummary == null || data.lastSeasonSummary is map)
+        && (!('achievements' in data) || (data.achievements is map && data.achievements.size() <= 32))
+        && (!('teamAdminConfig' in data) || (
+          data.teamAdminConfig is map
+          && data.teamAdminConfig.size() <= 16
+          && data.teamAdminConfig.keys().hasOnly([
+            'useCustomCarInRaces', 'customTeamName', 'customShortName',
+            'primaryColor', 'secondaryColor', 'accentColor', 'build', 'setup'
+          ])
+          && (!('useCustomCarInRaces' in data.teamAdminConfig) || data.teamAdminConfig.useCustomCarInRaces is bool)
+          && (!('customTeamName' in data.teamAdminConfig) || (data.teamAdminConfig.customTeamName is string && data.teamAdminConfig.customTeamName.size() <= 32))
+          && (!('customShortName' in data.teamAdminConfig) || (data.teamAdminConfig.customShortName is string && data.teamAdminConfig.customShortName.size() <= 3))
+          && (!('primaryColor' in data.teamAdminConfig) || (data.teamAdminConfig.primaryColor is string && data.teamAdminConfig.primaryColor.size() <= 16))
+          && (!('secondaryColor' in data.teamAdminConfig) || (data.teamAdminConfig.secondaryColor is string && data.teamAdminConfig.secondaryColor.size() <= 16))
+          && (!('accentColor' in data.teamAdminConfig) || (data.teamAdminConfig.accentColor is string && data.teamAdminConfig.accentColor.size() <= 16))
+          && (!('build' in data.teamAdminConfig) || (data.teamAdminConfig.build is map && data.teamAdminConfig.build.size() <= 8))
+          && (!('setup' in data.teamAdminConfig) || (data.teamAdminConfig.setup is map && data.teamAdminConfig.setup.size() <= 20))
+        ))
         && (!('assists' in data) || data.assists is map)
         && data.updatedAt is timestamp;
     }
@@ -393,7 +411,8 @@ service cloud.firestore {
             'driverName', 'driverCode', 'driverNumber', 'teamId',
             'season', 'roundIndex', 'credits', 'reputation', 'rnd',
             'driverStandings', 'constructorStandings', 'raceHistory',
-            'bestLapsByCircuit', 'lastSeasonSummary', 'assists', 'updatedAt'
+            'bestLapsByCircuit', 'lastSeasonSummary', 'achievements',
+            'teamAdminConfig', 'assists', 'updatedAt'
           ])
           && exists(/databases/$(database)/documents/users/$(userId));
         allow delete: if false;
