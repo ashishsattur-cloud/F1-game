@@ -676,8 +676,13 @@ service cloud.firestore {
         allow list: if isSignedIn()
           && isValidRoomCode(roomCode)
           && resource.data.roomCode == roomCode
-          && resource.data.toUid == request.auth.uid
-          && exists(/databases/$(database)/documents/multiplayerRooms/$(roomCode)/players/$(request.auth.uid));
+          && (
+            (
+              resource.data.toUid == request.auth.uid
+              && exists(/databases/$(database)/documents/multiplayerRooms/$(roomCode)/players/$(request.auth.uid))
+            ) ||
+            get(/databases/$(database)/documents/multiplayerRooms/$(roomCode)).data.hostUid == request.auth.uid
+          );
         allow create: if isSignedIn()
           && isValidRoomCode(roomCode)
           && isValidId(signalId)

@@ -35,7 +35,13 @@ export interface F1CarRig {
   setDrsOpen: (open: boolean, dt: number) => void;
   setBrakeGlow: (heat01: number) => void;
   setPitServiceState: (activeStop: boolean, progress01: number, dt: number) => void;
-  setSteerAndSpin: (steerAngle: number, spinDelta: number, suspensionRoll: number, suspensionPitch: number) => void;
+  setSteerAndSpin: (
+    steerAngle: number,
+    spinDelta: number,
+    suspensionRoll: number,
+    suspensionPitch: number,
+    frontLockupFactor?: number
+  ) => void;
   dispose: () => void;
 }
 
@@ -635,6 +641,51 @@ export function buildF1CarModel(
     chassisBodyAnchor.add(finDecal);
   });
 
+  // Pre-attached transparent collision scuff/scrape overlays (opacity driven by damage)
+  const makeScuffMat = () =>
+    trackMat(
+      new THREE.MeshBasicMaterial({
+        map: textures.scuffDecal,
+        transparent: true,
+        opacity: 0,
+        depthWrite: false,
+        polygonOffset: true,
+        polygonOffsetFactor: -3,
+        polygonOffsetUnits: -3,
+      })
+    );
+  const noseScuffMat = makeScuffMat();
+  const noseScuffMesh = new THREE.Mesh(trackGeo(new THREE.PlaneGeometry(0.34, 0.85)), noseScuffMat);
+  noseScuffMesh.position.set(0, 0.462, -1.78);
+  noseScuffMesh.rotation.x = -Math.PI / 2 + 0.095;
+  noseScuffMesh.visible = false;
+  chassisBodyAnchor.add(noseScuffMesh);
+
+  const sideLeftScuffMat = makeScuffMat();
+  const sideRightScuffMat = makeScuffMat();
+  const sideLeftScuffMesh = new THREE.Mesh(trackGeo(new THREE.PlaneGeometry(1.56, 0.28)), sideLeftScuffMat);
+  sideLeftScuffMesh.position.set(-(0.298 + 0.38 * sidepodWidthScale), 0.33, 0.35);
+  sideLeftScuffMesh.rotation.y = -Math.PI / 2 + 0.09;
+  sideLeftScuffMesh.visible = false;
+  chassisBodyAnchor.add(sideLeftScuffMesh);
+
+  const sideRightScuffMesh = new THREE.Mesh(trackGeo(new THREE.PlaneGeometry(1.56, 0.28)), sideRightScuffMat);
+  sideRightScuffMesh.position.set(0.298 + 0.38 * sidepodWidthScale, 0.33, 0.35);
+  sideRightScuffMesh.rotation.y = Math.PI / 2 - 0.09;
+  sideRightScuffMesh.visible = false;
+  chassisBodyAnchor.add(sideRightScuffMesh);
+
+  const engineScuffMat = makeScuffMat();
+  const engineScuffMeshes: THREE.Mesh[] = [];
+  [-1, 1].forEach((side) => {
+    const engScuff = new THREE.Mesh(trackGeo(new THREE.PlaneGeometry(0.95, 0.34)), engineScuffMat);
+    engScuff.position.set(side * 0.145, 0.48, 0.82);
+    engScuff.rotation.y = side > 0 ? Math.PI / 2 : -Math.PI / 2;
+    engScuff.visible = false;
+    chassisBodyAnchor.add(engScuff);
+    engineScuffMeshes.push(engScuff);
+  });
+
   // 5. Halo Cockpit Safety Bar, Aerodynamic Wing Mirrors & Driver Helmet
   const haloCurve = new THREE.CatmullRomCurve3([
     new THREE.Vector3(-0.25, 0.57, 0.06),
@@ -995,6 +1046,8 @@ export function buildF1CarModel(
 
   let currentDrsAngle = closedDrsAngle;
   let currentJackLift = 0;
+  let flToeOffset = 0;
+  let frToeOffset = 0;
 
   return {
     root,
@@ -1026,45 +1079,103 @@ export function buildF1CarModel(
       });
     },
     applyDamageVisuals: (damage: DamageState, timeSec: number) => {
-      // Front Wing Left deformation / detachment
+      // Front Wing Left bend, twist, droop & detachment
       if (damage.frontWingLeft < 20) {
         frontWingLeft.visible = false;
       } else {
         frontWingLeft.visible = true;
         const dmgRatio = 1 - damage.frontWingLeft / 100;
-        frontWingLeft.rotation.z = dmgRatio * 0.24;
-        frontWingLeft.rotation.x = dmgRatio * -0.15;
-        frontWingLeft.position.y = 0.135 - dmgRatio * 0.05;
+        const flutter = dmgRatio > 0.25 ? Math.sin(timeSec * 24) * dmgRatio * 0.035 : 0;
+        frontWingLeft.rotation.z = dmgRatio * 0.34 + flutter;
+        frontWingLeft.rotation.x = dmgRatio * -0.22;
+        frontWingLeft.rotation.y = dmgRatio * 0.16;
+        frontWingLeft.position.y = 0.135 - dmgRatio * 0.065;
       }
 
-      // Front Wing Right deformation / detachment
+      // Front Wing Right bend, twist, droop & detachment
       if (damage.frontWingRight < 20) {
         frontWingRight.visible = false;
       } else {
         frontWingRight.visible = true;
         const dmgRatio = 1 - damage.frontWingRight / 100;
-        frontWingRight.rotation.z = -dmgRatio * 0.24;
-        frontWingRight.rotation.x = dmgRatio * -0.15;
-        frontWingRight.position.y = 0.135 - dmgRatio * 0.05;
+        const flutter = dmgRatio > 0.25 ? Math.cos(timeSec * 23) * dmgRatio * 0.035 : 0;
+        frontWingRight.rotation.z = -dmgRatio * 0.34 - flutter;
+        frontWingRight.rotation.x = dmgRatio * -0.22;
+        frontWingRight.rotation.y = -dmgRatio * 0.16;
+        frontWingRight.position.y = 0.135 - dmgRatio * 0.065;
       }
 
-      // Rear Wing droop / detachment
+      // Rear Wing bend, droop, rattle & detachment
       if (damage.rearWing < 18) {
         rearWingGroup.visible = false;
       } else {
         rearWingGroup.visible = true;
         const rDmg = 1 - damage.rearWing / 100;
-        rearWingGroup.rotation.z = rDmg * 0.14 * Math.sin(timeSec * 18);
-        rearWingGroup.rotation.x = rDmg * 0.2;
+        rearWingGroup.rotation.z = rDmg * (0.08 + 0.11 * Math.sin(timeSec * 18));
+        rearWingGroup.rotation.x = rDmg * 0.26;
+        rearWingGroup.rotation.y = rDmg * 0.12;
       }
 
-      // Suspension wobble on front wheel
+      // Tilted & misaligned wheels (bent camber + toe misalignment + wobble)
       const suspDmg = 1 - damage.suspension / 100;
-      if (suspDmg > 0.15) {
-        fl.pivot.rotation.z = Math.sin(timeSec * 28) * suspDmg * 0.09;
+      if (suspDmg > 0.06) {
+        const wobble = Math.sin(timeSec * 26) * suspDmg * 0.055;
+        fl.pivot.rotation.z = suspDmg * 0.26 + wobble;
+        fr.pivot.rotation.z = -suspDmg * 0.19 - wobble * 0.7;
+        flToeOffset = suspDmg * 0.18 + Math.sin(timeSec * 21) * suspDmg * 0.035;
+        frToeOffset = -suspDmg * 0.14;
+        if (suspDmg > 0.3) {
+          rl.pivot.rotation.z = (suspDmg - 0.3) * 0.16;
+          rr.pivot.rotation.z = -(suspDmg - 0.3) * 0.14;
+        } else {
+          rl.pivot.rotation.z = 0;
+          rr.pivot.rotation.z = 0;
+        }
       } else {
         fl.pivot.rotation.z = 0;
+        fr.pivot.rotation.z = 0;
+        rl.pivot.rotation.z = 0;
+        rr.pivot.rotation.z = 0;
+        flToeOffset = 0;
+        frToeOffset = 0;
       }
+
+      // Collision scuffs, carbon scrapes & paint roughening
+      const fwAvgDmg = 1 - (damage.frontWingLeft + damage.frontWingRight) * 0.005;
+      const sideDmg = 1 - Math.min(damage.floor, damage.suspension) / 100;
+      const puDmg = 1 - damage.powerUnit / 100;
+
+      if (fwAvgDmg > 0.05) {
+        noseScuffMesh.visible = true;
+        noseScuffMat.opacity = THREE.MathUtils.clamp(fwAvgDmg * 1.15, 0, 0.92);
+      } else {
+        noseScuffMesh.visible = false;
+      }
+
+      if (sideDmg > 0.05) {
+        const sideOp = THREE.MathUtils.clamp(sideDmg * 1.15, 0, 0.9);
+        sideLeftScuffMesh.visible = true;
+        sideRightScuffMesh.visible = true;
+        sideLeftScuffMat.opacity = sideOp;
+        sideRightScuffMat.opacity = sideOp;
+      } else {
+        sideLeftScuffMesh.visible = false;
+        sideRightScuffMesh.visible = false;
+      }
+
+      if (puDmg > 0.08) {
+        engineScuffMat.opacity = THREE.MathUtils.clamp(puDmg * 1.2, 0, 0.92);
+        engineScuffMeshes.forEach((m) => {
+          m.visible = true;
+        });
+      } else {
+        engineScuffMeshes.forEach((m) => {
+          m.visible = false;
+        });
+      }
+
+      const overallDmg = Math.max(fwAvgDmg, sideDmg, puDmg);
+      paintPrimary.roughness = 0.17 + overallDmg * 0.28;
     },
     setDrsOpen: (open: boolean, dt: number) => {
       const targetAngle = open ? -0.34 : closedDrsAngle;
@@ -1113,19 +1224,21 @@ export function buildF1CarModel(
       steerAngle: number,
       spinDelta: number,
       suspensionRoll: number,
-      suspensionPitch: number
+      suspensionPitch: number,
+      frontLockupFactor = 0
     ) => {
-      fl.pivot.rotation.y = steerAngle;
-      fr.pivot.rotation.y = steerAngle;
+      fl.pivot.rotation.y = steerAngle + flToeOffset;
+      fr.pivot.rotation.y = steerAngle + frToeOffset;
       steeringWheelMesh.rotation.z = -steerAngle * 1.4;
 
-      fl.spin.rotation.x -= spinDelta;
-      fr.spin.rotation.x -= spinDelta;
+      const frontSpinMult = 1 - THREE.MathUtils.clamp(frontLockupFactor, 0, 1) * 0.92;
+      fl.spin.rotation.x -= spinDelta * frontSpinMult;
+      fr.spin.rotation.x -= spinDelta * frontSpinMult;
       rl.spin.rotation.x -= spinDelta;
       rr.spin.rotation.x -= spinDelta;
 
-      chassisGroup.rotation.z = THREE.MathUtils.clamp(suspensionRoll, -0.045, 0.045);
-      chassisGroup.rotation.x = THREE.MathUtils.clamp(baseRakePitch + suspensionPitch, -0.045, 0.045);
+      chassisGroup.rotation.z = THREE.MathUtils.clamp(suspensionRoll, -0.065, 0.065);
+      chassisGroup.rotation.x = THREE.MathUtils.clamp(baseRakePitch + suspensionPitch, -0.065, 0.065);
     },
     dispose: () => {
       extraTextures.forEach((t) => t.dispose());

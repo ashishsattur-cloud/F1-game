@@ -251,6 +251,12 @@ export class RaceEngine {
   private sparkVelocities: Float32Array = new Float32Array(220 * 3);
   private sparkCursor = 0;
   private sparkTexture?: THREE.CanvasTexture;
+  private damageSmokePoints!: THREE.Points;
+  private damageSmokePositions!: Float32Array;
+  private damageSmokeVelocities: Float32Array = new Float32Array(180 * 3);
+  private damageSmokeLife: Float32Array = new Float32Array(180);
+  private damageSmokeCursor = 0;
+  private smokeTexture?: THREE.CanvasTexture;
   private resizeObserver?: ResizeObserver;
   private debrisPool: DebrisParticle[] = [];
   private debrisCursor = 0;
@@ -749,6 +755,37 @@ export class RaceEngine {
     this.sparkPoints = new THREE.Points(sparkGeo, sparkMat);
     this.sparkPoints.frustumCulled = false;
     this.scene.add(this.sparkPoints);
+
+    // Pre-allocated Dark Damage Smoke Plume Buffer (power unit / collision damage smoke)
+    const smokeCanvas = document.createElement('canvas');
+    smokeCanvas.width = 64;
+    smokeCanvas.height = 64;
+    const smCtx = smokeCanvas.getContext('2d')!;
+    const smGrad = smCtx.createRadialGradient(32, 32, 3, 32, 32, 30);
+    smGrad.addColorStop(0, 'rgba(30, 34, 42, 0.92)');
+    smGrad.addColorStop(0.5, 'rgba(51, 65, 85, 0.55)');
+    smGrad.addColorStop(1, 'rgba(30, 34, 42, 0)');
+    smCtx.fillStyle = smGrad;
+    smCtx.fillRect(0, 0, 64, 64);
+    this.smokeTexture = new THREE.CanvasTexture(smokeCanvas);
+    this.smokeTexture.colorSpace = THREE.SRGBColorSpace;
+
+    const smokeCount = 180;
+    this.damageSmokePositions = new Float32Array(smokeCount * 3);
+    for (let i = 0; i < smokeCount * 3; i++) this.damageSmokePositions[i] = -9999;
+    const smokeGeo = new THREE.BufferGeometry();
+    smokeGeo.setAttribute('position', new THREE.BufferAttribute(this.damageSmokePositions, 3));
+    const smokeMat = new THREE.PointsMaterial({
+      map: this.smokeTexture,
+      color: 0x475569,
+      size: 1.25,
+      transparent: true,
+      opacity: 0.68,
+      depthWrite: false,
+    });
+    this.damageSmokePoints = new THREE.Points(smokeGeo, smokeMat);
+    this.damageSmokePoints.frustumCulled = false;
+    this.scene.add(this.damageSmokePoints);
   }
 
   private buildDriverTagSprite(code: string, num: number, accentColor: string): THREE.Sprite {
@@ -1427,21 +1464,22 @@ export class RaceEngine {
     pCar.angularVel = THREE.MathUtils.clamp(pCar.angularVel + event.dAngVel, -2.2, 2.2);
     pCar.suspensionRoll = THREE.MathUtils.clamp(pCar.suspensionRoll + event.dRoll, -0.08, 0.08);
 
-    if (event.impactMag > 4.5) {
-      const retiredNow = applyCollisionDamage(
-        pCar,
-        event.impactMag,
-        event.localFront,
-        event.localSide
-      );
+    if (event.impactMag > 3.0) {
+      const retiredNow =
+        event.impactMag > 5.4
+          ? applyCollisionDamage(pCar, event.impactMag, event.localFront, event.localSide)
+          : false;
       this.audio.playImpact(event.impactMag);
-      const strong = THREE.MathUtils.clamp(event.impactMag / 14, 0.35, 1.0);
-      this.inputManager.triggerHaptics(this.assists, strong, Math.min(1, strong * 1.15), 170, true);
+      const strong = THREE.MathUtils.clamp(event.impactMag / 14, 0.3, 1.0);
+      this.inputManager.triggerHaptics(this.assists, strong, Math.min(1, strong * 1.15), 160, true);
       _v4.set(event.posX, pCar.position.y, event.posZ);
-      this.spawnDebris(_v4, 7);
+      this.emitSparks(_v4, pCar.heading, pCar.velocity, event.impactMag > 5.4 ? 10 : 5);
+      if (event.impactMag > 4.2) {
+        this.spawnDebris(_v4, event.impactMag > 6.0 ? 8 : 4);
+      }
       if (retiredNow) {
         this.handlePlayerRetirement(pCar.dnfReason);
-      } else {
+      } else if (event.impactMag > 5.4) {
         this.sendMultiplayerTelemetryNow();
       }
     }
@@ -1577,6 +1615,42 @@ export class RaceEngine {
       this.sparkVelocities[idx + 1] = 1.6 + Math.random() * 4.2;
       this.sparkVelocities[idx + 2] = vel.z * 0.35 + cosH * (5 + Math.random() * 5) + (Math.random() - 0.5) * 4.5;
       this.sparkCursor = (this.sparkCursor + 1) % 220;
+    }
+  }
+
+  private emitTireSmoke(pos: THREE.Vector3, heading: number, isFront: boolean) {
+    const sinH = Math.sin(heading);
+    const cosH = Math.cos(heading);
+    const axleZ = isFront ? -1.65 : 1.55;
+    for (let s = -1; s <= 1; s += 2) {
+      const idx = this.sprayCursor * 3;
+      const sideX = s * 0.88;
+      // Forward = (-sinH, -cosH), Right = (cosH, -sinH)
+      this.sprayPositions[idx] = pos.x + sinH * axleZ + cosH * sideX + (Math.random() - 0.5) * 0.25;
+      this.sprayPositions[idx + 1] = pos.y + 0.18 + Math.random() * 0.12;
+      this.sprayPositions[idx + 2] = pos.z + cosH * axleZ - sinH * sideX + (Math.random() - 0.5) * 0.25;
+
+      this.sprayVelocities[idx] = (Math.random() - 0.5) * 2.2;
+      this.sprayVelocities[idx + 1] = 1.5 + Math.random() * 1.4;
+      this.sprayVelocities[idx + 2] = (Math.random() - 0.5) * 2.2;
+      this.sprayCursor = (this.sprayCursor + 1) % 240;
+    }
+  }
+
+  private emitDamageSmoke(pos: THREE.Vector3, heading: number, count = 1) {
+    const sinH = Math.sin(heading);
+    const cosH = Math.cos(heading);
+    for (let i = 0; i < count; i++) {
+      const idx = this.damageSmokeCursor * 3;
+      this.damageSmokePositions[idx] = pos.x + sinH * 1.15 + (Math.random() - 0.5) * 0.45;
+      this.damageSmokePositions[idx + 1] = pos.y + 0.58 + Math.random() * 0.15;
+      this.damageSmokePositions[idx + 2] = pos.z + cosH * 1.15 + (Math.random() - 0.5) * 0.45;
+
+      this.damageSmokeVelocities[idx] = (Math.random() - 0.5) * 1.6;
+      this.damageSmokeVelocities[idx + 1] = 1.8 + Math.random() * 1.8;
+      this.damageSmokeVelocities[idx + 2] = (Math.random() - 0.5) * 1.6;
+      this.damageSmokeLife[this.damageSmokeCursor] = 1.15 + Math.random() * 0.55;
+      this.damageSmokeCursor = (this.damageSmokeCursor + 1) % 180;
     }
   }
 
@@ -1731,6 +1805,29 @@ export class RaceEngine {
     }
     if (sparkMoved) {
       this.sparkPoints.geometry.attributes.position.needsUpdate = true;
+    }
+
+    // Update dark engine/crash damage smoke plumes
+    let smokeMoved = false;
+    for (let i = 0; i < 180; i++) {
+      if (this.damageSmokeLife[i] > 0) {
+        smokeMoved = true;
+        this.damageSmokeLife[i] -= dt;
+        const idx = i * 3;
+        if (this.damageSmokeLife[i] <= 0) {
+          this.damageSmokePositions[idx + 1] = -9999;
+        } else {
+          this.damageSmokePositions[idx] += this.damageSmokeVelocities[idx] * dt;
+          this.damageSmokePositions[idx + 1] += this.damageSmokeVelocities[idx + 1] * dt;
+          this.damageSmokePositions[idx + 2] += this.damageSmokeVelocities[idx + 2] * dt;
+          this.damageSmokeVelocities[idx] *= 1 - 1.2 * dt;
+          this.damageSmokeVelocities[idx + 1] += 0.35 * dt;
+          this.damageSmokeVelocities[idx + 2] *= 1 - 1.2 * dt;
+        }
+      }
+    }
+    if (smokeMoved) {
+      this.damageSmokePoints.geometry.attributes.position.needsUpdate = true;
     }
 
     // Update pre-allocated carbon-fiber debris ring buffer (zero allocations/removals)
@@ -2465,34 +2562,37 @@ export class RaceEngine {
             );
 
             const impactMag = Math.abs(relVn);
-            if (impactMag > 4.5) {
-              // Apply identical directional crash damage to BOTH cars (player and AI)
-              const aRetired = applyCollisionDamage(a, impactMag, localFrontA, localSideA);
-              const bRetired = applyCollisionDamage(b, impactMag, localFrontB, localSideB);
+            if (impactMag > 2.8) {
+              if (impactMag > 5.4) {
+                // Apply identical directional crash damage to BOTH cars (player and AI)
+                const aRetired = applyCollisionDamage(a, impactMag, localFrontA, localSideA);
+                const bRetired = applyCollisionDamage(b, impactMag, localFrontB, localSideB);
 
-              if (aRetired) {
-                if (ra.isPlayer) this.handlePlayerRetirement(a.dnfReason);
-                else this.handleAiRetirement(ra);
-              }
-              if (bRetired) {
-                if (rb.isPlayer) this.handlePlayerRetirement(b.dnfReason);
-                else this.handleAiRetirement(rb);
-              }
-
-              if (ra.isPlayer || rb.isPlayer || impactMag > 5.5) {
-                if (ra.isPlayer || rb.isPlayer) {
-                  this.audio.playImpact(impactMag);
-                  const strong = THREE.MathUtils.clamp(impactMag / 14, 0.35, 1.0);
-                  this.inputManager.triggerHaptics(
-                    this.assists,
-                    strong,
-                    Math.min(1, strong * 1.15),
-                    170,
-                    true
-                  );
+                if (aRetired) {
+                  if (ra.isPlayer) this.handlePlayerRetirement(a.dnfReason);
+                  else this.handleAiRetirement(ra);
                 }
-                _v3.copy(a.position).lerp(b.position, 0.5);
-                this.spawnDebris(_v3, 6);
+                if (bRetired) {
+                  if (rb.isPlayer) this.handlePlayerRetirement(b.dnfReason);
+                  else this.handleAiRetirement(rb);
+                }
+              }
+
+              _v3.copy(a.position).lerp(b.position, 0.5);
+              this.emitSparks(_v3, a.heading, a.velocity, impactMag > 5.4 ? 10 : 5);
+              if (impactMag > 4.2) {
+                this.spawnDebris(_v3, impactMag > 6.2 ? 8 : 4);
+              }
+              if (ra.isPlayer || rb.isPlayer) {
+                this.audio.playImpact(impactMag);
+                const strong = THREE.MathUtils.clamp(impactMag / 14, 0.28, 1.0);
+                this.inputManager.triggerHaptics(
+                  this.assists,
+                  strong,
+                  Math.min(1, strong * 1.15),
+                  160,
+                  true
+                );
               }
             }
           }
@@ -3787,6 +3887,8 @@ export class RaceEngine {
                 ? this.assists
                 : {
                     ...this.assists,
+                    abs: true,
+                    tractionControl: true,
                     autoGearbox: true,
                     steeringSensitivity: 1.0,
                     keyboardAssist: false,
@@ -3814,6 +3916,12 @@ export class RaceEngine {
 
             if (events.bottomingSparks) {
               this.emitSparks(agent.car.position, agent.car.heading, agent.car.velocity, 3);
+            }
+            if (events.frontLockup && s === subSteps - 1) {
+              this.emitTireSmoke(agent.car.position, agent.car.heading, true);
+            }
+            if (events.wheelspinSlip && s === subSteps - 1 && Math.random() < 0.7) {
+              this.emitTireSmoke(agent.car.position, agent.car.heading, false);
             }
             if (events.wallImpactSpeed > 2.2) {
               this.emitSparks(
@@ -3858,9 +3966,9 @@ export class RaceEngine {
                       THREE.MathUtils.clamp(events.lateralSlipRatio * 0.8, 0.15, 0.55)
                     );
                   }
-                  if (activeInputs.brake > 0.78 && !this.assists.abs && this.trackWetness > 0.3) {
-                    hStrong = Math.max(hStrong, 0.25);
-                    hWeak = Math.max(hWeak, 0.35);
+                  if (events.frontLockup || (activeInputs.brake > 0.78 && !this.assists.abs && this.trackWetness > 0.3)) {
+                    hStrong = Math.max(hStrong, 0.28 + events.frontLockupFactor * 0.25);
+                    hWeak = Math.max(hWeak, 0.42);
                   }
                   if (events.bottomingSparks) {
                     hWeak = Math.max(hWeak, 0.28);
@@ -3958,17 +4066,22 @@ export class RaceEngine {
                 audioCar.velocity.length(),
                 duckFactor
               );
-            } else if (events.wallImpactSpeed > 4.5 && events.impactWorldPos) {
+            } else if (events.wallImpactSpeed > 3.6 && events.impactWorldPos) {
               this.spawnDebris(
                 events.impactWorldPos,
                 Math.min(12, Math.floor(events.wallImpactSpeed * 0.65))
               );
             }
 
-            // Smoke plume from retired DNF cars or wet tire spray behind moving cars
-            if (agent.car.retired && Math.random() < 0.35) {
-              this.emitSpray(agent.car.position, agent.car.heading, false);
-            } else if (
+            // Dark engine/chassis damage smoke plume OR wet tire spray behind moving cars
+            const hasHeavyDamage =
+              agent.car.damage.powerUnit < 68 ||
+              agent.car.damage.floor < 55 ||
+              agent.car.damage.suspension < 55;
+            if ((agent.car.retired || hasHeavyDamage) && Math.random() < (agent.car.retired ? 0.42 : 0.28)) {
+              this.emitDamageSmoke(agent.car.position, agent.car.heading, 1);
+            }
+            if (
               this.trackWetness > 0.22 &&
               agent.car.velocity.length() > 25 &&
               Math.random() < 0.45
@@ -4099,9 +4212,14 @@ export class RaceEngine {
             );
             agent.car.wheelSpinAccum = (curSpd / 0.34) * dt;
 
-            if (agent.car.retired && Math.random() < 0.35) {
-              this.emitSpray(agent.car.position, agent.car.heading, false);
-            } else if (
+            const remoteHeavyDamage =
+              agent.car.damage.powerUnit < 68 ||
+              agent.car.damage.floor < 55 ||
+              agent.car.damage.suspension < 55;
+            if ((agent.car.retired || remoteHeavyDamage) && Math.random() < (agent.car.retired ? 0.38 : 0.25)) {
+              this.emitDamageSmoke(agent.car.position, agent.car.heading, 1);
+            }
+            if (
               this.trackWetness > 0.22 &&
               curSpd > 25 &&
               Math.random() < 0.45
@@ -4126,7 +4244,8 @@ export class RaceEngine {
             agent.car.steerAngle,
             agent.car.wheelSpinAccum,
             agent.car.suspensionRoll,
-            agent.car.suspensionPitch
+            agent.car.suspensionPitch,
+            agent.car.frontLockupFactor
           );
           agent.rig.setDrsOpen(agent.car.drsActive, dt);
           agent.rig.setBrakeGlow(agent.car.brakeHeat);
@@ -4370,6 +4489,9 @@ export class RaceEngine {
     this.sparkPoints.geometry.dispose();
     (this.sparkPoints.material as THREE.Material).dispose();
     this.sparkTexture?.dispose();
+    this.damageSmokePoints.geometry.dispose();
+    (this.damageSmokePoints.material as THREE.Material).dispose();
+    this.smokeTexture?.dispose();
     this.debrisGeo?.dispose();
     this.debrisMat?.dispose();
     this.debrisPool.length = 0;

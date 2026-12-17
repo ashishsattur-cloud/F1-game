@@ -15,6 +15,7 @@ export interface TextureBundle {
   drsBoard: THREE.CanvasTexture;
   steeringDisplay: THREE.CanvasTexture;
   aeroWheelCover: THREE.CanvasTexture;
+  scuffDecal: THREE.CanvasTexture;
   tireSidewalls: Record<TireCompound, THREE.CanvasTexture>;
   dispose: () => void;
 }
@@ -274,6 +275,35 @@ export function createProceduralTextures(maxAnisotropy: number): TextureBundle {
     tireSidewalls[comp] = tex;
   });
 
+  // 11. Collision Scuff, Carbon Scrape & Burn Mark Decal Texture (alpha-masked)
+  const [scC, scCtx] = makeCanvas(256, 128);
+  scCtx.clearRect(0, 0, 256, 128);
+  for (let i = 0; i < 42; i++) {
+    const sx = 12 + Math.random() * 140;
+    const sy = 14 + Math.random() * 100;
+    const len = 34 + Math.random() * 95;
+    const thick = 1.5 + Math.random() * 5.5;
+    const isLightScratch = i % 4 === 0;
+    scCtx.strokeStyle = isLightScratch
+      ? `rgba(203, 213, 225, ${(0.3 + Math.random() * 0.35).toFixed(2)})`
+      : `rgba(12, 14, 18, ${(0.45 + Math.random() * 0.42).toFixed(2)})`;
+    scCtx.lineWidth = thick;
+    scCtx.lineCap = 'round';
+    scCtx.beginPath();
+    scCtx.moveTo(sx, sy);
+    scCtx.lineTo(sx + len, sy + (Math.random() - 0.5) * 14);
+    scCtx.stroke();
+  }
+  const scorchGrad = scCtx.createRadialGradient(128, 64, 12, 128, 64, 108);
+  scorchGrad.addColorStop(0, 'rgba(10, 12, 16, 0.72)');
+  scorchGrad.addColorStop(0.55, 'rgba(24, 28, 36, 0.35)');
+  scorchGrad.addColorStop(1, 'rgba(10, 12, 16, 0)');
+  scCtx.fillStyle = scorchGrad;
+  scCtx.fillRect(0, 0, 256, 128);
+  const scuffDecal = finishTexture(scC, aniso, 1, 1);
+  scuffDecal.wrapS = THREE.ClampToEdgeWrapping;
+  scuffDecal.wrapT = THREE.ClampToEdgeWrapping;
+
   return {
     asphalt,
     curb,
@@ -287,6 +317,7 @@ export function createProceduralTextures(maxAnisotropy: number): TextureBundle {
     drsBoard,
     steeringDisplay,
     aeroWheelCover,
+    scuffDecal,
     tireSidewalls,
     dispose: () => {
       asphalt.dispose();
@@ -301,6 +332,7 @@ export function createProceduralTextures(maxAnisotropy: number): TextureBundle {
       drsBoard.dispose();
       steeringDisplay.dispose();
       aeroWheelCover.dispose();
+      scuffDecal.dispose();
       Object.values(tireSidewalls).forEach((t) => t.dispose());
     },
   };

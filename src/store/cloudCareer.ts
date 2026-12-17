@@ -4,6 +4,7 @@ import {
   deleteDoc,
   doc,
   getDoc,
+  getDocs,
   limit,
   onSnapshot,
   query,
@@ -179,6 +180,21 @@ function hydrateCareerDoc(
   };
 }
 
+const INVITE_TTL_MS = 30 * 60 * 1000;
+
+function compactBestLaps(
+  raw?: Partial<Record<CircuitId, number>> | null
+): Partial<Record<CircuitId, number>> {
+  const out: Partial<Record<CircuitId, number>> = {};
+  if (!raw || typeof raw !== 'object') return out;
+  for (const [k, v] of Object.entries(raw)) {
+    if (typeof v === 'number' && Number.isFinite(v) && v > 0 && v < 3600) {
+      out[k as CircuitId] = Number(v.toFixed(3));
+    }
+  }
+  return out;
+}
+
 function buildCareerSaveDocPayload(
   uid: string,
   career: CareerState,
@@ -205,8 +221,8 @@ function buildCareerSaveDocPayload(
     },
     driverStandings: (career.driverStandings ?? []).slice(0, 10),
     constructorStandings: (career.constructorStandings ?? []).slice(0, 5),
-    raceHistory: (career.raceHistory ?? []).slice(0, 24),
-    bestLapsByCircuit: career.bestLapsByCircuit ?? {},
+    raceHistory: (career.raceHistory ?? []).slice(0, 11),
+    bestLapsByCircuit: compactBestLaps(career.bestLapsByCircuit),
     lastSeasonSummary: career.lastSeasonSummary ?? null,
     achievements: sanitizeAchievements(career.achievements),
     teamAdminConfig: sanitizeTeamAdminConfig(career.teamAdminConfig),
@@ -263,7 +279,7 @@ function buildDriverProfileDocPayload(
     podiums,
     fastestLaps,
     racesCompleted: Math.max(0, Math.round(career.raceHistory.length)),
-    bestLapsByCircuit: career.bestLapsByCircuit ?? {},
+    bestLapsByCircuit: compactBestLaps(career.bestLapsByCircuit),
     isPublicProfile: true,
     onlineStatus,
     updatedAt: serverTimestamp(),
@@ -416,6 +432,7 @@ export async function hydrateUserAccountAndCareer(
 
 const lastPresenceMap = new Map<string, { status: 'idle' | 'in_paddock' | 'in_race'; atMs: number }>();
 const lastPublicDigestMap = new Map<string, string>();
+const lastCareerDigestMap = new Map<string, string>();
 
 export async function updateDriverPresence(
   uid: string,
@@ -454,19 +471,36 @@ export async function syncCareerToCloud(
 ): Promise<void> {
   const careerRef = doc(db, 'users', uid, 'saveData', 'career');
   const profileRef = doc(db, 'driverProfiles', uid);
+  const careerPayload = buildCareerSaveDocPayload(uid, career, assists);
+  const { updatedAt: _omitC, ...careerDigestFields } = careerPayload;
+  const nextCareerDigest = JSON.stringify(careerDigestFields);
+  const prevCareerDigest = lastCareerDigestMap.get(uid);
+
   const profilePayload = buildDriverProfileDocPayload(uid, friendCode, career, onlineStatus);
-  const { updatedAt: _omit, ...digestFields } = profilePayload;
+  const { updatedAt: _omitP, ...digestFields } = profilePayload;
   const nextDigest = JSON.stringify(digestFields);
   const prevDigest = lastPublicDigestMap.get(uid);
 
+  const careerChanged = prevCareerDigest !== nextCareerDigest;
+  const profileChanged = prevDigest !== nextDigest;
+  if (!careerChanged && !profileChanged) {
+    return;
+  }
+
   try {
-    if (prevDigest === nextDigest) {
-      await setDoc(careerRef, buildCareerSaveDocPayload(uid, career, assists));
+    if (careerChanged && !profileChanged) {
+      await setDoc(careerRef, careerPayload);
+      lastCareerDigestMap.set(uid, nextCareerDigest);
+    } else if (!careerChanged && profileChanged) {
+      await setDoc(profileRef, profilePayload);
+      lastPublicDigestMap.set(uid, nextDigest);
+      lastPresenceMap.set(uid, { status: onlineStatus, atMs: Date.now() });
     } else {
       const batch = writeBatch(db);
-      batch.set(careerRef, buildCareerSaveDocPayload(uid, career, assists));
+      batch.set(careerRef, careerPayload);
       batch.set(profileRef, profilePayload);
       await batch.commit();
+      lastCareerDigestMap.set(uid, nextCareerDigest);
       lastPublicDigestMap.set(uid, nextDigest);
       lastPresenceMap.set(uid, { status: onlineStatus, atMs: Date.now() });
     }
@@ -605,10 +639,41 @@ export async function sendRoomInviteToFriendCode(params: {
   });
 }
 
+export async function pruneStaleInvites(uid: string): Promise<void> {
+  if (!uid) return;
+  try {
+    const snap = await getDocs(
+      query(
+        collection(db, 'driverProfiles', uid, 'invites'),
+        where('toUid', '==', uid),
+        limit(25)
+      )
+    );
+    if (snap.empty) return;
+    const now = Date.now();
+    const batch = writeBatch(db);
+    let count = 0;
+    snap.forEach((docSnap) => {
+      const d = docSnap.data() as RoomInviteDoc & { createdAt?: { toMillis?: () => number } };
+      const createdMs = typeof d.createdAt?.toMillis === 'function' ? d.createdAt.toMillis() : now;
+      if (d.status !== 'pending' || now - createdMs > INVITE_TTL_MS) {
+        batch.delete(docSnap.ref);
+        count++;
+      }
+    });
+    if (count > 0) {
+      await batch.commit();
+    }
+  } catch {
+    // Non-critical housekeeping
+  }
+}
+
 export function subscribeToPendingInvites(
   uid: string,
   onInvites: (invites: RoomInviteDoc[]) => void
 ): () => void {
+  void pruneStaleInvites(uid);
   const q = query(
     collection(db, 'driverProfiles', uid, 'invites'),
     where('toUid', '==', uid),
@@ -617,11 +682,16 @@ export function subscribeToPendingInvites(
   return onSnapshot(
     q,
     (snap) => {
+      const now = Date.now();
       const list: RoomInviteDoc[] = [];
       snap.forEach((docSnap) => {
-        const d = docSnap.data() as RoomInviteDoc;
-        if (d.status === 'pending') {
+        const d = docSnap.data() as RoomInviteDoc & { createdAt?: { toMillis?: () => number } };
+        const createdMs = typeof d.createdAt?.toMillis === 'function' ? d.createdAt.toMillis() : now;
+        if (d.status === 'pending' && now - createdMs <= INVITE_TTL_MS) {
           list.push(d);
+        } else {
+          // Delete resolved or expired invites immediately to keep collection lean
+          void deleteDoc(docSnap.ref).catch(() => {});
         }
       });
       onInvites(list);
@@ -635,13 +705,13 @@ export function subscribeToPendingInvites(
 export async function respondToRoomInvite(
   uid: string,
   inviteId: string,
-  status: 'accepted' | 'declined'
+  _status: 'accepted' | 'declined'
 ): Promise<void> {
   const path = `driverProfiles/${uid}/invites/${inviteId}`;
   try {
-    await updateDoc(doc(db, 'driverProfiles', uid, 'invites', inviteId), { status });
+    await deleteDoc(doc(db, 'driverProfiles', uid, 'invites', inviteId));
   } catch (err) {
-    handleFirestoreError(err, OperationType.UPDATE, path);
+    handleFirestoreError(err, OperationType.DELETE, path);
   }
 }
 

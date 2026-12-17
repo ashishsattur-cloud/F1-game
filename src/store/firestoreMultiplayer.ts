@@ -59,6 +59,11 @@ const WEATHER_CYCLE: WeatherPhase[] = [
   'clear',
 ];
 const NEUTRAL_UPGRADES: UpgradeMultipliers = { aero: 1, power: 1, chassis: 1, tireWear: 1 };
+const HOSTED_ROOM_STORAGE_PREFIX = 'apex_hosted_room_';
+const STALE_ROOM_MS = 15 * 60 * 1000;
+
+const round2 = (n: number): number => Math.round(n * 100) / 100;
+const round3 = (n: number): number => Math.round(n * 1000) / 1000;
 
 const _v1 = new THREE.Vector3();
 const _v2 = new THREE.Vector3();
@@ -214,6 +219,9 @@ export class FirestoreMultiplayerTransport {
   private pendingFrame: ClientTelemetryFrame | null = null;
   private lastTelemetryUploadMs = 0;
   private telemetryWriting = false;
+  private lastSentTelemetryDigest = '';
+  private orphanCheckedUid: string | null = null;
+  private unloadHandlerBound = false;
 
   // Host simulation state
   private hostSimTimer: number | null = null;
@@ -235,12 +243,31 @@ export class FirestoreMultiplayerTransport {
   private hostAiWriting = false;
   private hostCollisionCooldowns = new Map<string, number>();
   private hostEventSeq = 0;
+  private publishedEventIds: string[] = [];
   private hostFinishingLock = false;
   private hostFastestLapDriverId: string | null = null;
   private hostFastestLapDriverCode: string | null = null;
   private hostFastestLapTime: number | null = null;
 
   constructor(private callbacks: FirestoreMultiplayerCallbacks) {}
+
+  private handlePageHide = () => {
+    if (!this.roomCode || !this.uid) return;
+    if (this.roomDoc && this.roomDoc.hostUid === this.uid) {
+      void this.leaveRoom(true);
+    } else {
+      const code = this.roomCode;
+      const uid = this.uid;
+      void deleteDoc(doc(db, 'multiplayerRooms', code, 'cars', uid)).catch(() => {});
+      void deleteDoc(doc(db, 'multiplayerRooms', code, 'players', uid)).catch(() => {});
+    }
+  };
+
+  private ensureUnloadHook() {
+    if (this.unloadHandlerBound || typeof window === 'undefined') return;
+    this.unloadHandlerBound = true;
+    window.addEventListener('pagehide', this.handlePageHide);
+  }
 
   public setIdentity(
     uid: string | null,
@@ -254,9 +281,14 @@ export class FirestoreMultiplayerTransport {
   ) {
     if (this.uid !== uid) {
       this.cleanupSession();
+      this.orphanCheckedUid = null;
     }
     this.uid = uid;
     this.profile = profile;
+    if (uid && this.orphanCheckedUid !== uid) {
+      this.orphanCheckedUid = uid;
+      void this.purgeAbandonedHostedRoom(uid);
+    }
   }
 
   public getRoomState(): MultiplayerRoomState | null {
@@ -343,6 +375,12 @@ export class FirestoreMultiplayerTransport {
       await batch.commit();
 
       this.roomCode = code;
+      try {
+        localStorage.setItem(`${HOSTED_ROOM_STORAGE_PREFIX}${this.uid}`, code);
+      } catch {
+        // Ignore storage quota errors
+      }
+      this.ensureUnloadHook();
       this.attachRoomListeners(code);
     } catch (err) {
       this.callbacks.onError(
@@ -441,6 +479,72 @@ export class FirestoreMultiplayerTransport {
     }
   }
 
+  private async clearRoomSubcollection(roomCode: string, subName: 'players' | 'cars' | 'events' | 'voiceSignals') {
+    const snap = await getDocs(
+      query(
+        collection(db, 'multiplayerRooms', roomCode, subName),
+        where('roomCode', '==', roomCode),
+        limit(50)
+      )
+    );
+    if (snap.empty) return;
+    const batch = writeBatch(db);
+    snap.forEach((d) => batch.delete(d.ref));
+    await batch.commit();
+  }
+
+  private async purgeRoomResources(roomCode: string) {
+    await Promise.allSettled([
+      this.clearRoomSubcollection(roomCode, 'events'),
+      this.clearRoomSubcollection(roomCode, 'voiceSignals'),
+      this.clearRoomSubcollection(roomCode, 'cars'),
+      this.clearRoomSubcollection(roomCode, 'players'),
+      deleteDoc(doc(db, 'multiplayerRooms', roomCode, 'aiState', 'pack')),
+    ]);
+    await deleteDoc(doc(db, 'multiplayerRooms', roomCode)).catch(() => {});
+  }
+
+  private async purgeAbandonedHostedRoom(uid: string) {
+    let staleCode: string | null = null;
+    try {
+      staleCode = localStorage.getItem(`${HOSTED_ROOM_STORAGE_PREFIX}${uid}`);
+    } catch {
+      return;
+    }
+    if (!staleCode || staleCode === this.roomCode) return;
+
+    try {
+      const roomSnap = await getDoc(doc(db, 'multiplayerRooms', staleCode));
+      if (!roomSnap.exists()) {
+        localStorage.removeItem(`${HOSTED_ROOM_STORAGE_PREFIX}${uid}`);
+        return;
+      }
+      const data = roomSnap.data() as FirestoreRoomDoc & { updatedAt?: { toMillis?: () => number } };
+      if (data.hostUid !== uid) {
+        localStorage.removeItem(`${HOSTED_ROOM_STORAGE_PREFIX}${uid}`);
+        return;
+      }
+      const updatedMs =
+        typeof data.updatedAt?.toMillis === 'function' ? data.updatedAt.toMillis() : 0;
+      const isOld = Date.now() - updatedMs > STALE_ROOM_MS;
+      const playersSnap = await getDocs(
+        query(
+          collection(db, 'multiplayerRooms', staleCode, 'players'),
+          where('roomCode', '==', staleCode),
+          limit(10)
+        )
+      );
+      const onlyHostOrEmpty =
+        playersSnap.empty || (playersSnap.size === 1 && playersSnap.docs[0].id === uid);
+      if (data.status === 'finished' || isOld || onlyHostOrEmpty) {
+        await this.purgeRoomResources(staleCode);
+        localStorage.removeItem(`${HOSTED_ROOM_STORAGE_PREFIX}${uid}`);
+      }
+    } catch {
+      // Best-effort orphan recovery
+    }
+  }
+
   public async leaveRoom(silent = false) {
     const prevCode = this.roomCode;
     const prevRoom = this.roomDoc;
@@ -450,11 +554,16 @@ export class FirestoreMultiplayerTransport {
 
     if (prevCode && uid) {
       try {
-        await deleteDoc(doc(db, 'multiplayerRooms', prevCode, 'cars', uid)).catch(() => {});
-        await deleteDoc(doc(db, 'multiplayerRooms', prevCode, 'players', uid)).catch(() => {});
         if (prevRoom && prevRoom.hostUid === uid) {
-          await deleteDoc(doc(db, 'multiplayerRooms', prevCode, 'aiState', 'pack')).catch(() => {});
-          await deleteDoc(doc(db, 'multiplayerRooms', prevCode)).catch(() => {});
+          await this.purgeRoomResources(prevCode);
+          try {
+            localStorage.removeItem(`${HOSTED_ROOM_STORAGE_PREFIX}${uid}`);
+          } catch {
+            // Ignore
+          }
+        } else {
+          await deleteDoc(doc(db, 'multiplayerRooms', prevCode, 'cars', uid)).catch(() => {});
+          await deleteDoc(doc(db, 'multiplayerRooms', prevCode, 'players', uid)).catch(() => {});
         }
       } catch {
         // Ignore cleanup failures
@@ -672,7 +781,11 @@ export class FirestoreMultiplayerTransport {
 
     this.stopHostSimulation();
     try {
-      await deleteDoc(doc(db, 'multiplayerRooms', this.roomCode, 'aiState', 'pack')).catch(() => {});
+      await Promise.allSettled([
+        deleteDoc(doc(db, 'multiplayerRooms', this.roomCode, 'aiState', 'pack')),
+        this.clearRoomSubcollection(this.roomCode, 'events'),
+        this.clearRoomSubcollection(this.roomCode, 'cars'),
+      ]);
       await updateDoc(doc(db, 'multiplayerRooms', this.roomCode), {
         status: 'lobby',
         gridOrder: [],
@@ -699,10 +812,10 @@ export class FirestoreMultiplayerTransport {
     const now = performance.now();
     const minIntervalMs =
       frame.finished || frame.retired
-        ? 900
+        ? 2500
         : this.roomDoc.status === 'countdown'
-          ? 500
-          : 135;
+          ? 650
+          : 150;
 
     if (frame.finished || frame.retired || now - this.lastTelemetryUploadMs >= minIntervalMs) {
       void this.flushTelemetry();
@@ -769,27 +882,27 @@ export class FirestoreMultiplayerTransport {
     const payload: FirestoreCarDoc = {
       uid: this.uid,
       roomCode: this.roomCode,
-      x: clampNum(frame.x, -5000, 5000, 0),
-      y: clampNum(frame.y, -500, 500, 0),
-      z: clampNum(frame.z, -5000, 5000, 0),
-      vx: clampNum(frame.vx, -180, 180, 0),
-      vz: clampNum(frame.vz, -180, 180, 0),
-      heading: normHeading,
-      steerAngle: clampNum(frame.steerAngle, -2, 2, 0),
-      rpm: clampNum(frame.rpm, 0, 18000, 4200),
+      x: round2(clampNum(frame.x, -5000, 5000, 0)),
+      y: round2(clampNum(frame.y, -500, 500, 0)),
+      z: round2(clampNum(frame.z, -5000, 5000, 0)),
+      vx: round2(clampNum(frame.vx, -180, 180, 0)),
+      vz: round2(clampNum(frame.vz, -180, 180, 0)),
+      heading: round3(normHeading),
+      steerAngle: round3(clampNum(frame.steerAngle, -2, 2, 0)),
+      rpm: Math.round(clampNum(frame.rpm, 0, 18000, 4200)),
       gear: Math.round(clampNum(frame.gear, -1, 8, 1)),
       drsActive: Boolean(frame.drsActive),
       ersActive: Boolean(frame.ersActive),
       compound: sanitizeCompound(frame.compound),
       lap: Math.max(1, Math.min(99, Math.round(clampNum(frame.lap, 1, 99, 1)))),
-      totalProgress: clampNum(frame.totalProgress, -5, 120, 0),
+      totalProgress: round3(clampNum(frame.totalProgress, -5, 120, 0)),
       bestLapTime:
         typeof frame.bestLapTime === 'number' && Number.isFinite(frame.bestLapTime)
-          ? clampNum(frame.bestLapTime, 0, 3600, 0)
+          ? round3(clampNum(frame.bestLapTime, 0, 3600, 0))
           : null,
       lastLapTime:
         typeof frame.lastLapTime === 'number' && Number.isFinite(frame.lastLapTime)
-          ? clampNum(frame.lastLapTime, 0, 3600, 0)
+          ? round3(clampNum(frame.lastLapTime, 0, 3600, 0))
           : null,
       pitting: Boolean(frame.pitting),
       pitStops: Math.max(0, Math.min(30, Math.round(clampNum(frame.pitStops, 0, 30, 0)))),
@@ -801,18 +914,25 @@ export class FirestoreMultiplayerTransport {
       finished: Boolean(frame.finished),
       finishTime:
         typeof frame.finishTime === 'number' && Number.isFinite(frame.finishTime)
-          ? clampNum(frame.finishTime, 0, 14400, 0)
+          ? round3(clampNum(frame.finishTime, 0, 14400, 0))
           : null,
       damage: sanitizeDamage(frame.damage),
     };
+
+    const digest = `${payload.x},${payload.z},${payload.vx},${payload.vz},${payload.heading},${payload.gear},${payload.lap},${payload.pitting ? 1 : 0},${payload.finished ? 1 : 0},${payload.retired ? 1 : 0},${payload.compound}`;
+    if (digest === this.lastSentTelemetryDigest) {
+      this.telemetryWriting = false;
+      return;
+    }
 
     try {
       await setDoc(doc(db, 'multiplayerRooms', this.roomCode, 'cars', this.uid), {
         ...payload,
         updatedAt: serverTimestamp(),
       });
+      this.lastSentTelemetryDigest = digest;
     } catch {
-      // Transient network drops recover on next 110ms tick
+      // Transient network drops recover on next tick
     } finally {
       this.telemetryWriting = false;
     }
@@ -1193,6 +1313,7 @@ export class FirestoreMultiplayerTransport {
     this.hostLastAiWriteMs = 0;
     this.hostCollisionCooldowns.clear();
     this.hostEventSeq = 0;
+    this.publishedEventIds = [];
     this.hostFinishingLock = false;
     this.hostFastestLapDriverId = null;
     this.hostFastestLapDriverCode = null;
@@ -1335,11 +1456,11 @@ export class FirestoreMultiplayerTransport {
       }
     }
 
-    // Sync AI pack at ~6 Hz (smoothly interpolated client-side along track spline)
+    // Sync AI pack at ~4.5 Hz with quantized telemetry (smoothly interpolated client-side)
     if (
       room.settings.fillWithAi &&
       !this.hostAiWriting &&
-      now - this.hostLastAiWriteMs >= 160
+      now - this.hostLastAiWriteMs >= 220
     ) {
       this.hostLastAiWriteMs = now;
       this.hostAiWriting = true;
@@ -1390,9 +1511,9 @@ export class FirestoreMultiplayerTransport {
       const results = this.computeStandings(room, allCars);
       void updateDoc(doc(db, 'multiplayerRooms', this.roomCode), {
         status: 'finished',
-        raceElapsed: this.hostRaceElapsed,
+        raceElapsed: round2(this.hostRaceElapsed),
         weatherPhase: this.hostWeatherPhase,
-        wetness: this.hostWetness,
+        wetness: round2(this.hostWetness),
         results,
         fastestLapDriverId: this.hostFastestLapDriverId,
         fastestLapDriverCode: this.hostFastestLapDriverCode,
@@ -1403,18 +1524,18 @@ export class FirestoreMultiplayerTransport {
       return;
     }
 
-    // Throttled room clock & weather sync (~every 2s or on weather shift)
+    // Throttled room clock & weather sync (~every 4s or on weather shift)
     const weatherChanged =
       this.hostWeatherPhase !== this.hostLastSyncedWeather ||
       Math.abs(this.hostWetness - this.hostLastSyncedWetness) >= 0.06;
-    if (weatherChanged || now - this.hostLastRoomMetaSyncMs >= 2000) {
+    if (weatherChanged || now - this.hostLastRoomMetaSyncMs >= 4000) {
       this.hostLastRoomMetaSyncMs = now;
       this.hostLastSyncedWeather = this.hostWeatherPhase;
       this.hostLastSyncedWetness = this.hostWetness;
       void updateDoc(doc(db, 'multiplayerRooms', this.roomCode), {
-        raceElapsed: this.hostRaceElapsed,
+        raceElapsed: round2(this.hostRaceElapsed),
         weatherPhase: this.hostWeatherPhase,
-        wetness: this.hostWetness,
+        wetness: round2(this.hostWetness),
         fastestLapDriverId: this.hostFastestLapDriverId,
         fastestLapDriverCode: this.hostFastestLapDriverCode,
         fastestLapTime: this.hostFastestLapTime,
@@ -1957,21 +2078,21 @@ export class FirestoreMultiplayerTransport {
             -0.08,
             0.08
           );
-          if (impactMag > 4.5) {
+          if (impactMag > 5.4) {
             applyCollisionDamage(a.ai.car, impactMag, localFrontA, localSideA);
           }
         } else if (a.humanUid) {
           this.publishCollisionEvent({
             targetUid: a.humanUid,
-            dvx: -jVecX / a.massKg,
-            dvz: -jVecZ / a.massKg,
-            dAngVel: dAngA,
-            dRoll: dRollA,
-            impactMag,
-            localFront: localFrontA,
-            localSide: localSideA,
-            posX: midX,
-            posZ: midZ,
+            dvx: round2(-jVecX / a.massKg),
+            dvz: round2(-jVecZ / a.massKg),
+            dAngVel: round3(dAngA),
+            dRoll: round3(dRollA),
+            impactMag: round2(impactMag),
+            localFront: round2(localFrontA),
+            localSide: round2(localSideA),
+            posX: round2(midX),
+            posZ: round2(midZ),
           });
         }
 
@@ -1987,21 +2108,21 @@ export class FirestoreMultiplayerTransport {
             -0.08,
             0.08
           );
-          if (impactMag > 4.5) {
+          if (impactMag > 5.4) {
             applyCollisionDamage(b.ai.car, impactMag, localFrontB, localSideB);
           }
         } else if (b.humanUid) {
           this.publishCollisionEvent({
             targetUid: b.humanUid,
-            dvx: jVecX / b.massKg,
-            dvz: jVecZ / b.massKg,
-            dAngVel: dAngB,
-            dRoll: dRollB,
-            impactMag,
-            localFront: localFrontB,
-            localSide: localSideB,
-            posX: midX,
-            posZ: midZ,
+            dvx: round2(jVecX / b.massKg),
+            dvz: round2(jVecZ / b.massKg),
+            dAngVel: round3(dAngB),
+            dRoll: round3(dRollB),
+            impactMag: round2(impactMag),
+            localFront: round2(localFrontB),
+            localSide: round2(localSideB),
+            posX: round2(midX),
+            posZ: round2(midZ),
           });
         }
       }
@@ -2015,6 +2136,13 @@ export class FirestoreMultiplayerTransport {
     }
     const seq = ++this.hostEventSeq;
     const eventId = `ev_${seq}_${Math.floor(Math.random() * 9999)}`;
+    this.publishedEventIds.push(eventId);
+    if (this.publishedEventIds.length > 12) {
+      const oldId = this.publishedEventIds.shift();
+      if (oldId) {
+        void deleteDoc(doc(db, 'multiplayerRooms', this.roomCode, 'events', oldId)).catch(() => {});
+      }
+    }
     void setDoc(doc(db, 'multiplayerRooms', this.roomCode, 'events', eventId), {
       eventId,
       roomCode: this.roomCode,
@@ -2033,29 +2161,36 @@ export class FirestoreMultiplayerTransport {
       number: ai.number,
       teamId: ai.team.id,
       isHuman: false,
-      x: ai.car.position.x,
-      y: ai.car.position.y,
-      z: ai.car.position.z,
-      vx: ai.car.velocity.x,
-      vz: ai.car.velocity.z,
-      heading: ai.car.heading,
-      steerAngle: ai.car.steerAngle,
-      rpm: ai.car.rpm,
+      x: round2(ai.car.position.x),
+      y: round2(ai.car.position.y),
+      z: round2(ai.car.position.z),
+      vx: round2(ai.car.velocity.x),
+      vz: round2(ai.car.velocity.z),
+      heading: round3(ai.car.heading),
+      steerAngle: round3(ai.car.steerAngle),
+      rpm: Math.round(ai.car.rpm),
       gear: ai.car.gear,
       drsActive: ai.car.drsActive,
       ersActive: ai.car.ersActive,
       compound: ai.car.tires.compound,
       lap: ai.lap,
-      totalProgress: ai.totalProgress,
-      bestLapTime: ai.bestLapTime,
-      lastLapTime: ai.lastLapTime,
+      totalProgress: round3(ai.totalProgress),
+      bestLapTime: ai.bestLapTime !== null ? round3(ai.bestLapTime) : null,
+      lastLapTime: ai.lastLapTime !== null ? round3(ai.lastLapTime) : null,
       pitting: ai.pitting,
       pitStops: ai.pitStops,
       retired: ai.car.retired,
       dnfReason: ai.car.dnfReason,
       finished: ai.finished,
-      finishTime: ai.finishTime,
-      damage: { ...ai.car.damage },
+      finishTime: ai.finishTime !== null ? round3(ai.finishTime) : null,
+      damage: {
+        frontWingLeft: Math.round(ai.car.damage.frontWingLeft),
+        frontWingRight: Math.round(ai.car.damage.frontWingRight),
+        rearWing: Math.round(ai.car.damage.rearWing),
+        floor: Math.round(ai.car.damage.floor),
+        suspension: Math.round(ai.car.damage.suspension),
+        powerUnit: Math.round(ai.car.damage.powerUnit),
+      },
     };
   }
 
@@ -2188,5 +2323,7 @@ export class FirestoreMultiplayerTransport {
     this.seenEventIds.clear();
     this.seenVoiceSignalIds.clear();
     this.lastRoomStatus = null;
+    this.lastSentTelemetryDigest = '';
+    this.publishedEventIds = [];
   }
 }
