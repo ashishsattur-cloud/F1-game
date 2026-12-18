@@ -119,6 +119,7 @@ class ColyseusMultiplayerClient {
   private reconnectTimer: number | null = null;
   private intentionalLeave = false;
   private lastTelemetrySentMs = 0;
+  private telemetrySeq = 0;
   private archivedResultKeys = new Set<string>();
 
   private user: User | null = null;
@@ -363,13 +364,20 @@ class ColyseusMultiplayerClient {
   public sendTelemetry(frame: ClientTelemetryFrame) {
     if (!this.room) return;
     const now = performance.now();
-    // 20 Hz telemetry stream over WebSockets unless finished/retired transition
-    if (!frame.finished && !frame.retired && now - this.lastTelemetrySentMs < 48) {
+    // Match/exceed 25 Hz server broadcast cadence so server snapshots never emit frozen duplicate frames
+    if (!frame.finished && !frame.retired && now - this.lastTelemetrySentMs < 36) {
       return;
     }
     this.lastTelemetrySentMs = now;
+    this.telemetrySeq += 1;
     try {
-      this.room.send('race:telemetry', { frame });
+      this.room.send('race:telemetry', {
+        frame: {
+          ...frame,
+          seq: this.telemetrySeq,
+          clientTimeMs: Math.round(Date.now()),
+        },
+      });
     } catch {
       // Transient drop handled by reconnection loop
     }

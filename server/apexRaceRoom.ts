@@ -88,6 +88,8 @@ interface ServerPlayerRuntime {
   telemetry: ClientTelemetryFrame;
   lastTelemetryAtMs: number;
   lastTelemetryAcceptedAtMs: number;
+  lastSeq: number;
+  gapExtrapolatedSec: number;
 }
 
 interface ServerAiAgent {
@@ -473,6 +475,8 @@ export class ApexRaceRoom extends Room<{
       telemetry: makeInitialTelemetryFrame(0, 0, 0, 0, compound, -0.05),
       lastTelemetryAtMs: 0,
       lastTelemetryAcceptedAtMs: 0,
+      lastSeq: 0,
+      gapExtrapolatedSec: 0,
     });
     this.sessionToUid.set(client.sessionId, auth.uid);
 
@@ -872,6 +876,8 @@ export class ApexRaceRoom extends Room<{
           );
           runtime.lastTelemetryAtMs = Date.now();
           runtime.lastTelemetryAcceptedAtMs = Date.now();
+          runtime.lastSeq = 0;
+          runtime.gapExtrapolatedSec = 0;
         }
       } else {
         const team = TEAMS.find((t) => t.id === entry.teamId) ?? TEAMS[0];
@@ -962,6 +968,12 @@ export class ApexRaceRoom extends Room<{
     if (!player || !runtime) return;
 
     const nowMs = Date.now();
+    // Drop out-of-order stale telemetry packets so cars never jump backward on reordered frames
+    if (typeof frame.seq === 'number' && Number.isFinite(frame.seq) && frame.seq > 0) {
+      if (frame.seq <= runtime.lastSeq) return;
+      runtime.lastSeq = Math.round(frame.seq);
+    }
+
     const prev = runtime.telemetry;
     const dtSec = Math.max(0.016, Math.min(2.5, (nowMs - runtime.lastTelemetryAcceptedAtMs) / 1000));
 
@@ -1072,6 +1084,7 @@ export class ApexRaceRoom extends Room<{
     };
     runtime.lastTelemetryAtMs = nowMs;
     runtime.lastTelemetryAcceptedAtMs = nowMs;
+    runtime.gapExtrapolatedSec = 0;
 
     if (
       nextBestLap !== null &&
@@ -1125,8 +1138,31 @@ export class ApexRaceRoom extends Room<{
             subDt
           );
         }
-        this.resolveRoomCollisions(now);
       }
+
+      // Gently advance human telemetry during brief gaps (<140ms) so snapshots stay monotonic
+      // instead of broadcasting frozen duplicate positions with non-zero velocity
+      for (const p of this.state.players.values()) {
+        if (!p.connected) continue;
+        const rt = this.runtimePlayers.get(p.uid);
+        if (!rt) continue;
+        const t = rt.telemetry;
+        if (t.finished || t.retired || t.pitting) continue;
+        const gapMs = now - rt.lastTelemetryAcceptedAtMs;
+        if (gapMs > 32 && rt.gapExtrapolatedSec < 0.14) {
+          const stepSec = Math.min(dt, 0.14 - rt.gapExtrapolatedSec);
+          const spd = Math.hypot(t.vx, t.vz);
+          if (spd > 0.5 && stepSec > 0) {
+            const damp = gapMs > 90 ? 0.94 : 1.0;
+            t.x = round2(t.x + t.vx * stepSec * damp);
+            t.z = round2(t.z + t.vz * stepSec * damp);
+            rt.gapExtrapolatedSec += stepSec;
+          }
+        }
+      }
+
+      // Resolve room collisions once per server tick (prevents double-counted impulse bounces)
+      this.resolveRoomCollisions(now);
 
       for (const agent of this.aiAgents) {
         this.updateAiLapProgress(agent);
@@ -1598,12 +1634,22 @@ export class ApexRaceRoom extends Room<{
       });
     }
 
-    const minDist = 2.55;
+    const minDist = 2.42;
     for (let i = 0; i < bodies.length; i++) {
       for (let j = i + 1; j < bodies.length; j++) {
         const a = bodies[i];
         const b = bodies[j];
         if (a.inPit || b.inPit || a.finished || b.finished) continue;
+
+        // Skip collisions involving human cars whose telemetry stream is temporarily stale (>450ms)
+        if (a.humanSessionId) {
+          const rtA = this.runtimePlayers.get(a.id);
+          if (!rtA || nowMs - rtA.lastTelemetryAcceptedAtMs > 450) continue;
+        }
+        if (b.humanSessionId) {
+          const rtB = this.runtimePlayers.get(b.id);
+          if (!rtB || nowMs - rtB.lastTelemetryAcceptedAtMs > 450) continue;
+        }
 
         const dx = b.x - a.x;
         const dz = b.z - a.z;
@@ -1616,21 +1662,22 @@ export class ApexRaceRoom extends Room<{
         const relVx = b.vx - a.vx;
         const relVz = b.vz - a.vz;
         const relVn = relVx * nx + relVz * nz;
-        if (relVn >= -0.4) continue;
+        // Higher closing-speed deadzone avoids ghost-bouncing during close side-by-side racing
+        if (relVn >= -1.1) continue;
 
         const pairKey = a.id < b.id ? `${a.id}|${b.id}` : `${b.id}|${a.id}`;
         const lastHit = this.collisionCooldowns.get(pairKey) ?? 0;
-        if (nowMs - lastHit < 260) continue;
+        if (nowMs - lastHit < 380) continue;
         this.collisionCooldowns.set(pairKey, nowMs);
 
         const invMassSum = 1 / a.massKg + 1 / b.massKg;
-        const restitution = 0.32;
+        const restitution = 0.22;
         const jNormal = (-(1 + restitution) * relVn) / invMassSum;
 
         const tx = -nz;
         const tz = nx;
         const relVt = relVx * tx + relVz * tz;
-        const jTang = THREE.MathUtils.clamp(-relVt / invMassSum, -jNormal * 0.24, jNormal * 0.24);
+        const jTang = THREE.MathUtils.clamp(-relVt / invMassSum, -jNormal * 0.18, jNormal * 0.18);
 
         const jVecX = nx * jNormal + tx * jTang;
         const jVecZ = nz * jNormal + tz * jTang;
@@ -1652,38 +1699,41 @@ export class ApexRaceRoom extends Room<{
         const rAx = -localFrontA * 2.05 * fwdAx - localSideA * 0.9 * rightAx;
         const rAz = -localFrontA * 2.05 * fwdAz - localSideA * 0.9 * rightAz;
         const dAngA = THREE.MathUtils.clamp(
-          (rAz * -jVecX - rAx * -jVecZ) / (a.massKg * 1.45),
-          -1.8,
-          1.8
+          (rAz * -jVecX - rAx * -jVecZ) / (a.massKg * 1.65),
+          -0.85,
+          0.85
         );
-        const dRollA = localSideA * (jNormal / a.massKg) * 0.004;
+        const dRollA = THREE.MathUtils.clamp(localSideA * (jNormal / a.massKg) * 0.003, -0.04, 0.04);
 
         const rBx = -localFrontB * 2.05 * fwdBx - localSideB * 0.9 * rightBx;
         const rBz = -localFrontB * 2.05 * fwdBz - localSideB * 0.9 * rightBz;
         const dAngB = THREE.MathUtils.clamp(
-          (rBz * jVecX - rBx * jVecZ) / (b.massKg * 1.45),
-          -1.8,
-          1.8
+          (rBz * jVecX - rBx * jVecZ) / (b.massKg * 1.65),
+          -0.85,
+          0.85
         );
-        const dRollB = localSideB * (jNormal / b.massKg) * 0.004;
+        const dRollB = THREE.MathUtils.clamp(localSideB * (jNormal / b.massKg) * 0.003, -0.04, 0.04);
 
         const impactMag = Math.abs(relVn);
         const midX = (a.x + b.x) * 0.5;
         const midZ = (a.z + b.z) * 0.5;
 
+        const maxDv = 9.0;
+        const clampDv = (val: number) => THREE.MathUtils.clamp(val, -maxDv, maxDv);
+
         if (a.ai) {
-          const overlap = minDist - dist;
+          const overlap = Math.min(0.6, minDist - dist);
           a.ai.car.position.x -= nx * overlap * 0.5;
           a.ai.car.position.z -= nz * overlap * 0.5;
-          a.ai.car.velocity.x -= jVecX / a.massKg;
-          a.ai.car.velocity.z -= jVecZ / a.massKg;
-          a.ai.car.angularVel = THREE.MathUtils.clamp(a.ai.car.angularVel + dAngA, -2.2, 2.2);
+          a.ai.car.velocity.x += clampDv(-jVecX / a.massKg);
+          a.ai.car.velocity.z += clampDv(-jVecZ / a.massKg);
+          a.ai.car.angularVel = THREE.MathUtils.clamp(a.ai.car.angularVel + dAngA, -1.6, 1.6);
           a.ai.car.suspensionRoll = THREE.MathUtils.clamp(
             a.ai.car.suspensionRoll + dRollA,
             -0.08,
             0.08
           );
-          if (impactMag > 5.4) {
+          if (impactMag > 5.8) {
             applyCollisionDamage(a.ai.car, impactMag, localFrontA, localSideA);
           }
         } else if (a.humanSessionId) {
@@ -1691,8 +1741,8 @@ export class ApexRaceRoom extends Room<{
           client?.send('race:collision', {
             event: {
               targetUid: a.id,
-              dvx: round2(-jVecX / a.massKg),
-              dvz: round2(-jVecZ / a.massKg),
+              dvx: round2(clampDv(-jVecX / a.massKg)),
+              dvz: round2(clampDv(-jVecZ / a.massKg)),
               dAngVel: round3(dAngA),
               dRoll: round3(dRollA),
               impactMag: round2(impactMag),
@@ -1705,18 +1755,18 @@ export class ApexRaceRoom extends Room<{
         }
 
         if (b.ai) {
-          const overlap = minDist - dist;
+          const overlap = Math.min(0.6, minDist - dist);
           b.ai.car.position.x += nx * overlap * 0.5;
           b.ai.car.position.z += nz * overlap * 0.5;
-          b.ai.car.velocity.x += jVecX / b.massKg;
-          b.ai.car.velocity.z += jVecZ / b.massKg;
-          b.ai.car.angularVel = THREE.MathUtils.clamp(b.ai.car.angularVel + dAngB, -2.2, 2.2);
+          b.ai.car.velocity.x += clampDv(jVecX / b.massKg);
+          b.ai.car.velocity.z += clampDv(jVecZ / b.massKg);
+          b.ai.car.angularVel = THREE.MathUtils.clamp(b.ai.car.angularVel + dAngB, -1.6, 1.6);
           b.ai.car.suspensionRoll = THREE.MathUtils.clamp(
             b.ai.car.suspensionRoll + dRollB,
             -0.08,
             0.08
           );
-          if (impactMag > 5.4) {
+          if (impactMag > 5.8) {
             applyCollisionDamage(b.ai.car, impactMag, localFrontB, localSideB);
           }
         } else if (b.humanSessionId) {
@@ -1724,8 +1774,8 @@ export class ApexRaceRoom extends Room<{
           client?.send('race:collision', {
             event: {
               targetUid: b.id,
-              dvx: round2(jVecX / b.massKg),
-              dvz: round2(jVecZ / b.massKg),
+              dvx: round2(clampDv(jVecX / b.massKg)),
+              dvz: round2(clampDv(jVecZ / b.massKg)),
               dAngVel: round3(dAngB),
               dRoll: round3(dRollB),
               impactMag: round2(impactMag),
@@ -1829,6 +1879,7 @@ export class ApexRaceRoom extends Room<{
         teamId: p.teamId,
         isHuman: true,
         ...rt.telemetry,
+        sampleTimeMs: serverTimeMs,
       });
     }
 
@@ -1862,6 +1913,7 @@ export class ApexRaceRoom extends Room<{
         dnfReason: ai.car.dnfReason,
         finished: ai.finished,
         finishTime: ai.finishTime !== null ? round3(ai.finishTime) : null,
+        sampleTimeMs: serverTimeMs,
         damage: {
           frontWingLeft: Math.round(ai.car.damage.frontWingLeft),
           frontWingRight: Math.round(ai.car.damage.frontWingRight),

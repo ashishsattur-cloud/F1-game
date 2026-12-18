@@ -93,6 +93,7 @@ export interface MultiplayerCarNetState {
   finished: boolean;
   finishTime: number | null;
   damage: DamageState;
+  sampleTimeMs?: number;
 }
 
 export interface ClientTelemetryFrame {
@@ -119,6 +120,8 @@ export interface ClientTelemetryFrame {
   finished: boolean;
   finishTime: number | null;
   damage: DamageState;
+  seq?: number;
+  clientTimeMs?: number;
 }
 
 export interface MultiplayerImpulseEvent {

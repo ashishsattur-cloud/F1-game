@@ -378,7 +378,7 @@ service cloud.firestore {
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
         && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'email', 'updatedAt']);
-      allow delete: if false;
+      allow delete: if isOwner(userId) && isValidId(userId);
 
       // Private Championship Save Data (Master Gate verifies parent /users/{userId} exists)
       match /saveData/{saveId} {
@@ -410,7 +410,9 @@ service cloud.firestore {
             'careerTotals', 'assists', 'updatedAt'
           ])
           && exists(/databases/$(database)/documents/users/$(userId));
-        allow delete: if false;
+        allow delete: if isOwner(userId)
+          && isValidId(userId)
+          && saveId == 'career';
       }
 
       // Paginated Career Race History Subcollection (Owner-Only)
@@ -471,7 +473,7 @@ service cloud.firestore {
           'racesCompleted', 'bestLapsByCircuit', 'isPublicProfile',
           'onlineStatus', 'updatedAt'
         ]);
-      allow delete: if false;
+      allow delete: if isOwner(userId) && isValidId(userId);
 
       // Live Room Invites addressed to this driver (Owner-Only Read/List/Update/Delete)
       match /invites/{inviteId} {
@@ -526,7 +528,9 @@ service cloud.firestore {
         && incoming().diff(existing()).affectedKeys().hasOnly([
           'driverName', 'driverCode', 'driverNumber', 'teamId', 'updatedAt'
         ]);
-      allow delete: if false;
+      allow delete: if isSignedIn()
+        && isValidId(friendCode)
+        && existing().uid == request.auth.uid;
     }
 
     // Mutual Saved Friendships & Pending Requests (Deterministic Pair Key, Zero PII)

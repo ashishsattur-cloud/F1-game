@@ -1,4 +1,9 @@
-import { User } from 'firebase/auth';
+import {
+  deleteUser,
+  GoogleAuthProvider,
+  reauthenticateWithPopup,
+  User,
+} from 'firebase/auth';
 import {
   collection,
   deleteDoc,
@@ -1283,5 +1288,157 @@ export async function saveFinalMultiplayerResult(params: {
     });
   } catch (err) {
     console.warn(`Multiplayer final result archive skipped (${path}):`, err);
+  }
+}
+
+const RECENT_LOGIN_MAX_AGE_MS = 4 * 60 * 1000;
+
+/**
+ * Permanently deletes a signed-in driver's Firestore data (career, race history,
+ * invites, friendships, friend code, driver profile, private user record, and
+ * circuit leaderboard best laps) followed by their Firebase Auth account.
+ * Runs Firestore cleanup before deleting the Auth user so owner rules remain satisfied.
+ */
+export async function deleteDriverAccountAndData(
+  user: User,
+  friendCode?: string | null,
+  onBeforeWipe?: () => void
+): Promise<void> {
+  const uid = user.uid;
+  if (!uid) {
+    throw new Error('No active driver account found.');
+  }
+
+  // Ensure a fresh auth session BEFORE wiping Firestore so we never leave an orphaned Auth account
+  const lastSignInMs = user.metadata.lastSignInTime
+    ? Date.parse(user.metadata.lastSignInTime)
+    : 0;
+  const isGoogle = user.providerData.some((p) => p.providerId === 'google.com');
+  const isSessionStale = !lastSignInMs || Date.now() - lastSignInMs > RECENT_LOGIN_MAX_AGE_MS;
+
+  if (isSessionStale && isGoogle) {
+    try {
+      await reauthenticateWithPopup(user, new GoogleAuthProvider());
+    } catch (err) {
+      const code = (err as { code?: string })?.code ?? '';
+      if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
+        throw new Error('Deletion cancelled. Please re-verify your Google account to delete it.');
+      }
+      throw new Error('Could not re-verify your Google sign-in. Please sign out, sign back in, and try again.');
+    }
+  }
+
+  onBeforeWipe?.();
+
+  // 1. Delete paginated race history subcollection (scoped owner query)
+  const raceHistoryPath = `users/${uid}/raceHistory`;
+  try {
+    while (true) {
+      const snap = await getDocs(
+        query(collection(db, 'users', uid, 'raceHistory'), where('uid', '==', uid), limit(200))
+      );
+      if (snap.empty) break;
+      const batch = writeBatch(db);
+      snap.docs.forEach((d) => batch.delete(d.ref));
+      await batch.commit();
+      if (snap.size < 200) break;
+    }
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, raceHistoryPath);
+  }
+
+  // 2. Delete pending/stored room invites addressed to this driver
+  const invitesPath = `driverProfiles/${uid}/invites`;
+  try {
+    while (true) {
+      const snap = await getDocs(
+        query(
+          collection(db, 'driverProfiles', uid, 'invites'),
+          where('toUid', '==', uid),
+          limit(100)
+        )
+      );
+      if (snap.empty) break;
+      const batch = writeBatch(db);
+      snap.docs.forEach((d) => batch.delete(d.ref));
+      await batch.commit();
+      if (snap.size < 100) break;
+    }
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, invitesPath);
+  }
+
+  // 3. Delete all mutual friendships and pending friend requests containing this UID
+  const friendshipsPath = 'friendships';
+  try {
+    while (true) {
+      const snap = await getDocs(
+        query(
+          collection(db, 'friendships'),
+          where('memberUids', 'array-contains', uid),
+          limit(100)
+        )
+      );
+      if (snap.empty) break;
+      const batch = writeBatch(db);
+      snap.docs.forEach((d) => batch.delete(d.ref));
+      await batch.commit();
+      if (snap.size < 100) break;
+    }
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, friendshipsPath);
+  }
+
+  // 4. Delete personal circuit leaderboard entries deterministically (only those that exist & match uid)
+  const finalBatch = writeBatch(db);
+  for (const circuitId of CIRCUIT_ORDER) {
+    const entryId = `${circuitId}_${uid}`;
+    const entryRef = doc(db, 'circuitLeaderboards', entryId);
+    try {
+      const snap = await getDoc(entryRef);
+      if (snap.exists() && snap.data()?.uid === uid) {
+        finalBatch.delete(entryRef);
+      }
+    } catch (err) {
+      handleFirestoreError(err, OperationType.GET, `circuitLeaderboards/${entryId}`);
+    }
+  }
+
+  // 5. Delete friendCode lookup card if it exists and belongs to this driver
+  const code = (friendCode || generateFriendCode(uid)).trim().toUpperCase();
+  if (/^APEX-[A-Z0-9]{4,8}$/.test(code)) {
+    const codeRef = doc(db, 'friendCodes', code);
+    try {
+      const codeSnap = await getDoc(codeRef);
+      if (codeSnap.exists() && codeSnap.data()?.uid === uid) {
+        finalBatch.delete(codeRef);
+      }
+    } catch (err) {
+      handleFirestoreError(err, OperationType.GET, `friendCodes/${code}`);
+    }
+  }
+
+  // 6. Delete career save, driver profile, and private user account record atomically
+  finalBatch.delete(doc(db, 'users', uid, 'saveData', 'career'));
+  finalBatch.delete(doc(db, 'driverProfiles', uid));
+  finalBatch.delete(doc(db, 'users', uid));
+
+  try {
+    await finalBatch.commit();
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, `users/${uid}`);
+  }
+
+  // 7. Finally delete the Firebase Authentication user account
+  try {
+    await deleteUser(user);
+  } catch (err) {
+    const code = (err as { code?: string })?.code ?? '';
+    if (code === 'auth/requires-recent-login') {
+      throw new Error(
+        'Your driver data was cleared, but please sign out, sign back in, and click Delete Account once more to remove your login.'
+      );
+    }
+    throw new Error('Could not complete Firebase login deletion. Please sign in again and retry.');
   }
 }

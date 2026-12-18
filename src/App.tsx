@@ -17,6 +17,7 @@ import { FriendSnapshot, FriendshipDoc, RoomInviteDoc } from './types/multiplaye
 import { CIRCUITS } from './data/teamsAndCircuits';
 import {
   applyRaceResultToCareer,
+  clearLocalDriverData,
   createNewCareer,
   getUpgradeMultipliers,
   loadAssists,
@@ -33,6 +34,7 @@ import {
 } from './data/achievements';
 import {
   acceptFriendRequest,
+  deleteDriverAccountAndData,
   fetchFriendDriverProfiles,
   hydrateUserAccountAndCareer,
   removeFriendship,
@@ -74,6 +76,7 @@ export default function App() {
   const [pendingInvites, setPendingInvites] = useState<RoomInviteDoc[]>([]);
   const [friendships, setFriendships] = useState<FriendshipDoc[]>([]);
   const [friendProfiles, setFriendProfiles] = useState<Record<string, PublicDriverProfile>>({});
+  const [deletingAccount, setDeletingAccount] = useState(false);
   const [paddockTab, setPaddockTab] = useState<HubTab | undefined>(undefined);
   const [currentHubTab, setCurrentHubTab] = useState<HubTab>('quick_gp');
   const [pendingQualiGrid, setPendingQualiGrid] = useState<PendingQualiGrid | null>(() =>
@@ -246,7 +249,7 @@ export default function App() {
   // Accurate Online / Offline Presence: mark idle on tab hide/close & refresh periodically while active
   useEffect(() => {
     const uid = accountMeta?.uid;
-    if (!uid) return;
+    if (!uid || deletingAccount) return;
 
     const getActiveStatus = (): 'in_race' | 'in_paddock' =>
       activeRaceRef.current ? 'in_race' : 'in_paddock';
@@ -280,7 +283,7 @@ export default function App() {
       window.removeEventListener('beforeunload', handlePageHide);
       window.clearInterval(heartbeat);
     };
-  }, [accountMeta?.uid]);
+  }, [accountMeta?.uid, deletingAccount]);
 
   // Fetch accepted friend profiles ONLY while viewing Multiplayer or Driver Profile tabs (3-min cache TTL)
   useEffect(() => {
@@ -699,7 +702,53 @@ export default function App() {
     await signOut(auth);
   };
 
-  if (!authReady || hydratingAccount) {
+  const handleDeleteAccount = async (): Promise<void> => {
+    const activeUser = firebaseUser;
+    if (!activeUser) {
+      throw new Error('You must be signed in to delete your driver account.');
+    }
+
+    if (assistsDebounceRef.current !== null) {
+      window.clearTimeout(assistsDebounceRef.current);
+      assistsDebounceRef.current = null;
+    }
+    if (careerDebounceRef.current !== null) {
+      window.clearTimeout(careerDebounceRef.current);
+      careerDebounceRef.current = null;
+    }
+
+    try {
+      await deleteDriverAccountAndData(
+        activeUser,
+        accountMetaRef.current?.friendCode,
+        () => {
+          setDeletingAccount(true);
+          multiplayerClient.disconnect();
+          setAccountMeta(null);
+          setPendingInvites([]);
+          setFriendships([]);
+          setFriendProfiles({});
+          setActiveRace(null);
+          setLastCareerPayout(null);
+          setPaddockTab(undefined);
+        }
+      );
+
+      clearLocalDriverData();
+      try {
+        sessionStorage.removeItem(GUEST_SESSION_KEY);
+      } catch {
+        // Ignore storage issues
+      }
+      setPendingQualiGrid(null);
+      setCareer(createNewCareer());
+      setIsGuestMode(false);
+    } finally {
+      setDeletingAccount(false);
+    }
+  };
+
+  if (!authReady || hydratingAccount || deletingAccount) {
     return (
       <div className="w-full h-full bg-[#0B0D11] text-slate-100 flex items-center justify-center p-6">
         <div className="bg-[#131720] border border-white/10 rounded-xl px-8 py-6 text-center space-y-2 shadow-2xl">
@@ -707,7 +756,11 @@ export default function App() {
             Apex Grid GP
           </div>
           <div className="text-sm text-slate-400">
-            {authReady ? 'Syncing your driver profile and career...' : 'Connecting to paddock...'}
+            {deletingAccount
+              ? 'Deleting your driver account and cloud data...'
+              : authReady
+                ? 'Syncing your driver profile and career...'
+                : 'Connecting to paddock...'}
           </div>
         </div>
       </div>
@@ -836,6 +889,7 @@ export default function App() {
         onUpdateCareer={handleUpdateCareer}
         onResetCareer={handleResetCareer}
         onSignOut={() => void handleSignOut()}
+        onDeleteAccount={handleDeleteAccount}
         onSyncNow={() => {
           if (careerDebounceRef.current !== null) {
             window.clearTimeout(careerDebounceRef.current);

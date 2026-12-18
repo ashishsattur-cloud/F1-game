@@ -521,6 +521,16 @@ export function saveCareer(career: CareerState) {
   }
 }
 
+export function clearLocalDriverData() {
+  try {
+    localStorage.removeItem(CAREER_STORAGE_KEY);
+    localStorage.removeItem(ASSISTS_STORAGE_KEY);
+    localStorage.removeItem(QUALI_GRID_STORAGE_KEY);
+  } catch {
+    // Ignore storage access errors
+  }
+}
+
 export function updateDriverProfile(
   career: CareerState,
   driverName: string,

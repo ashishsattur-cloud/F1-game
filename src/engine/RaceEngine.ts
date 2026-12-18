@@ -402,6 +402,7 @@ export class RaceEngine {
   private mpLastSnapArrivalMs = 0;
   private mpSnapIntervalAvgMs = 40;
   private mpSnapJitterMs = 8;
+  private mpCollisionGraceTimer = 0;
   private mpTelemetrySendAccum = 0;
   private nameTagTextures: THREE.Texture[] = [];
   private nameTagMaterials: THREE.SpriteMaterial[] = [];
@@ -1856,26 +1857,40 @@ export class RaceEngine {
 
       const wasRetired = agent.car.retired;
 
-      // Timestamp jitter buffer using server simulation time so Hermite velocity tangents remain exact
+      // Timestamp jitter buffer using per-car server sample time and deduplicate unchanged frames
+      // so duplicate positions with non-zero velocity never cause sawtooth Hermite overshoot
       if (!agent.rxBuffer) agent.rxBuffer = [];
       const buf = agent.rxBuffer;
-      const prevSample = buf.length > 0 ? buf[buf.length - 1] : null;
-      const sampleTimeMs =
-        prevSample && snapServerMs <= prevSample.timeMs
-          ? prevSample.timeMs + 1
+      const carSampleMs =
+        typeof remote.sampleTimeMs === 'number' && Number.isFinite(remote.sampleTimeMs)
+          ? remote.sampleTimeMs
           : snapServerMs;
-      buf.push({
-        timeMs: sampleTimeMs,
-        x: remote.x,
-        y: remote.y,
-        z: remote.z,
-        vx: remote.vx,
-        vz: remote.vz,
-        heading: remote.heading,
-        steerAngle: remote.steerAngle,
-      });
-      if (buf.length > 16) {
-        buf.splice(0, buf.length - 16);
+      const prevSample = buf.length > 0 ? buf[buf.length - 1] : null;
+      const isDuplicatePose =
+        prevSample !== null &&
+        Math.hypot(remote.x - prevSample.x, remote.z - prevSample.z) < 0.015 &&
+        Math.abs(remote.vx - prevSample.vx) < 0.05 &&
+        Math.abs(remote.vz - prevSample.vz) < 0.05 &&
+        Math.hypot(remote.vx, remote.vz) > 1.0;
+
+      if (!isDuplicatePose) {
+        const sampleTimeMs =
+          prevSample && carSampleMs <= prevSample.timeMs
+            ? prevSample.timeMs + 1
+            : carSampleMs;
+        buf.push({
+          timeMs: sampleTimeMs,
+          x: remote.x,
+          y: remote.y,
+          z: remote.z,
+          vx: remote.vx,
+          vz: remote.vz,
+          heading: remote.heading,
+          steerAngle: remote.steerAngle,
+        });
+        if (buf.length > 18) {
+          buf.splice(0, buf.length - 18);
+        }
       }
 
       const rxP = agent.rxPos!;
@@ -1901,11 +1916,6 @@ export class RaceEngine {
         agent.car.position.copy(rxP);
         agent.car.velocity.copy(rxV);
         agent.car.heading = remote.heading;
-      } else if (agent.wasExtrapolating) {
-        // Re-anchoring after brief packet delay: keep smooth residual while interpolation resumes
-        agent.predPos?.copy(rxP);
-        agent.predVel?.copy(rxV);
-        agent.predHeading = remote.heading;
       }
 
       const prevLap = agent.lap;
@@ -1964,10 +1974,12 @@ export class RaceEngine {
     const pCar = this.playerAgent.car;
     if (pCar.retired || this.playerAgent.finished || this.racePhase === 'finished') return;
 
-    pCar.velocity.x += event.dvx;
-    pCar.velocity.z += event.dvz;
-    pCar.angularVel = THREE.MathUtils.clamp(pCar.angularVel + event.dAngVel, -2.2, 2.2);
-    pCar.suspensionRoll = THREE.MathUtils.clamp(pCar.suspensionRoll + event.dRoll, -0.08, 0.08);
+    pCar.velocity.x += THREE.MathUtils.clamp(event.dvx, -9, 9);
+    pCar.velocity.z += THREE.MathUtils.clamp(event.dvz, -9, 9);
+    pCar.angularVel = THREE.MathUtils.clamp(pCar.angularVel + event.dAngVel, -1.6, 1.6);
+    pCar.suspensionRoll = THREE.MathUtils.clamp(pCar.suspensionRoll + event.dRoll, -0.06, 0.06);
+    // Brief grace window so local soft overlap guard doesn't double-bounce against the server impulse
+    this.mpCollisionGraceTimer = 0.38;
 
     if (event.impactMag > 3.0) {
       const retiredNow =
@@ -2959,7 +2971,9 @@ export class RaceEngine {
     }
 
     if (this.isMultiplayer) {
-      // Soft non-damaging visual overlap guard for local car while server computes authoritative 798kg impacts & damage
+      // Soft non-damaging core overlap guard — yields during server collision grace window so
+      // delayed ghost positions never cause ping-pong bouncing while racing wheel-to-wheel
+      if (this.mpCollisionGraceTimer > 0) return;
       const p = this.playerAgent;
       if (!p || p.car.inPitLane || p.finished) return;
       for (const other of this.racers) {
@@ -2967,11 +2981,12 @@ export class RaceEngine {
         _v1.subVectors(other.car.position, p.car.position);
         _v1.y = 0;
         const dist = _v1.length();
-        const minDist = 2.45;
+        const minDist = 2.18;
         if (dist > 0.01 && dist < minDist) {
           _v1.divideScalar(dist);
-          const overlap = minDist - dist;
-          p.car.position.addScaledVector(_v1, -overlap * 0.48);
+          const overlap = Math.min(0.65, minDist - dist);
+          const push = Math.min(0.12, overlap * 0.18);
+          p.car.position.addScaledVector(_v1, -push);
         }
       }
       return;
@@ -4822,14 +4837,19 @@ export class RaceEngine {
         }
 
         // Smooth buffered snapshot interpolation + spline-guided prediction fallback for remote cars
+        if (this.isMultiplayer) {
+          if (this.mpCollisionGraceTimer > 0) {
+            this.mpCollisionGraceTimer = Math.max(0, this.mpCollisionGraceTimer - dt);
+          }
+        }
         if (this.isMultiplayer && this.mpServerClockOffsetMs !== null) {
           const interpDelayMs = THREE.MathUtils.clamp(
             Math.max(
-              92,
-              this.mpSnapIntervalAvgMs * 2.1 + this.mpSnapJitterMs * 1.35 + this.mpPingMs * 0.15
+              95,
+              this.mpSnapIntervalAvgMs * 2.25 + this.mpSnapJitterMs * 1.4 + this.mpPingMs * 0.15
             ),
-            92,
-            185
+            95,
+            190
           );
           const renderTimeMs = performance.now() - this.mpServerClockOffsetMs - interpDelayMs;
 
@@ -4854,20 +4874,58 @@ export class RaceEngine {
                 const s1 = buf[1];
                 const spanMs = Math.max(1, s1.timeMs - s0.timeMs);
                 const t = THREE.MathUtils.clamp((renderTimeMs - s0.timeMs) / spanMs, 0, 1);
-                const dtSpan = spanMs / 1000;
-                const distSq = (s1.x - s0.x) ** 2 + (s1.z - s0.z) ** 2;
+                const dtSpan = Math.min(0.12, spanMs / 1000);
+                const chordX = s1.x - s0.x;
+                const chordZ = s1.z - s0.z;
+                const chordDistSq = chordX * chordX + chordZ * chordZ;
 
-                if (distSq < 256) {
-                  // Cubic Hermite interpolation using exact server simulation dtSpan
-                  const t2 = t * t;
-                  const t3 = t2 * t;
-                  const h00 = 2 * t3 - 3 * t2 + 1;
-                  const h10 = t3 - 2 * t2 + t;
-                  const h01 = -2 * t3 + 3 * t2;
-                  const h11 = t3 - t2;
+                if (chordDistSq < 256) {
+                  let ix: number;
+                  let iz: number;
+                  if (chordDistSq < 0.0225) {
+                    // Near-zero displacement: pure linear blend prevents any velocity-tangent overshoot
+                    ix = THREE.MathUtils.lerp(s0.x, s1.x, t);
+                    iz = THREE.MathUtils.lerp(s0.z, s1.z, t);
+                  } else {
+                    // Tangent-clamped cubic Hermite interpolation (guarantees monotonic no-overshoot motion)
+                    const chordDist = Math.sqrt(chordDistSq);
+                    const maxTan = chordDist * 1.35;
+                    let m0x = s0.vx * dtSpan;
+                    let m0z = s0.vz * dtSpan;
+                    const m0Len = Math.hypot(m0x, m0z);
+                    if (m0Len > maxTan) {
+                      const k0 = maxTan / m0Len;
+                      m0x *= k0;
+                      m0z *= k0;
+                    }
+                    let m1x = s1.vx * dtSpan;
+                    let m1z = s1.vz * dtSpan;
+                    const m1Len = Math.hypot(m1x, m1z);
+                    if (m1Len > maxTan) {
+                      const k1 = maxTan / m1Len;
+                      m1x *= k1;
+                      m1z *= k1;
+                    }
+                    // Suppress opposing tangents (prevents backward loops during jitter)
+                    if (m0x * chordX + m0z * chordZ < 0) {
+                      m0x = chordX;
+                      m0z = chordZ;
+                    }
+                    if (m1x * chordX + m1z * chordZ < 0) {
+                      m1x = chordX;
+                      m1z = chordZ;
+                    }
 
-                  const ix = h00 * s0.x + h10 * (s0.vx * dtSpan) + h01 * s1.x + h11 * (s1.vx * dtSpan);
-                  const iz = h00 * s0.z + h10 * (s0.vz * dtSpan) + h01 * s1.z + h11 * (s1.vz * dtSpan);
+                    const t2 = t * t;
+                    const t3 = t2 * t;
+                    const h00 = 2 * t3 - 3 * t2 + 1;
+                    const h10 = t3 - 2 * t2 + t;
+                    const h01 = -2 * t3 + 3 * t2;
+                    const h11 = t3 - t2;
+
+                    ix = h00 * s0.x + h10 * m0x + h01 * s1.x + h11 * m1x;
+                    iz = h00 * s0.z + h10 * m0z + h01 * s1.z + h11 * m1z;
+                  }
                   const iy = THREE.MathUtils.lerp(s0.y, s1.y, t);
 
                   predPos.set(ix, iy, iz);
