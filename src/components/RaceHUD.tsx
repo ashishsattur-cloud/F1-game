@@ -7,6 +7,8 @@ import {
   ChevronLeft,
   ChevronRight,
   CloudRain,
+  FastForward,
+  Film,
   Flag,
   Gamepad2,
   Maximize2,
@@ -16,7 +18,9 @@ import {
   Pause,
   Play,
   Radio,
+  Rewind,
   RotateCcw,
+  ShieldAlert,
   Sun,
   Trophy,
   Volume2,
@@ -59,6 +63,7 @@ interface RaceHUDProps {
   onUnlockAchievements?: (ids: string[]) => void;
   onUpdateAssists: (next: AssistSettings) => void;
   onRaceFinished: (snap: TelemetrySnapshot) => void;
+  onProceedFromQualifying?: (gridPosition: number) => void;
   onRestartRace: () => void;
   onExitToPaddock: () => void;
   onReturnToMultiplayerRoom?: () => void;
@@ -107,12 +112,14 @@ export default function RaceHUD({
   onUnlockAchievements,
   onUpdateAssists,
   onRaceFinished,
+  onProceedFromQualifying,
   onRestartRace,
   onExitToPaddock,
   onReturnToMultiplayerRoom,
 }: RaceHUDProps) {
   const isMultiplayer = config.mode === 'multiplayer_race';
   const isTestDrive = config.mode === 'test_drive';
+  const isQualifying = config.mode === 'qualifying';
   const mountRef = useRef<HTMLDivElement>(null);
   const engineRef = useRef<RaceEngine | null>(null);
   const finishedHandledRef = useRef(false);
@@ -435,13 +442,16 @@ export default function RaceHUD({
         ? 'N'
         : String(telemetry.gear);
 
+  const replayStatus = telemetry?.replayStatus;
+  const replayActive = Boolean(replayStatus?.active);
+
   return (
     <div className="relative w-full h-full overflow-hidden bg-[#0B0D11]">
       {/* Isolated WebGL Viewport Container */}
       <div ref={mountRef} className="w-full h-full" />
 
       {/* Top-Left: Compact Position/Lap/Sectors, Weather, Mandatory Pit & Left-Side F1 Broadcast Timing Tower */}
-      {telemetry && telemetry.podiumCeremonyMode === 'none' && (
+      {telemetry && telemetry.podiumCeremonyMode === 'none' && !replayActive && (
         <div className="pointer-events-none absolute top-3 left-3 z-10 flex flex-col gap-1.5">
           <div className="bg-[#0B0D11]/92 border border-white/12 rounded-md px-3.5 py-2 flex items-center gap-4">
             <div>
@@ -591,178 +601,296 @@ export default function RaceHUD({
                 <div className="flex items-center gap-2">
                   <span className="w-1 h-3 bg-[#E10600] inline-block" />
                   <span className="font-display text-[10px] font-bold uppercase tracking-wider text-white">
-                    {telemetry.racePhase === 'dnf' ? 'Spectate Grid' : 'Race Order'}
+                    {isQualifying
+                      ? 'Qualifying Grid'
+                      : telemetry.racePhase === 'dnf'
+                        ? 'Spectate Grid'
+                        : 'Race Order'}
                   </span>
                   <span className="font-mono text-[9px] text-slate-400 tabular-nums">
                     L{telemetry.lap}/{telemetry.totalLaps}
                   </span>
                 </div>
-                <button
-                  onClick={() => setTowerGapMode((m) => (m === 'interval' ? 'leader' : 'interval'))}
-                  className="px-1.5 py-0.5 rounded-[3px] bg-[#0B0D11] border border-white/15 text-[9px] font-mono font-bold text-cyan-300 hover:border-white/40 cursor-pointer"
-                  title="Toggle Interval vs Gap to Leader"
-                >
-                  {towerGapMode === 'interval' ? 'INT' : 'LDR'}
-                </button>
+                {!isQualifying && (
+                  <button
+                    onClick={() => setTowerGapMode((m) => (m === 'interval' ? 'leader' : 'interval'))}
+                    className="px-1.5 py-0.5 rounded-[3px] bg-[#0B0D11] border border-white/15 text-[9px] font-mono font-bold text-cyan-300 hover:border-white/40 cursor-pointer"
+                    title="Toggle Interval vs Gap to Leader"
+                  >
+                    {towerGapMode === 'interval' ? 'INT' : 'LDR'}
+                  </button>
+                )}
               </div>
-              <div className="divide-y divide-white/[0.04]">
-                {telemetry.standings.map((s, idx) => {
-                  const isFl = telemetry.fastestLapDriverId === s.id;
-                  const gridHuman = isMultiplayer
-                    ? config.multiplayer?.gridOrder.find((g) => g.id === s.id && g.isHuman)
-                    : undefined;
-                  const isRemoteHuman = Boolean(gridHuman && !s.isPlayer);
-                  const peerVoice = isRemoteHuman ? voice.peers[s.id] : undefined;
-                  const isSpeaking =
-                    isMultiplayer &&
-                    (s.isPlayer ? voice.localSpeaking : Boolean(peerVoice?.isSpeaking));
-                  const isSpectated =
-                    telemetry.racePhase === 'dnf' && telemetry.spectateTarget?.id === s.id;
-                  const prevDriver = idx > 0 ? telemetry.standings[idx - 1] : null;
-                  const intervalSec =
-                    idx === 0
-                      ? 0
-                      : prevDriver && !prevDriver.retired
-                        ? Math.max(0.05, s.gapSec - prevDriver.gapSec)
-                        : s.gapSec;
-                  const compSpec = TIRE_COMPOUND_SPECS[s.compound ?? 'medium'];
 
-                  return (
-                    <div
-                      key={s.id}
-                      onClick={
-                        isDnfSpectateUnlocked
-                          ? () => engineRef.current?.setSpectateTarget(s.id)
-                          : undefined
-                      }
-                      className={`flex items-center justify-between px-2 py-[3px] text-[10.5px] font-mono tabular-nums ${
-                        isDnfSpectateUnlocked ? 'cursor-pointer hover:bg-white/[0.06]' : ''
-                      } ${
-                        isSpectated
-                          ? 'bg-cyan-500/28 text-white font-semibold'
-                          : isSpeaking
-                            ? 'bg-emerald-500/24 text-white font-semibold'
-                            : s.isPlayer
-                              ? 'bg-[#E10600]/28 text-white font-semibold'
-                              : s.retired
-                                ? 'text-slate-500 bg-[#0B0D11]/60'
-                                : 'text-slate-200'
-                      }`}
-                    >
-                      <div className="flex items-center gap-1.5 min-w-0">
-                        <span className="w-3.5 text-right text-slate-400 font-bold">{s.position}</span>
-                        <span
-                          className="w-[3px] h-3 shrink-0"
-                          style={{ backgroundColor: s.teamColor }}
-                        />
-                        <span className="font-bold tracking-tight w-7">{s.code}</span>
-                        <span
-                          className="inline-flex items-center justify-center w-3.5 h-3.5 rounded-full border text-[8px] font-black leading-none shrink-0"
-                          style={{ borderColor: compSpec.color, color: compSpec.color }}
-                          title={compSpec.label}
-                        >
-                          {compSpec.short}
-                        </span>
-                        {isRemoteHuman && (
-                          <span className="text-[8px] font-bold text-cyan-300 bg-cyan-950/80 px-1 rounded-[2px]">
-                            FRD
+              {isQualifying && telemetry.qualifyingGrid ? (
+                <div className="divide-y divide-white/[0.04]">
+                  {telemetry.qualifyingGrid.map((q) => {
+                    const poleTime = telemetry.qualifyingGrid?.[0]?.lapTimeSec ?? null;
+                    const delta =
+                      q.lapTimeSec !== null && poleTime !== null && q.position > 1
+                        ? q.lapTimeSec - poleTime
+                        : null;
+                    return (
+                      <div
+                        key={q.id}
+                        className={`flex items-center justify-between px-2 py-[3.5px] text-[10.5px] font-mono tabular-nums ${
+                          q.isPlayer ? 'bg-[#E10600]/28 text-white font-semibold' : 'text-slate-200'
+                        }`}
+                      >
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          <span className="w-3.5 text-right text-slate-400 font-bold">
+                            {q.position}
                           </span>
-                        )}
-                        {isSpeaking && (
-                          <Volume2
-                            className="w-3 h-3 text-emerald-300 shrink-0"
-                            aria-label="Speaking"
+                          <span
+                            className="w-[3px] h-3 shrink-0"
+                            style={{ backgroundColor: q.teamColor }}
                           />
-                        )}
-                        {isRemoteHuman && (
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              e.currentTarget.blur();
-                              voiceMesh.togglePeerMute(s.id);
-                            }}
-                            title={
-                              peerVoice?.locallyMuted
-                                ? `Unmute ${s.name}`
-                                : `Mute ${s.name}`
-                            }
-                            aria-label={
-                              peerVoice?.locallyMuted
-                                ? `Unmute ${s.name}`
-                                : `Mute ${s.name}`
-                            }
-                            className={`p-0.5 rounded transition-colors cursor-pointer shrink-0 ${
-                              peerVoice?.locallyMuted
-                                ? 'text-red-400 hover:text-red-300'
-                                : peerVoice?.isSpeaking
-                                  ? 'text-emerald-300'
-                                  : 'text-slate-400 hover:text-white'
-                            }`}
-                          >
-                            {peerVoice?.locallyMuted ? (
-                              <VolumeX className="w-3 h-3" />
-                            ) : (
-                              <Volume2 className="w-3 h-3 opacity-60 hover:opacity-100" />
-                            )}
-                          </button>
-                        )}
-                        {s.drsActive && !s.retired && (
-                          <span className="text-[8px] font-bold text-emerald-300 bg-emerald-950/90 px-1 rounded-[2px]">
-                            DRS
-                          </span>
-                        )}
-                        {isFl && (
-                          <span className="text-[8px] font-bold text-purple-300 bg-purple-950/90 px-1 rounded-[2px]">
-                            FL
-                          </span>
-                        )}
-                      </div>
-
-                      <div className="flex items-center gap-1.5 shrink-0">
-                        {/* S1 | S2 | S3 color ticks */}
-                        <div className="flex items-center gap-[2px]" title="Sectors 1 · 2 · 3">
-                          {([0, 1, 2] as const).map((secIdx) => {
-                            const st = s.sectors?.[secIdx] ?? 'none';
-                            const cls =
-                              st === 'purple'
-                                ? 'bg-purple-500'
-                                : st === 'green'
-                                  ? 'bg-emerald-500'
-                                  : st === 'yellow'
-                                    ? 'bg-amber-400'
-                                    : 'bg-slate-700/70';
-                            return <span key={secIdx} className={`w-2 h-1.5 rounded-[1px] ${cls}`} />;
-                          })}
+                          <span className="font-bold tracking-tight w-8">{q.code}</span>
+                          {q.isPlayer && (
+                            <span className="text-[8px] font-bold text-amber-300 bg-amber-950/90 px-1 rounded-[2px]">
+                              YOU
+                            </span>
+                          )}
                         </div>
-
-                        <div className="w-11 text-right">
-                          {s.retired ? (
-                            <span className="text-red-400 font-bold">OUT</span>
-                          ) : s.pitting ? (
-                            <span className="text-amber-400 font-bold">PIT</span>
-                          ) : s.position === 1 ? (
-                            <span className="text-emerald-400 font-bold">LDR</span>
+                        <div className="text-right">
+                          {q.lapTimeSec === null ? (
+                            <span className="text-slate-500">NO TIME</span>
+                          ) : q.position === 1 ? (
+                            <span className="text-purple-300 font-bold">
+                              {formatClock(q.lapTimeSec)}
+                            </span>
                           ) : (
                             <span className="text-slate-300">
-                              +{(towerGapMode === 'interval' ? intervalSec : s.gapSec).toFixed(1)}
+                              {delta !== null ? `+${delta.toFixed(3)}` : formatClock(q.lapTimeSec)}
                             </span>
                           )}
                         </div>
                       </div>
-                    </div>
-                  );
-                })}
-              </div>
+                    );
+                  })}
+                </div>
+              ) : (
+                <div className="divide-y divide-white/[0.04]">
+                  {telemetry.standings.map((s, idx) => {
+                    const isFl = telemetry.fastestLapDriverId === s.id;
+                    const gridHuman = isMultiplayer
+                      ? config.multiplayer?.gridOrder.find((g) => g.id === s.id && g.isHuman)
+                      : undefined;
+                    const isRemoteHuman = Boolean(gridHuman && !s.isPlayer);
+                    const peerVoice = isRemoteHuman ? voice.peers[s.id] : undefined;
+                    const isSpeaking =
+                      isMultiplayer &&
+                      (s.isPlayer ? voice.localSpeaking : Boolean(peerVoice?.isSpeaking));
+                    const isSpectated =
+                      telemetry.racePhase === 'dnf' && telemetry.spectateTarget?.id === s.id;
+                    const prevDriver = idx > 0 ? telemetry.standings[idx - 1] : null;
+                    const intervalSec =
+                      idx === 0
+                        ? 0
+                        : prevDriver && !prevDriver.retired
+                          ? Math.max(0.05, s.gapSec - prevDriver.gapSec)
+                          : s.gapSec;
+                    const compSpec = TIRE_COMPOUND_SPECS[s.compound ?? 'medium'];
+
+                    return (
+                      <div
+                        key={s.id}
+                        onClick={
+                          isDnfSpectateUnlocked
+                            ? () => engineRef.current?.setSpectateTarget(s.id)
+                            : undefined
+                        }
+                        className={`flex items-center justify-between px-2 py-[3px] text-[10.5px] font-mono tabular-nums ${
+                          isDnfSpectateUnlocked ? 'cursor-pointer hover:bg-white/[0.06]' : ''
+                        } ${
+                          isSpectated
+                            ? 'bg-cyan-500/28 text-white font-semibold'
+                            : isSpeaking
+                              ? 'bg-emerald-500/24 text-white font-semibold'
+                              : s.isPlayer
+                                ? 'bg-[#E10600]/28 text-white font-semibold'
+                                : s.isRival
+                                  ? 'bg-amber-500/15 text-amber-100'
+                                  : s.retired
+                                    ? 'text-slate-500 bg-[#0B0D11]/60'
+                                    : 'text-slate-200'
+                        }`}
+                      >
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          <span className="w-3.5 text-right text-slate-400 font-bold">{s.position}</span>
+                          <span
+                            className="w-[3px] h-3 shrink-0"
+                            style={{ backgroundColor: s.teamColor }}
+                          />
+                          <span className="font-bold tracking-tight w-7">{s.code}</span>
+                          <span
+                            className="inline-flex items-center justify-center w-3.5 h-3.5 rounded-full border text-[8px] font-black leading-none shrink-0"
+                            style={{ borderColor: compSpec.color, color: compSpec.color }}
+                            title={compSpec.label}
+                          >
+                            {compSpec.short}
+                          </span>
+                          {s.isRival && (
+                            <span className="text-[8px] font-bold text-amber-300 bg-amber-950/90 px-1 rounded-[2px]">
+                              RVL
+                            </span>
+                          )}
+                          {(s.penaltiesSec ?? 0) > 0 && !s.retired && (
+                            <span className="text-[8px] font-bold text-red-300 bg-red-950/90 px-1 rounded-[2px]">
+                              +{s.penaltiesSec}s
+                            </span>
+                          )}
+                          {isRemoteHuman && (
+                            <span className="text-[8px] font-bold text-cyan-300 bg-cyan-950/80 px-1 rounded-[2px]">
+                              FRD
+                            </span>
+                          )}
+                          {isSpeaking && (
+                            <Volume2
+                              className="w-3 h-3 text-emerald-300 shrink-0"
+                              aria-label="Speaking"
+                            />
+                          )}
+                          {isRemoteHuman && (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                e.currentTarget.blur();
+                                voiceMesh.togglePeerMute(s.id);
+                              }}
+                              title={
+                                peerVoice?.locallyMuted
+                                  ? `Unmute ${s.name}`
+                                  : `Mute ${s.name}`
+                              }
+                              aria-label={
+                                peerVoice?.locallyMuted
+                                  ? `Unmute ${s.name}`
+                                  : `Mute ${s.name}`
+                              }
+                              className={`p-0.5 rounded transition-colors cursor-pointer shrink-0 ${
+                                peerVoice?.locallyMuted
+                                  ? 'text-red-400 hover:text-red-300'
+                                  : peerVoice?.isSpeaking
+                                    ? 'text-emerald-300'
+                                    : 'text-slate-400 hover:text-white'
+                              }`}
+                            >
+                              {peerVoice?.locallyMuted ? (
+                                <VolumeX className="w-3 h-3" />
+                              ) : (
+                                <Volume2 className="w-3 h-3 opacity-60 hover:opacity-100" />
+                              )}
+                            </button>
+                          )}
+                          {s.drsActive && !s.retired && (
+                            <span className="text-[8px] font-bold text-emerald-300 bg-emerald-950/90 px-1 rounded-[2px]">
+                              DRS
+                            </span>
+                          )}
+                          {isFl && (
+                            <span className="text-[8px] font-bold text-purple-300 bg-purple-950/90 px-1 rounded-[2px]">
+                              FL
+                            </span>
+                          )}
+                        </div>
+
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          {/* S1 | S2 | S3 color ticks */}
+                          <div className="flex items-center gap-[2px]" title="Sectors 1 · 2 · 3">
+                            {([0, 1, 2] as const).map((secIdx) => {
+                              const st = s.sectors?.[secIdx] ?? 'none';
+                              const cls =
+                                st === 'purple'
+                                  ? 'bg-purple-500'
+                                  : st === 'green'
+                                    ? 'bg-emerald-500'
+                                    : st === 'yellow'
+                                      ? 'bg-amber-400'
+                                      : 'bg-slate-700/70';
+                              return <span key={secIdx} className={`w-2 h-1.5 rounded-[1px] ${cls}`} />;
+                            })}
+                          </div>
+
+                          <div className="w-11 text-right">
+                            {s.retired ? (
+                              <span className="text-red-400 font-bold">OUT</span>
+                            ) : s.pitting ? (
+                              <span className="text-amber-400 font-bold">PIT</span>
+                            ) : s.position === 1 ? (
+                              <span className="text-emerald-400 font-bold">LDR</span>
+                            ) : (
+                              <span className="text-slate-300">
+                                +{(towerGapMode === 'interval' ? intervalSec : s.gapSec).toFixed(1)}
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
             </div>
           )}
+
+          {/* Live Highlight Bookmarks Quick-Jump (Offline races) */}
+          {!isMultiplayer &&
+            !finishSummary &&
+            replayStatus &&
+            replayStatus.highlights.length > 0 && (
+              <div className="pointer-events-auto flex flex-col gap-1 max-w-[278px]">
+                {replayStatus.highlights.slice(0, 2).map((hl) => (
+                  <button
+                    key={hl.id}
+                    type="button"
+                    onClick={() => engineRef.current?.jumpToReplayHighlight(hl.id)}
+                    className="px-2.5 py-1 rounded bg-[#0B0D11]/90 border border-cyan-500/40 hover:border-cyan-300 text-left flex items-center justify-between gap-2 text-[10px] font-mono text-cyan-200 cursor-pointer transition-colors"
+                    title="Watch Instant Replay Highlight (H)"
+                  >
+                    <span className="flex items-center gap-1.5 truncate">
+                      <Film className="w-3 h-3 text-cyan-400 shrink-0" />
+                      <span className="truncate">{hl.label}</span>
+                    </span>
+                    <span className="text-[9px] text-slate-400 shrink-0">REPLAY</span>
+                  </button>
+                ))}
+              </div>
+            )}
         </div>
       )}
 
 
-      {/* Top-Center: Lights-Out Gantry, In-Pit Tire Picker, DRS, Pit Limiter & Warnings */}
-      {telemetry && (
+      {/* Top-Center: FIA Stewards Banner, Lights-Out Gantry, In-Pit Tire Picker, DRS, Pit Limiter & Warnings */}
+      {telemetry && !replayActive && (
         <div className="pointer-events-none absolute top-4 left-1/2 -translate-x-1/2 z-10 flex flex-col items-center gap-2">
+          {telemetry.stewardBanner && (
+            <div
+              className={`rounded-lg px-4 py-2 border shadow-2xl flex items-center gap-3 min-w-[300px] max-w-md ${
+                telemetry.stewardBanner.severity === 'penalty'
+                  ? 'bg-red-950/95 border-red-500/80 text-red-100'
+                  : telemetry.stewardBanner.severity === 'warning'
+                    ? 'bg-amber-950/95 border-amber-400/80 text-amber-100'
+                    : 'bg-emerald-950/95 border-emerald-400/80 text-emerald-100'
+              }`}
+            >
+              <ShieldAlert className="w-4 h-4 shrink-0" />
+              <div className="min-w-0 flex-1">
+                <div className="flex items-center justify-between gap-2 text-[10px] font-mono uppercase tracking-wider font-bold">
+                  <span>FIA Race Control · {telemetry.stewardBanner.title}</span>
+                  {telemetry.stewardBanner.penaltySec > 0 && (
+                    <span className="px-1.5 py-0.5 rounded bg-black/40">
+                      +{telemetry.stewardBanner.penaltySec}s
+                    </span>
+                  )}
+                </div>
+                <div className="text-xs font-medium mt-0.5 truncate">
+                  {telemetry.stewardBanner.detail}
+                </div>
+              </div>
+            </div>
+          )}
           {telemetry.racePhase === 'countdown' && (
             <div className="bg-[#0B0D11]/95 border border-white/15 rounded-xl px-6 py-4 flex flex-col items-center gap-3 shadow-2xl transition-all duration-200">
               <div className="flex items-center gap-3">
@@ -897,8 +1025,8 @@ export default function RaceHUD({
         </div>
       )}
 
-      {/* Top-Right: Camera Mode Switcher, Pit Toggle, Mute & Pause */}
-      {telemetry?.podiumCeremonyMode === 'none' && (
+      {/* Top-Right: Camera Mode Switcher, Replay, Pit Toggle, Mute & Pause */}
+      {telemetry?.podiumCeremonyMode === 'none' && !replayActive && (
         <div className="absolute top-4 right-4 z-10 flex items-center gap-2">
           <div className="bg-[#0B0D11]/88 border border-white/12 rounded-lg p-1 flex items-center gap-1">
             <Camera className="w-3.5 h-3.5 text-slate-400 mx-1.5" />
@@ -916,6 +1044,23 @@ export default function RaceHUD({
               </button>
             ))}
           </div>
+
+          {!isMultiplayer && (
+            <button
+              onClick={() => engineRef.current?.enterReplay()}
+              disabled={!replayStatus || replayStatus.durationSec < 0.5}
+              className={`px-3 py-2 rounded-lg border text-xs font-semibold flex items-center gap-1.5 transition-colors ${
+                replayStatus && replayStatus.durationSec >= 0.5
+                  ? 'bg-[#0B0D11]/88 border-cyan-500/40 text-cyan-200 hover:border-cyan-300 hover:text-white cursor-pointer'
+                  : 'bg-[#0B0D11]/60 border-white/10 text-slate-500 cursor-not-allowed'
+              }`}
+              title="Watch 30s Instant Replay (H)"
+            >
+              <Film className="w-3.5 h-3.5 text-cyan-400" />
+              Replay
+              <span className="font-mono text-[10px] text-slate-400">H</span>
+            </button>
+          )}
 
           <button
             onClick={() => setShowLeaderboard((v) => !v)}
@@ -1190,7 +1335,10 @@ export default function RaceHUD({
       )}
 
       {/* Bottom-Left: Minimap + Live 5-Zone Damage Schematic + Tires */}
-      {telemetry && telemetry.podiumCeremonyMode === 'none' && telemetry.racePhase !== 'dnf' && (
+      {telemetry &&
+        telemetry.podiumCeremonyMode === 'none' &&
+        telemetry.racePhase !== 'dnf' &&
+        !replayActive && (
         <div className="pointer-events-none absolute bottom-4 left-4 z-10 flex items-end gap-3">
           {/* Track Minimap with Pit Lane Loop, Entry Gate & Team Pit Box */}
           <div className="bg-[#0B0D11]/88 border border-white/12 rounded-lg p-2">
@@ -1420,7 +1568,10 @@ export default function RaceHUD({
       )}
 
       {/* Bottom-Right: RPM LED Shift Bar, Gear, Speedometer, ERS & Input Bars */}
-      {telemetry && telemetry.podiumCeremonyMode === 'none' && telemetry.racePhase !== 'dnf' && (
+      {telemetry &&
+        telemetry.podiumCeremonyMode === 'none' &&
+        telemetry.racePhase !== 'dnf' &&
+        !replayActive && (
         <div className="pointer-events-none absolute bottom-4 right-4 z-10 bg-[#0B0D11]/90 border border-white/12 rounded-xl px-5 py-3.5 w-80 space-y-2.5">
           {/* 15-LED Shift Light Bar */}
           <div className="flex items-center gap-1">
@@ -1505,8 +1656,147 @@ export default function RaceHUD({
         </div>
       )}
 
+      {/* 30-Second Instant Replay Broadcast Director Dock */}
+      {replayActive && replayStatus && (
+        <div className="absolute inset-x-0 bottom-5 z-30 flex justify-center px-4">
+          <div className="w-full max-w-4xl bg-[#0B0D11]/94 border border-cyan-500/45 rounded-xl px-5 py-3.5 shadow-2xl space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5">
+                <span className="px-2 py-0.5 rounded bg-[#E10600] text-white font-mono text-[10px] font-bold uppercase tracking-wider">
+                  Instant Replay
+                </span>
+                <span className="font-mono text-xs text-cyan-300 tabular-nums font-semibold">
+                  -{(replayStatus.durationSec - replayStatus.cursorSec).toFixed(1)}s /{' '}
+                  {replayStatus.durationSec.toFixed(1)}s
+                </span>
+                <span className="font-mono text-[11px] text-slate-400 tabular-nums">
+                  (Race {replayStatus.replayRaceTimeSec.toFixed(1)}s)
+                </span>
+              </div>
+
+              {replayStatus.highlights.length > 0 && (
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {replayStatus.highlights.map((hl) => (
+                    <button
+                      key={hl.id}
+                      type="button"
+                      onClick={() => engineRef.current?.jumpToReplayHighlight(hl.id)}
+                      className={`px-2 py-1 rounded border text-[10px] font-mono cursor-pointer transition-colors ${
+                        hl.kind === 'incident'
+                          ? 'bg-red-950/60 border-red-500/45 text-red-200 hover:border-red-400'
+                          : hl.kind === 'fastest'
+                            ? 'bg-purple-950/60 border-purple-400/45 text-purple-200 hover:border-purple-300'
+                            : 'bg-cyan-950/60 border-cyan-400/45 text-cyan-200 hover:border-cyan-300'
+                      }`}
+                    >
+                      {hl.label}
+                    </button>
+                  ))}
+                </div>
+              )}
+
+              <button
+                type="button"
+                onClick={() => engineRef.current?.exitReplay()}
+                className="px-3.5 py-1.5 rounded-md bg-[#E10600] hover:bg-[#c50500] text-white text-xs font-semibold uppercase tracking-wide cursor-pointer whitespace-nowrap"
+              >
+                Exit Replay (H)
+              </button>
+            </div>
+
+            <div className="flex items-center gap-3">
+              <button
+                type="button"
+                onClick={() => engineRef.current?.seekReplay(Math.max(0, replayStatus.cursorSec - 5))}
+                className="p-1.5 rounded bg-[#1B202C] hover:bg-[#252c3b] border border-white/15 text-slate-200 cursor-pointer"
+                title="Rewind 5s"
+              >
+                <Rewind className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => engineRef.current?.setReplayPlaying(!replayStatus.playing)}
+                className="p-1.5 rounded bg-[#E10600] hover:bg-[#c50500] text-white cursor-pointer"
+                title={replayStatus.playing ? 'Pause Replay' : 'Play Replay'}
+              >
+                {replayStatus.playing ? (
+                  <Pause className="w-3.5 h-3.5" />
+                ) : (
+                  <Play className="w-3.5 h-3.5" />
+                )}
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  engineRef.current?.seekReplay(
+                    Math.min(replayStatus.durationSec, replayStatus.cursorSec + 5)
+                  )
+                }
+                className="p-1.5 rounded bg-[#1B202C] hover:bg-[#252c3b] border border-white/15 text-slate-200 cursor-pointer"
+                title="Forward 5s"
+              >
+                <FastForward className="w-3.5 h-3.5" />
+              </button>
+
+              <input
+                type="range"
+                min={0}
+                max={Math.max(0.1, replayStatus.durationSec)}
+                step={0.05}
+                value={replayStatus.cursorSec}
+                onChange={(e) => engineRef.current?.seekReplay(Number(e.target.value))}
+                className="flex-1 accent-cyan-400 cursor-pointer"
+              />
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono">
+              <div className="flex items-center gap-1 bg-[#131720] border border-white/12 rounded p-0.5">
+                {([0.25, 0.5, 1, 2] as const).map((spd) => (
+                  <button
+                    key={spd}
+                    type="button"
+                    onClick={() => engineRef.current?.setReplaySpeed(spd)}
+                    className={`px-2 py-0.5 rounded cursor-pointer transition-colors ${
+                      replayStatus.speed === spd
+                        ? 'bg-cyan-500 text-black font-bold'
+                        : 'text-slate-300 hover:text-white'
+                    }`}
+                  >
+                    {spd}x
+                  </button>
+                ))}
+              </div>
+
+              <div className="flex items-center gap-1 bg-[#131720] border border-white/12 rounded p-0.5">
+                {(
+                  [
+                    { id: 'tv', label: 'TV Cam' },
+                    { id: 'helicopter', label: 'Helicopter' },
+                    { id: 'chase', label: 'Chase' },
+                    { id: 'cockpit', label: 'Cockpit' },
+                  ] as const
+                ).map((cam) => (
+                  <button
+                    key={cam.id}
+                    type="button"
+                    onClick={() => engineRef.current?.setReplayCamMode(cam.id)}
+                    className={`px-2.5 py-0.5 rounded cursor-pointer transition-colors ${
+                      replayStatus.camMode === cam.id
+                        ? 'bg-[#E10600] text-white font-semibold'
+                        : 'text-slate-300 hover:text-white'
+                    }`}
+                  >
+                    {cam.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Pause Overlay */}
-      {paused && !finishSummary && !dnfSummary && (
+      {paused && !finishSummary && !dnfSummary && !replayActive && (
         <div className="absolute inset-0 z-30 bg-[#0B0D11]/85 flex items-center justify-center p-6">
           <div className="w-full max-w-md bg-[#131720] border border-white/15 rounded-xl p-6 space-y-4">
             <h2 className="font-display text-2xl font-bold text-white">
@@ -1560,6 +1850,20 @@ export default function RaceHUD({
                 ))}
               </div>
             </div>
+
+            {!isMultiplayer && replayStatus && replayStatus.durationSec >= 0.5 && (
+              <button
+                onClick={() => {
+                  setPaused(false);
+                  engineRef.current?.setPaused(false);
+                  engineRef.current?.enterReplay();
+                }}
+                className="w-full py-2 px-3 bg-[#1B202C] hover:bg-[#252c3b] border border-cyan-500/45 text-cyan-200 text-xs font-semibold uppercase rounded-md cursor-pointer flex items-center justify-center gap-2"
+              >
+                <Film className="w-3.5 h-3.5" />
+                Watch 30s Instant Replay
+              </button>
+            )}
 
             <div className="flex items-center gap-3 pt-2">
               <button
@@ -1892,7 +2196,9 @@ export default function RaceHUD({
                     )}
                     {isDnfModal
                       ? `DNF — ${modalSummary.dnfReason ?? 'Retired'}`
-                      : `Finished P${modalSummary.position}`}
+                      : isQualifying
+                        ? `Qualified P${modalSummary.position}`
+                        : `Finished P${modalSummary.position}`}
                   </h2>
                   {isMultiplayer && modalSummary.waitingForFinishers && (
                     <div className="text-xs text-cyan-300 font-mono mt-1">
@@ -1904,82 +2210,176 @@ export default function RaceHUD({
                   <div className="text-emerald-400 font-semibold">
                     Best Lap: {formatClock(modalSummary.bestLapTime)}
                   </div>
-                  {modalSummary.fastestLapDriverCode && (
+                  {modalSummary.fastestLapDriverCode && !isQualifying && (
                     <div className="text-cyan-300">
                       Fastest Lap: {modalSummary.fastestLapDriverCode} ({formatClock(modalSummary.fastestLapTime)})
                     </div>
                   )}
                   <div className="text-slate-400">
                     Penalties: +{modalSummary.penaltiesSec}s
-                    {modalSummary.pitPenaltySec > 0 ? ` (incl. +${modalSummary.pitPenaltySec}s No Pit)` : ''}
+                    {modalSummary.pitPenaltySec > 0 ? ` (No Pit +${modalSummary.pitPenaltySec}s)` : ''}
+                    {(modalSummary.stewardPenaltySec ?? 0) > 0
+                      ? ` (Stewards +${modalSummary.stewardPenaltySec}s)`
+                      : ''}
                   </div>
                 </div>
               </div>
 
-              <div className="max-h-72 overflow-y-auto rounded-lg border border-white/10 bg-[#0B0D11]/70">
-                <table className="w-full text-xs">
-                  <thead className="bg-[#1B202C] text-slate-400">
-                    <tr>
-                      <th className="py-2 px-3 text-left">Pos</th>
-                      <th className="py-2 px-3 text-left">Driver</th>
-                      <th className="py-2 px-3 text-right">Pits</th>
-                      <th className="py-2 px-3 text-right">Gap</th>
-                      <th className="py-2 px-3 text-right">Best Lap</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-white/5">
-                    {modalSummary.standings.map((s) => {
-                      const hasFl = modalSummary.fastestLapDriverId === s.id;
-                      const isFriend =
-                        isMultiplayer &&
-                        !s.isPlayer &&
-                        config.multiplayer?.gridOrder.some((g) => g.id === s.id && g.isHuman);
-                      return (
-                        <tr
-                          key={s.id}
-                          className={s.isPlayer ? 'bg-[#E10600]/20 text-white font-semibold' : 'text-slate-300'}
-                        >
-                          <td className="py-2 px-3 font-mono tabular-nums">{s.position}</td>
-                          <td className="py-2 px-3 flex items-center gap-2">
-                            <span
-                              className="inline-block w-2.5 h-2.5 rounded-sm"
-                              style={{ backgroundColor: s.teamColor }}
-                            />
-                            <span className="font-mono text-[11px] text-slate-400">{s.code}</span>
-                            <span>{s.name}</span>
-                            {isFriend && (
-                              <span className="text-[10px] font-mono text-cyan-300">FRIEND</span>
-                            )}
-                            {s.retired && (
-                              <span className="text-[10px] font-mono text-red-400 font-semibold">
-                                (DNF)
+              {isQualifying && modalSummary.qualifyingGrid ? (
+                <div className="max-h-72 overflow-y-auto rounded-lg border border-white/10 bg-[#0B0D11]/70">
+                  <table className="w-full text-xs">
+                    <thead className="bg-[#1B202C] text-slate-400">
+                      <tr>
+                        <th className="py-2 px-3 text-left">Grid</th>
+                        <th className="py-2 px-3 text-left">Driver</th>
+                        <th className="py-2 px-3 text-left">Constructor</th>
+                        <th className="py-2 px-3 text-right">Quali Lap</th>
+                        <th className="py-2 px-3 text-right">Gap</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-white/5">
+                      {modalSummary.qualifyingGrid.map((q) => {
+                        const pole = modalSummary.qualifyingGrid?.[0]?.lapTimeSec ?? null;
+                        const gap =
+                          q.lapTimeSec !== null && pole !== null && q.position > 1
+                            ? q.lapTimeSec - pole
+                            : null;
+                        return (
+                          <tr
+                            key={q.id}
+                            className={
+                              q.isPlayer ? 'bg-[#E10600]/20 text-white font-semibold' : 'text-slate-300'
+                            }
+                          >
+                            <td className="py-2 px-3 font-mono tabular-nums">P{q.position}</td>
+                            <td className="py-2 px-3">
+                              <span className="font-mono text-[11px] text-slate-400 mr-1.5">
+                                {q.code}
                               </span>
-                            )}
-                          </td>
-                          <td className="py-2 px-3 text-right font-mono tabular-nums text-slate-300">
-                            {s.pitStops}
-                          </td>
-                          <td className="py-2 px-3 text-right font-mono tabular-nums">
-                            {s.retired ? (
-                              <span className="text-red-400 font-bold">DNF</span>
-                            ) : s.position === 1 ? (
-                              'LEADER'
-                            ) : (
-                              `+${s.gapSec.toFixed(2)}s`
-                            )}
-                          </td>
-                          <td className="py-2 px-3 text-right font-mono tabular-nums">
-                            {hasFl && (
-                              <span className="text-cyan-300 font-semibold mr-1.5">+1 FL</span>
-                            )}
-                            {formatClock(s.bestLap)}
-                          </td>
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
-              </div>
+                              {q.name}
+                            </td>
+                            <td className="py-2 px-3 flex items-center gap-2">
+                              <span
+                                className="inline-block w-2.5 h-2.5 rounded-sm"
+                                style={{ backgroundColor: q.teamColor }}
+                              />
+                              {q.teamName}
+                            </td>
+                            <td className="py-2 px-3 text-right font-mono tabular-nums">
+                              {formatClock(q.lapTimeSec)}
+                            </td>
+                            <td className="py-2 px-3 text-right font-mono tabular-nums">
+                              {q.position === 1 ? (
+                                <span className="text-purple-300 font-bold">POLE</span>
+                              ) : gap !== null ? (
+                                `+${gap.toFixed(3)}s`
+                              ) : (
+                                '--'
+                              )}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              ) : (
+                <div className="max-h-72 overflow-y-auto rounded-lg border border-white/10 bg-[#0B0D11]/70">
+                  <table className="w-full text-xs">
+                    <thead className="bg-[#1B202C] text-slate-400">
+                      <tr>
+                        <th className="py-2 px-3 text-left">Pos</th>
+                        <th className="py-2 px-3 text-left">Driver</th>
+                        <th className="py-2 px-3 text-right">Pits</th>
+                        <th className="py-2 px-3 text-right">Gap</th>
+                        <th className="py-2 px-3 text-right">Best Lap</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-white/5">
+                      {modalSummary.standings.map((s) => {
+                        const hasFl = modalSummary.fastestLapDriverId === s.id;
+                        const isFriend =
+                          isMultiplayer &&
+                          !s.isPlayer &&
+                          config.multiplayer?.gridOrder.some((g) => g.id === s.id && g.isHuman);
+                        return (
+                          <tr
+                            key={s.id}
+                            className={s.isPlayer ? 'bg-[#E10600]/20 text-white font-semibold' : 'text-slate-300'}
+                          >
+                            <td className="py-2 px-3 font-mono tabular-nums">{s.position}</td>
+                            <td className="py-2 px-3 flex items-center gap-2">
+                              <span
+                                className="inline-block w-2.5 h-2.5 rounded-sm"
+                                style={{ backgroundColor: s.teamColor }}
+                              />
+                              <span className="font-mono text-[11px] text-slate-400">{s.code}</span>
+                              <span>{s.name}</span>
+                              {s.isRival && (
+                                <span className="text-[9.5px] font-mono text-amber-300 font-bold">
+                                  RIVAL
+                                </span>
+                              )}
+                              {(s.penaltiesSec ?? 0) > 0 && (
+                                <span className="text-[9.5px] font-mono text-red-300">
+                                  +{s.penaltiesSec}s
+                                </span>
+                              )}
+                              {isFriend && (
+                                <span className="text-[10px] font-mono text-cyan-300">FRIEND</span>
+                              )}
+                              {s.retired && (
+                                <span className="text-[10px] font-mono text-red-400 font-semibold">
+                                  (DNF)
+                                </span>
+                              )}
+                            </td>
+                            <td className="py-2 px-3 text-right font-mono tabular-nums text-slate-300">
+                              {s.pitStops}
+                            </td>
+                            <td className="py-2 px-3 text-right font-mono tabular-nums">
+                              {s.retired ? (
+                                <span className="text-red-400 font-bold">DNF</span>
+                              ) : s.position === 1 ? (
+                                'LEADER'
+                              ) : (
+                                `+${s.gapSec.toFixed(2)}s`
+                              )}
+                            </td>
+                            <td className="py-2 px-3 text-right font-mono tabular-nums">
+                              {hasFl && (
+                                <span className="text-cyan-300 font-semibold mr-1.5">+1 FL</span>
+                              )}
+                              {formatClock(s.bestLap)}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+
+              {modalSummary.incidentLog && modalSummary.incidentLog.length > 0 && (
+                <div className="rounded-lg border border-white/10 bg-[#0B0D11]/70 px-3 py-2 space-y-1 max-h-24 overflow-y-auto">
+                  <div className="text-[10px] font-mono uppercase tracking-wider text-amber-300 font-semibold">
+                    FIA Stewards Incident Log
+                  </div>
+                  {modalSummary.incidentLog.map((inc, idx) => (
+                    <div
+                      key={`${inc.lap}-${idx}`}
+                      className="text-[11px] font-mono text-slate-300 flex items-center justify-between gap-2"
+                    >
+                      <span className="truncate">
+                        L{inc.lap}: {inc.text}
+                      </span>
+                      {inc.penaltySec > 0 && (
+                        <span className="text-red-400 font-bold shrink-0">+{inc.penaltySec}s</span>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
 
               <div className="flex flex-wrap items-center justify-end gap-2.5 pt-1">
                 <button
@@ -2006,6 +2406,15 @@ export default function RaceHUD({
                     Restart Race
                   </button>
                 )}
+                {isQualifying && onProceedFromQualifying && (
+                  <button
+                    onClick={() => onProceedFromQualifying(modalSummary.position)}
+                    className="px-5 py-2.5 bg-[#E10600] hover:bg-[#c50500] text-white text-xs font-semibold uppercase tracking-wide rounded-md cursor-pointer flex items-center gap-1.5 whitespace-nowrap"
+                  >
+                    <Flag className="w-3.5 h-3.5" />
+                    Start Grand Prix (P{modalSummary.position})
+                  </button>
+                )}
                 {isMultiplayer && onReturnToMultiplayerRoom && (
                   <button
                     onClick={() => {
@@ -2020,7 +2429,11 @@ export default function RaceHUD({
                 {!isMultiplayer && (
                   <button
                     onClick={isDnfModal ? handleDnfExitToPaddock : onExitToPaddock}
-                    className="px-5 py-2.5 bg-[#E10600] hover:bg-[#c50500] text-white text-xs font-semibold uppercase tracking-wide rounded-md cursor-pointer whitespace-nowrap"
+                    className={`px-5 py-2.5 text-white text-xs font-semibold uppercase tracking-wide rounded-md cursor-pointer whitespace-nowrap ${
+                      isQualifying && onProceedFromQualifying
+                        ? 'bg-[#1B202C] hover:bg-[#252c3b] border border-white/15'
+                        : 'bg-[#E10600] hover:bg-[#c50500]'
+                    }`}
                   >
                     {isTestDrive ? 'Team Admin Garage' : 'Return to Paddock'}
                   </button>

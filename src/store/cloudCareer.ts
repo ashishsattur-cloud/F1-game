@@ -3,13 +3,18 @@ import {
   collection,
   deleteDoc,
   doc,
+  documentId,
   getDoc,
   getDocs,
   limit,
   onSnapshot,
+  orderBy,
   query,
+  QueryConstraint,
+  QueryDocumentSnapshot,
   serverTimestamp,
   setDoc,
+  startAfter,
   updateDoc,
   where,
   writeBatch,
@@ -17,14 +22,21 @@ import {
 import { db, handleFirestoreError, OperationType } from '../firebase';
 import {
   AssistSettings,
+  CareerRaceRecord,
   CareerState,
   CircuitId,
   CloudAccountMeta,
   DriverStandingEntry,
   PublicDriverProfile,
 } from '../types/game';
-import { FriendSnapshot, FriendshipDoc, RoomInviteDoc } from '../types/multiplayer';
-import { CIRCUIT_ORDER, TEAMS } from '../data/teamsAndCircuits';
+import {
+  CircuitLeaderboardEntry,
+  FriendSnapshot,
+  FriendshipDoc,
+  MultiplayerStandingEntry,
+  RoomInviteDoc,
+} from '../types/multiplayer';
+import { CIRCUIT_ORDER, CIRCUITS, TEAMS } from '../data/teamsAndCircuits';
 import { sanitizeTeamAdminConfig } from '../data/teamAdminPresets';
 import {
   buildInitialStandings,
@@ -33,13 +45,15 @@ import {
   DEFAULT_ASSISTS,
   DEFAULT_GAMEPAD_MAPPING,
   sanitizeAchievements,
+  sanitizeCareerTotals,
+  sanitizeContract,
   sanitizeDriverCode,
   sanitizeDriverNumber,
+  sanitizeRival,
 } from './careerStore';
 
 export function generateFriendCode(uid: string): string {
   const alnum = uid.replace(/[^a-zA-Z0-9]/g, '').toUpperCase();
-  // Deterministic 6-char code from UID so it stays consistent across re-hydrations
   let hash = 0;
   for (let i = 0; i < uid.length; i++) {
     hash = (hash * 31 + uid.charCodeAt(i)) >>> 0;
@@ -145,7 +159,7 @@ function hydrateCareerDoc(
       ? parsed.constructorStandings.slice(0, 5)
       : computeConstructorStandings(migratedStandings);
 
-  const migratedHistory = (parsed.raceHistory ?? []).slice(0, 24).map((r) => ({
+  const migratedHistory = (parsed.raceHistory ?? []).slice(0, 8).map((r) => ({
     ...r,
     fastestLapBonus: r.fastestLapBonus ?? false,
   }));
@@ -155,15 +169,20 @@ function hydrateCareerDoc(
       ? migratedStandings
       : buildInitialStandings(cleanName, cleanCode, parsed.teamId || 'emerald_aston');
 
+  const teamId = TEAMS.some((t) => t.id === parsed.teamId)
+    ? (parsed.teamId as string)
+    : 'emerald_aston';
+  const reputation = Math.max(0, Math.min(100, Number(parsed.reputation ?? 25)));
+
   return {
     driverName: cleanName,
     driverCode: cleanCode,
     driverNumber: cleanNumber,
-    teamId: TEAMS.some((t) => t.id === parsed.teamId) ? (parsed.teamId as string) : 'emerald_aston',
+    teamId,
     season: Math.max(1, Math.round(parsed.season ?? 1)),
     roundIndex: Math.max(0, Math.round(parsed.roundIndex ?? 0) % CIRCUIT_ORDER.length),
     credits: Math.max(0, Number(parsed.credits ?? 4200)),
-    reputation: Math.max(0, Math.min(100, Number(parsed.reputation ?? 25))),
+    reputation,
     rnd: {
       aero: Math.max(1, Math.min(5, Math.round(parsed.rnd?.aero ?? 1))),
       powertrain: Math.max(1, Math.min(5, Math.round(parsed.rnd?.powertrain ?? 1))),
@@ -177,6 +196,10 @@ function hydrateCareerDoc(
     lastSeasonSummary: parsed.lastSeasonSummary ?? null,
     achievements: sanitizeAchievements(parsed.achievements),
     teamAdminConfig: sanitizeTeamAdminConfig(parsed.teamAdminConfig),
+    contract: sanitizeContract(parsed.contract, teamId, reputation),
+    rival: sanitizeRival(parsed.rival, teamId, fallbackStandings),
+    seasonHistory: Array.isArray(parsed.seasonHistory) ? parsed.seasonHistory.slice(0, 6) : [],
+    careerTotals: sanitizeCareerTotals(parsed.careerTotals, parsed),
   };
 }
 
@@ -221,11 +244,24 @@ function buildCareerSaveDocPayload(
     },
     driverStandings: (career.driverStandings ?? []).slice(0, 10),
     constructorStandings: (career.constructorStandings ?? []).slice(0, 5),
-    raceHistory: (career.raceHistory ?? []).slice(0, 11),
+    // Keep inline history compact (latest 8) — full history lives in /users/{uid}/raceHistory subcollection
+    raceHistory: (career.raceHistory ?? []).slice(0, 8),
     bestLapsByCircuit: compactBestLaps(career.bestLapsByCircuit),
     lastSeasonSummary: career.lastSeasonSummary ?? null,
     achievements: sanitizeAchievements(career.achievements),
     teamAdminConfig: sanitizeTeamAdminConfig(career.teamAdminConfig),
+    contract: sanitizeContract(
+      career.contract,
+      clampString(career.teamId, 40, 'emerald_aston'),
+      Number(career.reputation) || 25
+    ),
+    rival: sanitizeRival(
+      career.rival,
+      clampString(career.teamId, 40, 'emerald_aston'),
+      career.driverStandings
+    ),
+    seasonHistory: (career.seasonHistory ?? []).slice(0, 6),
+    careerTotals: sanitizeCareerTotals(career.careerTotals, career),
     assists: sanitizeAssists(assists),
     updatedAt: serverTimestamp(),
   };
@@ -238,10 +274,12 @@ function buildDriverProfileDocPayload(
   onlineStatus: 'idle' | 'in_paddock' | 'in_race'
 ) {
   const playerRow = career.driverStandings.find((d) => d.isPlayer);
+  const totals = sanitizeCareerTotals(career.careerTotals, career);
   const wins = Math.max(
     0,
     Math.round(
       Math.max(
+        totals.wins,
         playerRow?.wins ?? 0,
         career.raceHistory.filter((r) => r.finishPosition === 1).length
       )
@@ -251,6 +289,7 @@ function buildDriverProfileDocPayload(
     0,
     Math.round(
       Math.max(
+        totals.podiums,
         playerRow?.podiums ?? 0,
         career.raceHistory.filter((r) => r.finishPosition <= 3).length
       )
@@ -274,14 +313,26 @@ function buildDriverProfileDocPayload(
     friendCode,
     teamId: clampString(career.teamId, 40, 'emerald_aston'),
     season: Math.max(1, Math.min(999, Math.round(career.season || 1))),
-    careerPoints: Math.max(0, Math.round(playerRow?.points ?? 0)),
+    careerPoints: Math.max(0, Math.round(Math.max(totals.points, playerRow?.points ?? 0))),
     wins,
     podiums,
     fastestLaps,
-    racesCompleted: Math.max(0, Math.round(career.raceHistory.length)),
+    racesCompleted: Math.max(0, Math.round(Math.max(totals.races, career.raceHistory.length))),
     bestLapsByCircuit: compactBestLaps(career.bestLapsByCircuit),
     isPublicProfile: true,
     onlineStatus,
+    updatedAt: serverTimestamp(),
+  };
+}
+
+function buildFriendCodeCardPayload(uid: string, friendCode: string, career: CareerState) {
+  return {
+    uid,
+    friendCode,
+    driverName: clampString(career.driverName, 32, 'Alex Mercer'),
+    driverCode: sanitizeDriverCode(career.driverCode),
+    driverNumber: Math.max(1, Math.min(99, Math.round(career.driverNumber || 27))),
+    teamId: clampString(career.teamId, 40, 'emerald_aston'),
     updatedAt: serverTimestamp(),
   };
 }
@@ -299,38 +350,36 @@ export async function hydrateUserAccountAndCareer(
   const careerPath = `users/${uid}/saveData/career`;
   const profilePath = `driverProfiles/${uid}`;
 
-  let userSnap;
-  try {
-    userSnap = await getDoc(doc(db, 'users', uid));
-  } catch (err) {
-    handleFirestoreError(err, OperationType.GET, userPath);
-  }
-
-  let careerSnap;
-  try {
-    careerSnap = await getDoc(doc(db, 'users', uid, 'saveData', 'career'));
-  } catch (err) {
-    handleFirestoreError(err, OperationType.GET, careerPath);
-  }
-
-  let profileSnap;
-  try {
-    profileSnap = await getDoc(doc(db, 'driverProfiles', uid));
-  } catch (err) {
-    handleFirestoreError(err, OperationType.GET, profilePath);
-  }
+  // Parallelized single-roundtrip hydration
+  const [userSnap, careerSnap, profileSnap] = await Promise.all([
+    getDoc(doc(db, 'users', uid)).catch((err) =>
+      handleFirestoreError(err, OperationType.GET, userPath)
+    ),
+    getDoc(doc(db, 'users', uid, 'saveData', 'career')).catch((err) =>
+      handleFirestoreError(err, OperationType.GET, careerPath)
+    ),
+    getDoc(doc(db, 'driverProfiles', uid)).catch((err) =>
+      handleFirestoreError(err, OperationType.GET, profilePath)
+    ),
+  ]);
 
   const defaultDisplay = clampString(
     preferredDriverName || user.displayName || user.email?.split('@')[0] || 'Alex Mercer',
     60,
     'Alex Mercer'
   );
-  const cleanEmail = clampString(user.email || 'driver@apexgrid.local', 254, 'driver@apexgrid.local');
+  const cleanEmail = clampString(
+    user.email || 'driver@apexgrid.local',
+    254,
+    'driver@apexgrid.local'
+  );
   const providerId = user.providerData?.[0]?.providerId ?? 'password';
 
   if (userSnap.exists() && careerSnap.exists()) {
     const uData = userSnap.data();
-    const cData = careerSnap.data() as Partial<CareerState> & { assists?: Partial<AssistSettings> };
+    const cData = careerSnap.data() as Partial<CareerState> & {
+      assists?: Partial<AssistSettings>;
+    };
     const friendCode =
       typeof uData.friendCode === 'string' && /^APEX-[A-Z0-9]{4,8}$/.test(uData.friendCode)
         ? uData.friendCode
@@ -338,7 +387,6 @@ export async function hydrateUserAccountAndCareer(
     const hydratedCareer = hydrateCareerDoc(cData, defaultDisplay);
     const hydratedAssists = sanitizeAssists(cData.assists);
 
-    // Ensure multiplayer public profile & friend code map exist
     if (!profileSnap.exists()) {
       try {
         const batch = writeBatch(db);
@@ -347,8 +395,7 @@ export async function hydrateUserAccountAndCareer(
           buildDriverProfileDocPayload(uid, friendCode, hydratedCareer, 'in_paddock')
         );
         batch.set(doc(db, 'friendCodes', friendCode), {
-          uid,
-          friendCode,
+          ...buildFriendCodeCardPayload(uid, friendCode, hydratedCareer),
           createdAt: serverTimestamp(),
         });
         await batch.commit();
@@ -370,7 +417,6 @@ export async function hydrateUserAccountAndCareer(
     };
   }
 
-  // First-time cloud initialization for this user account
   const friendCode =
     userSnap.exists() && typeof userSnap.data().friendCode === 'string'
       ? userSnap.data().friendCode
@@ -407,8 +453,7 @@ export async function hydrateUserAccountAndCareer(
         buildDriverProfileDocPayload(uid, friendCode, freshCareer, 'in_paddock')
       );
       batch.set(doc(db, 'friendCodes', friendCode), {
-        uid,
-        friendCode,
+        ...buildFriendCodeCardPayload(uid, friendCode, freshCareer),
         createdAt: serverTimestamp(),
       });
     }
@@ -430,9 +475,13 @@ export async function hydrateUserAccountAndCareer(
   };
 }
 
-const lastPresenceMap = new Map<string, { status: 'idle' | 'in_paddock' | 'in_race'; atMs: number }>();
+const lastPresenceMap = new Map<
+  string,
+  { status: 'idle' | 'in_paddock' | 'in_race'; atMs: number }
+>();
 const lastPublicDigestMap = new Map<string, string>();
 const lastCareerDigestMap = new Map<string, string>();
+const lastFriendCardDigestMap = new Map<string, string>();
 
 export async function updateDriverPresence(
   uid: string,
@@ -457,7 +506,6 @@ export async function updateDriverPresence(
       updatedAt: serverTimestamp(),
     });
   } catch (err) {
-    // Presence updates on unload/background can fail transiently; don't crash app
     console.warn('Presence update skipped:', err);
   }
 }
@@ -467,7 +515,11 @@ export async function syncCareerToCloud(
   friendCode: string,
   career: CareerState,
   assists: AssistSettings,
-  onlineStatus: 'idle' | 'in_paddock' | 'in_race' = 'in_paddock'
+  onlineStatus: 'idle' | 'in_paddock' | 'in_race' = 'in_paddock',
+  options?: {
+    newRaceRecord?: CareerRaceRecord;
+    leaderboardBest?: { circuitId: CircuitId; bestLapSec: number };
+  }
 ): Promise<void> {
   const careerRef = doc(db, 'users', uid, 'saveData', 'career');
   const profileRef = doc(db, 'driverProfiles', uid);
@@ -481,38 +533,119 @@ export async function syncCareerToCloud(
   const nextDigest = JSON.stringify(digestFields);
   const prevDigest = lastPublicDigestMap.get(uid);
 
+  const cardPayload = buildFriendCodeCardPayload(uid, friendCode, career);
+  const { updatedAt: _omitFc, ...cardDigestFields } = cardPayload;
+  const nextCardDigest = JSON.stringify(cardDigestFields);
+  const prevCardDigest = lastFriendCardDigestMap.get(uid);
+
   const careerChanged = prevCareerDigest !== nextCareerDigest;
   const profileChanged = prevDigest !== nextDigest;
-  if (!careerChanged && !profileChanged) {
+  const cardChanged = prevCardDigest !== nextCardDigest;
+  const hasRaceRecord = Boolean(options?.newRaceRecord);
+  const hasLeaderboardBest = Boolean(options?.leaderboardBest);
+
+  if (!careerChanged && !profileChanged && !cardChanged && !hasRaceRecord && !hasLeaderboardBest) {
     return;
   }
 
   try {
-    if (careerChanged && !profileChanged) {
-      await setDoc(careerRef, careerPayload);
-      lastCareerDigestMap.set(uid, nextCareerDigest);
-    } else if (!careerChanged && profileChanged) {
-      await setDoc(profileRef, profilePayload);
-      lastPublicDigestMap.set(uid, nextDigest);
-      lastPresenceMap.set(uid, { status: onlineStatus, atMs: Date.now() });
-    } else {
-      const batch = writeBatch(db);
+    const batch = writeBatch(db);
+
+    if (careerChanged) {
       batch.set(careerRef, careerPayload);
+    }
+    if (profileChanged) {
       batch.set(profileRef, profilePayload);
+    }
+    if (options?.newRaceRecord) {
+      const rec = options.newRaceRecord;
+      const recordedAtMs = Date.now();
+      const recordId = `s${rec.season}_r${String(rec.round).padStart(2, '0')}_${recordedAtMs.toString(36)}`;
+      batch.set(doc(db, 'users', uid, 'raceHistory', recordId), {
+        recordId,
+        uid,
+        season: rec.season,
+        round: rec.round,
+        circuitId: rec.circuitId,
+        circuitName: clampString(rec.circuitName || CIRCUITS[rec.circuitId]?.name || rec.circuitId, 64, rec.circuitId),
+        finishPosition: Math.max(1, Math.min(20, Math.round(rec.finishPosition))),
+        gridStart: Math.max(1, Math.min(20, Math.round(rec.gridStart ?? 10))),
+        fastestLapSec:
+          typeof rec.fastestLapSec === 'number' && Number.isFinite(rec.fastestLapSec)
+            ? Number(rec.fastestLapSec.toFixed(3))
+            : null,
+        fastestLapBonus: Boolean(rec.fastestLapBonus),
+        creditsEarned: Math.max(0, Math.round(rec.creditsEarned)),
+        pointsEarned: Math.max(0, Math.round(rec.pointsEarned)),
+        weather: rec.weather,
+        beatRival: Boolean(rec.beatRival),
+        recordedAtMs,
+        createdAt: serverTimestamp(),
+      });
+    }
+    if (options?.leaderboardBest) {
+      const { circuitId, bestLapSec } = options.leaderboardBest;
+      if (Number.isFinite(bestLapSec) && bestLapSec >= 20 && bestLapSec <= 3600) {
+        const entryId = `${circuitId}_${uid}`;
+        batch.set(doc(db, 'circuitLeaderboards', entryId), {
+          entryId,
+          circuitId,
+          uid,
+          driverName: clampString(career.driverName, 32, 'Alex Mercer'),
+          driverCode: sanitizeDriverCode(career.driverCode),
+          driverNumber: Math.max(1, Math.min(99, Math.round(career.driverNumber || 27))),
+          teamId: clampString(career.teamId, 40, 'emerald_aston'),
+          bestLapSec: Number(bestLapSec.toFixed(3)),
+          updatedAtMs: Date.now(),
+          updatedAt: serverTimestamp(),
+        });
+      }
+    }
+
+    if (careerChanged || profileChanged || hasRaceRecord || hasLeaderboardBest) {
       await batch.commit();
-      lastCareerDigestMap.set(uid, nextCareerDigest);
+    }
+
+    if (cardChanged) {
+      const fcRef = doc(db, 'friendCodes', friendCode);
+      try {
+        await updateDoc(fcRef, cardPayload);
+      } catch {
+        await setDoc(fcRef, { ...cardPayload, createdAt: serverTimestamp() }).catch(() => {});
+      }
+    }
+
+    if (careerChanged) lastCareerDigestMap.set(uid, nextCareerDigest);
+    if (profileChanged) {
       lastPublicDigestMap.set(uid, nextDigest);
       lastPresenceMap.set(uid, { status: onlineStatus, atMs: Date.now() });
     }
+    if (cardChanged) lastFriendCardDigestMap.set(uid, nextCardDigest);
   } catch (err) {
     handleFirestoreError(err, OperationType.UPDATE, `users/${uid}/saveData/career`);
   }
 }
 
+export interface FriendLookupProfile {
+  uid: string;
+  friendCode: string;
+  driverName: string;
+  driverCode: string;
+  driverNumber: number;
+  teamId: string;
+  statsVisible: boolean;
+  season?: number;
+  careerPoints?: number;
+  wins?: number;
+  podiums?: number;
+  racesCompleted?: number;
+}
+
 export async function lookupDriverByFriendCode(
-  rawCode: string
+  rawCode: string,
+  options?: { isAcceptedFriendOrSelf?: boolean }
 ): Promise<
-  | { status: 'found'; profile: PublicDriverProfile }
+  | { status: 'found'; profile: FriendLookupProfile }
   | { status: 'not_found' }
 > {
   const normalized = normalizeFriendCodeInput(rawCode);
@@ -531,25 +664,64 @@ export async function lookupDriverByFriendCode(
     return { status: 'not_found' };
   }
 
-  const targetUid = codeSnap.data().uid;
-  if (typeof targetUid !== 'string' || !targetUid) {
+  const codeData = codeSnap.data() as Record<string, unknown>;
+  const targetUid = typeof codeData.uid === 'string' ? codeData.uid : '';
+  if (!targetUid) {
     return { status: 'not_found' };
   }
 
-  let profileSnap;
-  try {
-    profileSnap = await getDoc(doc(db, 'driverProfiles', targetUid));
-  } catch (err) {
-    handleFirestoreError(err, OperationType.GET, `driverProfiles/${targetUid}`);
-  }
-
-  if (!profileSnap.exists()) {
-    return { status: 'not_found' };
+  // Only read full driverProfiles document when caller already knows target is self/accepted friend
+  if (options?.isAcceptedFriendOrSelf) {
+    try {
+      const profileSnap = await getDoc(doc(db, 'driverProfiles', targetUid));
+      if (profileSnap.exists()) {
+        const full = hydratePublicProfile(profileSnap.data() as Record<string, unknown>);
+        return {
+          status: 'found',
+          profile: {
+            uid: full.uid,
+            friendCode: full.friendCode,
+            driverName: full.driverName,
+            driverCode: full.driverCode,
+            driverNumber: full.driverNumber,
+            teamId: full.teamId,
+            statsVisible: true,
+            season: full.season,
+            careerPoints: full.careerPoints,
+            wins: full.wins,
+            podiums: full.podiums,
+            racesCompleted: full.racesCompleted,
+          },
+        };
+      }
+    } catch {
+      // Fall through to safe invite card below
+    }
   }
 
   return {
     status: 'found',
-    profile: hydratePublicProfile(profileSnap.data() as Record<string, unknown>),
+    profile: {
+      uid: targetUid,
+      friendCode: normalized,
+      driverName:
+        typeof codeData.driverName === 'string' && codeData.driverName.trim()
+          ? codeData.driverName
+          : 'Apex Driver',
+      driverCode:
+        typeof codeData.driverCode === 'string' && codeData.driverCode.trim()
+          ? codeData.driverCode
+          : 'DRV',
+      driverNumber:
+        typeof codeData.driverNumber === 'number' && Number.isFinite(codeData.driverNumber)
+          ? codeData.driverNumber
+          : 27,
+      teamId:
+        typeof codeData.teamId === 'string' && codeData.teamId.trim()
+          ? codeData.teamId
+          : 'emerald_aston',
+      statsVisible: false,
+    },
   };
 }
 
@@ -573,7 +745,11 @@ export async function sendRoomInviteToUid(params: {
     return { ok: false, message: 'Cannot invite your own account.' };
   }
 
-  const cleanRoomCode = params.roomCode.trim().toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 6);
+  const cleanRoomCode = params.roomCode
+    .trim()
+    .toUpperCase()
+    .replace(/[^A-Z0-9]/g, '')
+    .slice(0, 6);
   if (cleanRoomCode.length !== 6) {
     return { ok: false, message: 'Invalid Room Code.' };
   }
@@ -639,44 +815,15 @@ export async function sendRoomInviteToFriendCode(params: {
   });
 }
 
-export async function pruneStaleInvites(uid: string): Promise<void> {
-  if (!uid) return;
-  try {
-    const snap = await getDocs(
-      query(
-        collection(db, 'driverProfiles', uid, 'invites'),
-        where('toUid', '==', uid),
-        limit(25)
-      )
-    );
-    if (snap.empty) return;
-    const now = Date.now();
-    const batch = writeBatch(db);
-    let count = 0;
-    snap.forEach((docSnap) => {
-      const d = docSnap.data() as RoomInviteDoc & { createdAt?: { toMillis?: () => number } };
-      const createdMs = typeof d.createdAt?.toMillis === 'function' ? d.createdAt.toMillis() : now;
-      if (d.status !== 'pending' || now - createdMs > INVITE_TTL_MS) {
-        batch.delete(docSnap.ref);
-        count++;
-      }
-    });
-    if (count > 0) {
-      await batch.commit();
-    }
-  } catch {
-    // Non-critical housekeeping
-  }
-}
-
 export function subscribeToPendingInvites(
   uid: string,
   onInvites: (invites: RoomInviteDoc[]) => void
 ): () => void {
-  void pruneStaleInvites(uid);
   const q = query(
     collection(db, 'driverProfiles', uid, 'invites'),
     where('toUid', '==', uid),
+    where('status', '==', 'pending'),
+    orderBy('createdAt', 'desc'),
     limit(10)
   );
   return onSnapshot(
@@ -690,7 +837,6 @@ export function subscribeToPendingInvites(
         if (d.status === 'pending' && now - createdMs <= INVITE_TTL_MS) {
           list.push(d);
         } else {
-          // Delete resolved or expired invites immediately to keep collection lean
           void deleteDoc(docSnap.ref).catch(() => {});
         }
       });
@@ -793,8 +939,10 @@ export async function sendFriendRequest(
 
   const cleanMe = sanitizeFriendSnapshot(mySnap);
   const cleanTarget = sanitizeFriendSnapshot(targetSnap);
-  const [u0, u1] = cleanMe.uid < cleanTarget.uid ? [cleanMe.uid, cleanTarget.uid] : [cleanTarget.uid, cleanMe.uid];
-  const [s0, s1] = cleanMe.uid < cleanTarget.uid ? [cleanMe, cleanTarget] : [cleanTarget, cleanMe];
+  const [u0, u1] =
+    cleanMe.uid < cleanTarget.uid ? [cleanMe.uid, cleanTarget.uid] : [cleanTarget.uid, cleanMe.uid];
+  const [s0, s1] =
+    cleanMe.uid < cleanTarget.uid ? [cleanMe, cleanTarget] : [cleanTarget, cleanMe];
 
   try {
     await setDoc(docRef, {
@@ -849,6 +997,7 @@ export function subscribeToFriendships(
   const q = query(
     collection(db, 'friendships'),
     where('memberUids', 'array-contains', uid),
+    orderBy('updatedAt', 'desc'),
     limit(50)
   );
   return onSnapshot(
@@ -870,10 +1019,13 @@ export function subscribeToFriendships(
 }
 
 export async function fetchFriendDriverProfiles(
-  uids: string[]
+  acceptedFriendUids: string[]
 ): Promise<Record<string, PublicDriverProfile>> {
-  const uniqueUids = Array.from(new Set(uids.filter(Boolean))).slice(0, 25);
+  const uniqueUids = Array.from(new Set(acceptedFriendUids.filter(Boolean))).slice(0, 30);
   const result: Record<string, PublicDriverProfile> = {};
+  if (uniqueUids.length === 0) return result;
+
+  // Individual document get() enforces owner + accepted-friend security rule cleanly per friend
   await Promise.all(
     uniqueUids.map(async (uid) => {
       try {
@@ -887,4 +1039,249 @@ export async function fetchFriendDriverProfiles(
     })
   );
   return result;
+}
+
+export async function migrateLegacyRaceHistoryIfNeeded(
+  uid: string,
+  legacyHistory: CareerRaceRecord[]
+): Promise<void> {
+  if (!uid || !Array.isArray(legacyHistory) || legacyHistory.length === 0) return;
+  try {
+    const batch = writeBatch(db);
+    const baseMs = Date.now();
+    legacyHistory.slice(0, 24).forEach((rec, idx) => {
+      const recordId = `s${rec.season}_r${String(rec.round).padStart(2, '0')}_m${idx}`;
+      batch.set(doc(db, 'users', uid, 'raceHistory', recordId), {
+        recordId,
+        uid,
+        season: rec.season,
+        round: rec.round,
+        circuitId: rec.circuitId,
+        circuitName: clampString(
+          rec.circuitName || CIRCUITS[rec.circuitId]?.name || rec.circuitId,
+          64,
+          rec.circuitId
+        ),
+        finishPosition: Math.max(1, Math.min(20, Math.round(rec.finishPosition))),
+        gridStart: Math.max(1, Math.min(20, Math.round(rec.gridStart ?? 10))),
+        fastestLapSec:
+          typeof rec.fastestLapSec === 'number' && Number.isFinite(rec.fastestLapSec)
+            ? Number(rec.fastestLapSec.toFixed(3))
+            : null,
+        fastestLapBonus: Boolean(rec.fastestLapBonus),
+        creditsEarned: Math.max(0, Math.round(rec.creditsEarned)),
+        pointsEarned: Math.max(0, Math.round(rec.pointsEarned)),
+        weather: rec.weather,
+        beatRival: Boolean(rec.beatRival),
+        recordedAtMs: baseMs - idx * 1000,
+        createdAt: serverTimestamp(),
+      });
+    });
+    await batch.commit();
+  } catch (err) {
+    console.warn('Legacy raceHistory migration skipped:', err);
+  }
+}
+
+export async function fetchRaceHistoryPage(
+  uid: string,
+  pageSize = 8,
+  cursorDoc?: QueryDocumentSnapshot | null
+): Promise<{
+  items: CareerRaceRecord[];
+  lastDoc: QueryDocumentSnapshot | null;
+  hasMore: boolean;
+}> {
+  const path = `users/${uid}/raceHistory`;
+  try {
+    const constraints: QueryConstraint[] = [
+      orderBy('recordedAtMs', 'desc'),
+      orderBy(documentId(), 'desc'),
+    ];
+    if (cursorDoc) {
+      constraints.push(startAfter(cursorDoc));
+    }
+    constraints.push(limit(pageSize + 1));
+
+    const snap = await getDocs(query(collection(db, 'users', uid, 'raceHistory'), ...constraints));
+    const docs = snap.docs;
+    const hasMore = docs.length > pageSize;
+    const pageDocs = hasMore ? docs.slice(0, pageSize) : docs;
+
+    const items: CareerRaceRecord[] = pageDocs.map((d) => {
+      const data = d.data() as Record<string, unknown>;
+      return {
+        season: Number(data.season ?? 1),
+        round: Number(data.round ?? 1),
+        circuitId: data.circuitId as CircuitId,
+        circuitName: String(data.circuitName ?? data.circuitId ?? ''),
+        finishPosition: Number(data.finishPosition ?? 1),
+        fastestLapSec: typeof data.fastestLapSec === 'number' ? data.fastestLapSec : null,
+        fastestLapBonus: Boolean(data.fastestLapBonus),
+        creditsEarned: Number(data.creditsEarned ?? 0),
+        pointsEarned: Number(data.pointsEarned ?? 0),
+        weather: (data.weather as CareerRaceRecord['weather']) ?? 'clear',
+        gridStart: typeof data.gridStart === 'number' ? data.gridStart : undefined,
+        beatRival: typeof data.beatRival === 'boolean' ? data.beatRival : undefined,
+      };
+    });
+
+    return {
+      items,
+      lastDoc: pageDocs.length > 0 ? pageDocs[pageDocs.length - 1] : null,
+      hasMore,
+    };
+  } catch (err) {
+    handleFirestoreError(err, OperationType.LIST, path);
+  }
+}
+
+export async function recordCircuitPersonalBest(params: {
+  uid: string;
+  driverName: string;
+  driverCode: string;
+  driverNumber: number;
+  teamId: string;
+  circuitId: CircuitId;
+  bestLapSec: number;
+}): Promise<void> {
+  if (!params.uid || !Number.isFinite(params.bestLapSec)) return;
+  if (params.bestLapSec < 20 || params.bestLapSec > 3600) return;
+
+  const entryId = `${params.circuitId}_${params.uid}`;
+  const path = `circuitLeaderboards/${entryId}`;
+  try {
+    await setDoc(doc(db, 'circuitLeaderboards', entryId), {
+      entryId,
+      circuitId: params.circuitId,
+      uid: params.uid,
+      driverName: clampString(params.driverName, 32, 'Alex Mercer'),
+      driverCode: sanitizeDriverCode(params.driverCode),
+      driverNumber: Math.max(1, Math.min(99, Math.round(params.driverNumber || 27))),
+      teamId: clampString(params.teamId, 40, 'emerald_aston'),
+      bestLapSec: Number(params.bestLapSec.toFixed(3)),
+      updatedAtMs: Date.now(),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (err) {
+    console.warn(`Circuit leaderboard write skipped (${path}):`, err);
+  }
+}
+
+export async function fetchCircuitLeaderboard(
+  circuitId: CircuitId,
+  pageSize = 10,
+  cursorDoc?: QueryDocumentSnapshot | null
+): Promise<{
+  entries: CircuitLeaderboardEntry[];
+  lastDoc: QueryDocumentSnapshot | null;
+  hasMore: boolean;
+}> {
+  const path = `circuitLeaderboards`;
+  try {
+    const constraints: QueryConstraint[] = [
+      where('circuitId', '==', circuitId),
+      orderBy('bestLapSec', 'asc'),
+      orderBy(documentId(), 'asc'),
+    ];
+    if (cursorDoc) {
+      constraints.push(startAfter(cursorDoc));
+    }
+    constraints.push(limit(pageSize + 1));
+
+    const snap = await getDocs(query(collection(db, 'circuitLeaderboards'), ...constraints));
+    const docs = snap.docs;
+    const hasMore = docs.length > pageSize;
+    const pageDocs = hasMore ? docs.slice(0, pageSize) : docs;
+
+    const entries: CircuitLeaderboardEntry[] = pageDocs.map((d) => {
+      const data = d.data() as Record<string, unknown>;
+      return {
+        entryId: String(data.entryId ?? d.id),
+        circuitId: (data.circuitId as CircuitId) ?? circuitId,
+        uid: String(data.uid ?? ''),
+        driverName: String(data.driverName ?? 'Driver'),
+        driverCode: String(data.driverCode ?? 'DRV'),
+        driverNumber: Number(data.driverNumber ?? 27),
+        teamId: String(data.teamId ?? 'emerald_aston'),
+        bestLapSec: Number(data.bestLapSec ?? 0),
+        updatedAtMs: typeof data.updatedAtMs === 'number' ? data.updatedAtMs : undefined,
+      };
+    });
+
+    return {
+      entries,
+      lastDoc: pageDocs.length > 0 ? pageDocs[pageDocs.length - 1] : null,
+      hasMore,
+    };
+  } catch (err) {
+    console.warn(`Leaderboard fetch warning (${path}):`, err);
+    return { entries: [], lastDoc: null, hasMore: false };
+  }
+}
+
+export async function saveFinalMultiplayerResult(params: {
+  roomCode: string;
+  hostUid: string;
+  circuitId: CircuitId;
+  laps: number;
+  participantUids: string[];
+  fastestLapDriverId: string | null;
+  fastestLapDriverCode: string | null;
+  fastestLapTime: number | null;
+  standings: MultiplayerStandingEntry[];
+}): Promise<void> {
+  if (!params.hostUid || !params.roomCode) return;
+  const cleanRoomCode = params.roomCode
+    .trim()
+    .toUpperCase()
+    .replace(/[^A-Z0-9]/g, '')
+    .slice(0, 6);
+  if (cleanRoomCode.length !== 6) return;
+
+  const participantUids = Array.from(
+    new Set([params.hostUid, ...params.participantUids].filter(Boolean))
+  ).slice(0, 10);
+
+  const resultId = `${cleanRoomCode}_${Date.now().toString(36)}`;
+  const path = `multiplayerResults/${resultId}`;
+  try {
+    await setDoc(doc(db, 'multiplayerResults', resultId), {
+      resultId,
+      roomCode: cleanRoomCode,
+      hostUid: params.hostUid,
+      circuitId: params.circuitId,
+      laps: Math.max(1, Math.min(10, Math.round(params.laps))),
+      participantUids,
+      fastestLapDriverId: params.fastestLapDriverId ?? null,
+      fastestLapDriverCode: params.fastestLapDriverCode ?? null,
+      fastestLapTime:
+        typeof params.fastestLapTime === 'number' && Number.isFinite(params.fastestLapTime)
+          ? Number(params.fastestLapTime.toFixed(3))
+          : null,
+      standings: params.standings.slice(0, 10).map((s) => ({
+        id: String(s.id ?? ''),
+        name: clampString(s.name ?? 'Driver', 32, 'Driver'),
+        code: sanitizeDriverCode(s.code ?? 'DRV'),
+        teamColor: String(s.teamColor ?? '#38BDF8').slice(0, 16),
+        position: Math.max(1, Math.min(20, Math.round(s.position ?? 1))),
+        lap: Math.max(1, Math.min(99, Math.round(s.lap ?? 1))),
+        progress: Number((s.progress ?? 0).toFixed(3)),
+        gapSec: Number((s.gapSec ?? 0).toFixed(3)),
+        bestLap: typeof s.bestLap === 'number' ? Number(s.bestLap.toFixed(3)) : null,
+        isHuman: Boolean(s.isHuman),
+        uid: s.uid ?? null,
+        pitting: Boolean(s.pitting),
+        pitStops: Math.max(0, Math.round(s.pitStops ?? 0)),
+        retired: Boolean(s.retired),
+        dnfReason: s.dnfReason ? String(s.dnfReason).slice(0, 64) : null,
+        finished: Boolean(s.finished),
+        finishTime: typeof s.finishTime === 'number' ? Number(s.finishTime.toFixed(3)) : null,
+      })),
+      finishedAtMs: Date.now(),
+      createdAt: serverTimestamp(),
+    });
+  } catch (err) {
+    console.warn(`Multiplayer final result archive skipped (${path}):`, err);
+  }
 }

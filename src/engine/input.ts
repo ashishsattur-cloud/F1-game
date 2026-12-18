@@ -14,6 +14,7 @@ export interface PolledInputState {
   pauseToggle: boolean;
   radioTrigger: boolean;
   leaderboardToggle: boolean;
+  replayToggle: boolean;
   selectTireCompound: TireCompound | null;
   cycleTireOffset: -1 | 0 | 1;
   gamepadConnected: boolean;
@@ -186,6 +187,7 @@ export class InputManager {
     let pauseToggle = this.justPressedKey(['Escape']);
     let radioTrigger = this.justPressedKey(['KeyR']);
     let leaderboardToggle = this.justPressedKey(['KeyX']);
+    const replayToggle = this.justPressedKey(['KeyH']);
 
     let selectTireCompound: TireCompound | null = null;
     if (this.justPressedKey(['Digit1'])) selectTireCompound = 'soft';
@@ -284,6 +286,7 @@ export class InputManager {
       pauseToggle,
       radioTrigger,
       leaderboardToggle,
+      replayToggle,
       selectTireCompound,
       cycleTireOffset,
       gamepadConnected,

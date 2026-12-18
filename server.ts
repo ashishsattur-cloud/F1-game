@@ -1,14 +1,12 @@
 import express from 'express';
-import http from 'http';
+import cors from 'cors';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { WebSocketServer, type WebSocket } from 'ws';
+import { Server, WebSocketTransport } from 'colyseus';
 import { getApp, getApps, initializeApp } from 'firebase-admin/app';
 import { getAuth } from 'firebase-admin/auth';
-import { MultiplayerRoomManager } from './server/roomManager.ts';
-import type { MultiplayerClientMessage } from './src/types/multiplayer.ts';
-import { TEAMS } from './src/data/teamsAndCircuits.ts';
+import { ApexRaceRoom, resolveRoomIdByCode } from './server/apexRaceRoom.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -28,187 +26,126 @@ const adminAuth = getAuth(adminApp);
 
 const PORT = Number(process.env.PORT || 3000);
 const isProduction = process.env.NODE_ENV === 'production';
+const multiplayerOnly = process.env.MULTIPLAYER_ONLY === 'true';
+
+const allowedOrigins = (process.env.CORS_ORIGIN || '')
+  .split(',')
+  .map((o) => o.trim())
+  .filter(Boolean);
 
 async function startServer() {
-  const app = express();
-  app.set('trust proxy', 1);
-  app.use(express.json({ limit: '64kb' }));
-
-  app.get('/api/health', (_req, res) => {
-    res.json({ ok: true });
-  });
-
-  app.get('/api/voice-ice', async (req, res) => {
-    const authHeader = req.headers.authorization;
-    if (!authHeader || !authHeader.startsWith('Bearer ')) {
-      res.status(401).json({ error: 'Authentication required.' });
-      return;
-    }
-    const idToken = authHeader.slice(7).trim();
-    if (!idToken) {
-      res.status(401).json({ error: 'Authentication required.' });
-      return;
-    }
-    try {
-      await adminAuth.verifyIdToken(idToken);
-    } catch {
-      res.status(401).json({ error: 'Invalid session token.' });
-      return;
-    }
-
-    const iceServers: Array<{
-      urls: string | string[];
-      username?: string;
-      credential?: string;
-    }> = [
-      {
-        urls: [
-          'stun:stun.l.google.com:19302',
-          'stun:stun1.l.google.com:19302',
-          'stun:stun.cloudflare.com:3478',
-        ],
-      },
-    ];
-
-    const turnUrlsRaw = (process.env.VOICE_TURN_URLS || '').trim();
-    const turnUser = (process.env.VOICE_TURN_USERNAME || '').trim();
-    const turnCred = (process.env.VOICE_TURN_CREDENTIAL || '').trim();
-    if (turnUrlsRaw) {
-      const urls = turnUrlsRaw
-        .split(',')
-        .map((u) => u.trim())
-        .filter(Boolean);
-      if (urls.length > 0) {
-        iceServers.push({
-          urls,
-          ...(turnUser ? { username: turnUser } : {}),
-          ...(turnCred ? { credential: turnCred } : {}),
-        });
-      }
-    }
-
-    res.json({ iceServers });
-  });
-
-  if (!isProduction) {
-    const { createServer: createViteServer } = await import('vite');
-    const vite = await createViteServer({
-      server: { middlewareMode: true },
-      appType: 'spa',
-    });
-    app.use(vite.middlewares);
-  } else {
-    const distDir = path.join(__dirname, 'dist');
-    app.use(express.static(distDir));
-    app.get('*', (_req, res) => {
-      res.sendFile(path.join(distDir, 'index.html'));
-    });
-  }
-
-  const server = http.createServer(app);
-  const wss = new WebSocketServer({
-    server,
-    path: '/ws',
+  const transport = new WebSocketTransport({
     maxPayload: 64 * 1024,
+    pingInterval: 3000,
+    pingMaxRetries: 3,
   });
 
-  const roomManager = new MultiplayerRoomManager();
+  const gameServer = new Server({
+    transport,
+    greet: false,
+    express: async (app) => {
+      app.set('trust proxy', 1);
+      app.use(
+        cors({
+          origin: allowedOrigins.length > 0 ? allowedOrigins : true,
+          credentials: true,
+        })
+      );
+      app.use(express.json({ limit: '64kb' }));
 
-  wss.on('connection', (ws: WebSocket) => {
-    let authenticated = false;
+      app.get('/api/health', (_req, res) => {
+        res.json({ ok: true, engine: 'colyseus' });
+      });
 
-    const authTimeout = setTimeout(() => {
-      if (!authenticated && ws.readyState === 1) {
-        ws.send(JSON.stringify({ type: 'auth:error', message: 'Authentication timeout.' }));
-        ws.close(4001, 'Auth timeout');
-      }
-    }, 10000);
+      app.get('/api/rooms/resolve/:code', (req, res) => {
+        const roomId = resolveRoomIdByCode(req.params.code || '');
+        if (!roomId) {
+          res.status(404).json({ error: 'Room not found or already closed.' });
+          return;
+        }
+        res.json({ roomId, roomCode: roomId });
+      });
 
-    ws.on('message', async (rawData) => {
-      let msg: MultiplayerClientMessage;
-      try {
-        msg = JSON.parse(String(rawData)) as MultiplayerClientMessage;
-      } catch {
-        return;
-      }
-      if (!msg || typeof msg !== 'object' || typeof msg.type !== 'string') return;
-
-      if (!authenticated) {
-        if (msg.type !== 'auth' || typeof msg.token !== 'string') {
-          ws.send(JSON.stringify({ type: 'auth:error', message: 'Sign in required.' }));
+      app.get('/api/voice-ice', async (req, res) => {
+        const authHeader = req.headers.authorization;
+        if (!authHeader || !authHeader.startsWith('Bearer ')) {
+          res.status(401).json({ error: 'Authentication required.' });
+          return;
+        }
+        const idToken = authHeader.slice(7).trim();
+        if (!idToken) {
+          res.status(401).json({ error: 'Authentication required.' });
           return;
         }
         try {
-          const decoded = await adminAuth.verifyIdToken(msg.token);
-          authenticated = true;
-          clearTimeout(authTimeout);
-
-          const rawProfile = msg.profile ?? ({} as Record<string, unknown>);
-          const driverName =
-            typeof rawProfile.driverName === 'string' && rawProfile.driverName.trim()
-              ? rawProfile.driverName.trim().slice(0, 32)
-              : 'Driver';
-          const driverCode =
-            typeof rawProfile.driverCode === 'string'
-              ? rawProfile.driverCode.replace(/[^a-zA-Z0-9]/g, '').toUpperCase().slice(0, 3) || 'DRV'
-              : 'DRV';
-          const driverNumber =
-            typeof rawProfile.driverNumber === 'number' && Number.isFinite(rawProfile.driverNumber)
-              ? Math.max(1, Math.min(99, Math.round(rawProfile.driverNumber)))
-              : 27;
-          const friendCode =
-            typeof rawProfile.friendCode === 'string' &&
-            /^APEX-[A-Z0-9]{4,8}$/.test(rawProfile.friendCode)
-              ? rawProfile.friendCode
-              : 'APEX-000000';
-          const teamId =
-            typeof rawProfile.teamId === 'string' && TEAMS.some((t) => t.id === rawProfile.teamId)
-              ? rawProfile.teamId
-              : TEAMS[0].id;
-
-          roomManager.registerClient({
-            ws,
-            uid: decoded.uid,
-            driverName,
-            driverCode,
-            driverNumber,
-            friendCode,
-            teamId,
-            roomCode: null,
-          });
-          ws.send(JSON.stringify({ type: 'auth:ok', uid: decoded.uid }));
+          await adminAuth.verifyIdToken(idToken);
         } catch {
-          ws.send(
-            JSON.stringify({
-              type: 'auth:error',
-              message: 'Invalid or expired Firebase session token.',
-            })
-          );
-          ws.close(4003, 'Unauthorized');
+          res.status(401).json({ error: 'Invalid session token.' });
+          return;
         }
-        return;
+
+        const iceServers: Array<{
+          urls: string | string[];
+          username?: string;
+          credential?: string;
+        }> = [
+          {
+            urls: [
+              'stun:stun.l.google.com:19302',
+              'stun:stun1.l.google.com:19302',
+              'stun:stun.cloudflare.com:3478',
+            ],
+          },
+        ];
+
+        const turnUrlsRaw = (process.env.VOICE_TURN_URLS || '').trim();
+        const turnUser = (process.env.VOICE_TURN_USERNAME || '').trim();
+        const turnCred = (process.env.VOICE_TURN_CREDENTIAL || '').trim();
+        if (turnUrlsRaw) {
+          const urls = turnUrlsRaw
+            .split(',')
+            .map((u) => u.trim())
+            .filter(Boolean);
+          if (urls.length > 0) {
+            iceServers.push({
+              urls,
+              ...(turnUser ? { username: turnUser } : {}),
+              ...(turnCred ? { credential: turnCred } : {}),
+            });
+          }
+        }
+
+        res.json({ iceServers });
+      });
+
+      if (!multiplayerOnly) {
+        if (!isProduction) {
+          const { createServer: createViteServer } = await import('vite');
+          const vite = await createViteServer({
+            server: { middlewareMode: true },
+            appType: 'spa',
+          });
+          app.use(vite.middlewares);
+        } else {
+          const distDir = path.join(__dirname, 'dist');
+          if (fs.existsSync(distDir)) {
+            app.use(express.static(distDir));
+            app.get('*', (_req, res) => {
+              res.sendFile(path.join(distDir, 'index.html'));
+            });
+          }
+        }
       }
-
-      roomManager.handleMessage(ws, msg);
-    });
-
-    ws.on('close', () => {
-      clearTimeout(authTimeout);
-      roomManager.handleDisconnect(ws);
-    });
-
-    ws.on('error', () => {
-      clearTimeout(authTimeout);
-      roomManager.handleDisconnect(ws);
-    });
+    },
   });
 
-  server.listen(PORT, '0.0.0.0', () => {
-    console.log(`Apex Grid GP server listening on http://0.0.0.0:${PORT}`);
-  });
+  gameServer.define('apex_race', ApexRaceRoom);
+
+  await gameServer.listen(PORT, '0.0.0.0');
+  console.log(`Apex Grid GP Colyseus server listening on http://0.0.0.0:${PORT}`);
 }
 
 startServer().catch((err) => {
-  console.error('Failed to start Apex Grid GP server:', err);
+  console.error('Failed to start Apex Grid GP Colyseus server:', err);
   process.exit(1);
 });

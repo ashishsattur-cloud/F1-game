@@ -1,5 +1,5 @@
 import type { MultiplayerRoomState, VoiceSignalPayload } from '../types/multiplayer';
-import { multiplayerClient } from './multiplayerClient';
+import { getMultiplayerServerHttpUrl, multiplayerClient } from './multiplayerClient';
 
 export interface VoicePeerView {
   uid: string;
@@ -80,7 +80,6 @@ class VoiceMeshService {
   private vadTimer: number | null = null;
   private initialized = false;
   private currentRoom: MultiplayerRoomState | null = null;
-  private autoPromptedMic = false;
   private audioHostEl: HTMLDivElement | null = null;
 
   private ensureAudioHost(): HTMLDivElement | null {
@@ -262,6 +261,22 @@ class VoiceMeshService {
     if (this.localAudioTrack) {
       this.localAudioTrack.enabled = true;
       this.localMicActive = true;
+      await this.ensureIceServers();
+      const myUid = multiplayerClient.getUid();
+      if (myUid && this.currentRoom && this.currentRoom.roomCode === this.roomCode) {
+        for (const p of this.currentRoom.players) {
+          if (p.uid !== myUid && p.connected) {
+            if (!this.peers.has(p.uid)) {
+              this.createPeer(myUid, p.uid);
+            } else {
+              const existing = this.peers.get(p.uid);
+              if (existing?.sender) {
+                void existing.sender.replaceTrack(this.localAudioTrack).catch(() => {});
+              }
+            }
+          }
+        }
+      }
       this.broadcastMicState(true);
     }
     this.emitSnapshot();
@@ -315,7 +330,7 @@ class VoiceMeshService {
       try {
         const token = await multiplayerClient.getAuthToken();
         if (!token) return;
-        const resp = await fetch('/api/voice-ice', {
+        const resp = await fetch(`${getMultiplayerServerHttpUrl()}/api/voice-ice`, {
           headers: { Authorization: `Bearer ${token}` },
         });
         if (resp.ok) {
@@ -348,7 +363,6 @@ class VoiceMeshService {
       this.teardownAll();
       this.roomCode = room.roomCode;
       this.startVadLoop();
-      void this.promptMicPermissionIfNeeded();
     }
 
     const activeRemoteUids = new Set(
@@ -362,66 +376,37 @@ class VoiceMeshService {
       }
     }
 
-    // Create connections for newly joined room players
-    void this.ensureIceServers().then(() => {
-      if (!this.currentRoom || this.currentRoom.roomCode !== room.roomCode) return;
-      const latestUid = multiplayerClient.getUid();
-      if (!latestUid) return;
+    // On-demand voice signaling: ONLY establish WebRTC peers if our mic is ON
+    // or a remote teammate is already known to be transmitting voice.
+    const needsOnDemandPeers = room.players.some(
+      (p) =>
+        p.uid !== myUid &&
+        p.connected &&
+        !this.peers.has(p.uid) &&
+        (this.localMicActive || this.remoteMicKnown.get(p.uid) === true)
+    );
 
-      for (const p of this.currentRoom.players) {
-        if (p.uid !== latestUid && p.connected && !this.peers.has(p.uid)) {
-          this.createPeer(latestUid, p.uid);
+    if (needsOnDemandPeers) {
+      void this.ensureIceServers().then(() => {
+        if (!this.currentRoom || this.currentRoom.roomCode !== room.roomCode) return;
+        const latestUid = multiplayerClient.getUid();
+        if (!latestUid) return;
+
+        for (const p of this.currentRoom.players) {
+          if (
+            p.uid !== latestUid &&
+            p.connected &&
+            !this.peers.has(p.uid) &&
+            (this.localMicActive || this.remoteMicKnown.get(p.uid) === true)
+          ) {
+            this.createPeer(latestUid, p.uid);
+          }
         }
-      }
-      this.emitSnapshot();
-    });
+        this.emitSnapshot();
+      });
+    }
 
     this.emitSnapshot();
-  }
-
-  private async promptMicPermissionIfNeeded(): Promise<void> {
-    if (
-      this.autoPromptedMic ||
-      this.localAudioTrack ||
-      this.localMicPending ||
-      !this.roomCode
-    ) {
-      return;
-    }
-    if (
-      typeof navigator === 'undefined' ||
-      !navigator.mediaDevices ||
-      !navigator.mediaDevices.getUserMedia
-    ) {
-      return;
-    }
-
-    this.autoPromptedMic = true;
-
-    try {
-      if (navigator.permissions && typeof navigator.permissions.query === 'function') {
-        const status = await navigator.permissions.query({
-          name: 'microphone' as PermissionName,
-        });
-        if (status.state !== 'prompt') {
-          return;
-        }
-      }
-
-      const probeStream = await navigator.mediaDevices.getUserMedia({
-        audio: {
-          echoCancellation: true,
-          noiseSuppression: true,
-          autoGainControl: true,
-        },
-        video: false,
-      });
-      // Release hardware immediately until user presses the Mic button to talk
-      probeStream.getTracks().forEach((t) => t.stop());
-    } catch {
-      // Do not surface an intrusive error on silent room-entry pre-prompt;
-      // clicking the Mic button explicitly invokes getUserMedia and shows guidance if denied.
-    }
   }
 
   private createPeer(myUid: string, peerUid: string) {
@@ -576,6 +561,14 @@ class VoiceMeshService {
           existing.isSpeaking = false;
         }
         this.emitSnapshot();
+      } else if (payload.micActive) {
+        const myUid = multiplayerClient.getUid();
+        const inRoom = this.currentRoom?.players.some((p) => p.uid === fromUid && p.connected);
+        if (myUid && inRoom) {
+          await this.ensureIceServers();
+          this.createPeer(myUid, fromUid);
+          this.emitSnapshot();
+        }
       }
       return;
     }

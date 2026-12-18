@@ -20,12 +20,23 @@ service cloud.firestore {
       return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
     }
 
+    function isValidLeaderboardEntryId(id) {
+      return id is string && id.size() >= 3 && id.size() <= 180 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
     function isValidPairId(pairId) {
       return pairId is string && pairId.size() >= 3 && pairId.size() <= 258 && pairId.matches('^[a-zA-Z0-9_\\-]+$');
     }
 
-    function isValidRoomCode(code) {
-      return code is string && code.size() == 6 && code.matches('^[A-Z0-9]{6}$');
+    function friendshipPairId(uidA, uidB) {
+      return uidA < uidB ? (uidA + '__' + uidB) : (uidB + '__' + uidA);
+    }
+
+    function isAcceptedFriend(targetUid) {
+      return isSignedIn()
+        && targetUid != request.auth.uid
+        && exists(/databases/$(database)/documents/friendships/$(friendshipPairId(request.auth.uid, targetUid)))
+        && get(/databases/$(database)/documents/friendships/$(friendshipPairId(request.auth.uid, targetUid))).data.status == 'accepted';
     }
 
     function incoming() {
@@ -65,7 +76,8 @@ service cloud.firestore {
           'season', 'roundIndex', 'credits', 'reputation', 'rnd',
           'driverStandings', 'constructorStandings', 'raceHistory',
           'bestLapsByCircuit', 'lastSeasonSummary', 'achievements',
-          'teamAdminConfig', 'assists', 'updatedAt'
+          'teamAdminConfig', 'contract', 'rival', 'seasonHistory',
+          'careerTotals', 'assists', 'updatedAt'
         ])
         && data.uid is string
         && data.uid == request.auth.uid
@@ -85,7 +97,7 @@ service cloud.firestore {
         && (data.driverStandings.size() == 0 || data.driverStandings[0] is map)
         && data.constructorStandings is list && data.constructorStandings.size() <= 5
         && (data.constructorStandings.size() == 0 || data.constructorStandings[0] is map)
-        && data.raceHistory is list && data.raceHistory.size() <= 24
+        && data.raceHistory is list && data.raceHistory.size() <= 12
         && (data.raceHistory.size() == 0 || data.raceHistory[0] is map)
         && data.bestLapsByCircuit is map
         && (!('lastSeasonSummary' in data) || data.lastSeasonSummary == null || data.lastSeasonSummary is map)
@@ -106,8 +118,63 @@ service cloud.firestore {
           && (!('build' in data.teamAdminConfig) || (data.teamAdminConfig.build is map && data.teamAdminConfig.build.size() <= 8))
           && (!('setup' in data.teamAdminConfig) || (data.teamAdminConfig.setup is map && data.teamAdminConfig.setup.size() <= 20))
         ))
+        && (!('contract' in data) || (
+          data.contract is map
+          && data.contract.size() <= 10
+          && data.contract.keys().hasOnly([
+            'teamId', 'role', 'targetPosition', 'salaryPerRace',
+            'winBonus', 'seasonsRemaining', 'pendingSeasonDecision'
+          ])
+        ))
+        && (!('rival' in data) || (
+          data.rival is map
+          && data.rival.size() <= 8
+          && data.rival.keys().hasOnly([
+            'driverCode', 'driverName', 'teamId', 'teamColor', 'playerWins', 'rivalWins'
+          ])
+        ))
+        && (!('seasonHistory' in data) || (data.seasonHistory is list && data.seasonHistory.size() <= 8))
+        && (!('careerTotals' in data) || (
+          data.careerTotals is map
+          && data.careerTotals.size() <= 8
+          && data.careerTotals.keys().hasOnly([
+            'races', 'wins', 'podiums', 'poles', 'championships', 'points'
+          ])
+        ))
         && (!('assists' in data) || data.assists is map)
         && data.updatedAt is timestamp;
+    }
+
+    function isValidRaceHistoryRecord(data, userId, recordId) {
+      return data.keys().hasAll([
+          'recordId', 'uid', 'season', 'round', 'circuitId', 'circuitName',
+          'finishPosition', 'fastestLapBonus', 'creditsEarned', 'pointsEarned',
+          'weather', 'recordedAtMs', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'recordId', 'uid', 'season', 'round', 'circuitId', 'circuitName',
+          'finishPosition', 'gridStart', 'fastestLapSec', 'fastestLapBonus',
+          'creditsEarned', 'pointsEarned', 'weather', 'beatRival',
+          'recordedAtMs', 'createdAt'
+        ])
+        && data.recordId is string && data.recordId == recordId
+        && data.recordId.size() >= 1 && data.recordId.size() <= 64
+        && data.recordId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.uid is string && data.uid == request.auth.uid && data.uid == userId
+        && data.season is int && data.season >= 1 && data.season <= 999
+        && data.round is int && data.round >= 1 && data.round <= 25
+        && data.circuitId is string && data.circuitId.size() >= 1 && data.circuitId.size() <= 40
+        && data.circuitName is string && data.circuitName.size() >= 1 && data.circuitName.size() <= 64
+        && data.finishPosition is int && data.finishPosition >= 1 && data.finishPosition <= 20
+        && (!('gridStart' in data) || (data.gridStart is int && data.gridStart >= 1 && data.gridStart <= 20))
+        && (!('fastestLapSec' in data) || data.fastestLapSec == null || (data.fastestLapSec is number && data.fastestLapSec >= 10 && data.fastestLapSec <= 3600))
+        && data.fastestLapBonus is bool
+        && data.creditsEarned is number && data.creditsEarned >= 0 && data.creditsEarned <= 1000000
+        && data.pointsEarned is number && data.pointsEarned >= 0 && data.pointsEarned <= 100
+        && data.weather in ['clear', 'overcast', 'light_rain', 'heavy_rain']
+        && (!('beatRival' in data) || data.beatRival is bool)
+        && data.recordedAtMs is number && data.recordedAtMs >= 0
+        && data.createdAt is timestamp;
     }
 
     function isValidDriverProfile(data, userId) {
@@ -147,8 +214,14 @@ service cloud.firestore {
     }
 
     function isValidFriendCodeMap(data, friendCode) {
-      return data.keys().hasAll(['uid', 'friendCode', 'createdAt'])
-        && data.keys().hasOnly(['uid', 'friendCode', 'createdAt'])
+      return data.keys().hasAll([
+          'uid', 'friendCode', 'driverName', 'driverCode', 'driverNumber',
+          'teamId', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'uid', 'friendCode', 'driverName', 'driverCode', 'driverNumber',
+          'teamId', 'createdAt', 'updatedAt'
+        ])
         && data.uid is string
         && data.uid == request.auth.uid
         && data.uid.size() >= 1 && data.uid.size() <= 128
@@ -156,7 +229,13 @@ service cloud.firestore {
         && data.friendCode == friendCode
         && data.friendCode.size() >= 8 && data.friendCode.size() <= 16
         && data.friendCode.matches('^APEX-[A-Z0-9]{4,8}$')
-        && data.createdAt is timestamp;
+        && data.driverName is string && data.driverName.size() >= 1 && data.driverName.size() <= 32
+        && data.driverCode is string && data.driverCode.size() >= 1 && data.driverCode.size() <= 3
+        && data.driverCode.matches('^[A-Z0-9]{1,3}$')
+        && data.driverNumber is int && data.driverNumber >= 1 && data.driverNumber <= 99
+        && data.teamId is string && data.teamId.size() >= 1 && data.teamId.size() <= 40
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
     }
 
     function isValidRoomInvite(data, targetUserId, inviteId) {
@@ -230,139 +309,54 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
-    function isValidMultiplayerRoom(data, roomCode) {
+    function isValidCircuitLeaderboard(data, entryId) {
       return data.keys().hasAll([
-          'roomCode', 'hostUid', 'status', 'settings', 'gridOrder',
-          'countdownLights', 'raceElapsed', 'weatherPhase', 'wetness',
-          'results', 'createdAt', 'updatedAt'
+          'entryId', 'circuitId', 'uid', 'driverName', 'driverCode',
+          'driverNumber', 'teamId', 'bestLapSec', 'updatedAtMs', 'updatedAt'
         ])
         && data.keys().hasOnly([
-          'roomCode', 'hostUid', 'status', 'settings', 'gridOrder',
-          'countdownLights', 'raceElapsed', 'weatherPhase', 'wetness',
-          'results', 'fastestLapDriverId', 'fastestLapDriverCode',
-          'fastestLapTime', 'createdAt', 'updatedAt'
+          'entryId', 'circuitId', 'uid', 'driverName', 'driverCode',
+          'driverNumber', 'teamId', 'bestLapSec', 'updatedAtMs', 'updatedAt'
         ])
-        && data.roomCode is string && data.roomCode == roomCode
-        && isValidRoomCode(data.roomCode)
-        && data.hostUid is string && isValidId(data.hostUid)
-        && data.status in ['lobby', 'countdown', 'racing', 'finished']
-        && data.settings is map
-        && data.settings.keys().hasAll(['circuitId', 'laps', 'weatherPreset', 'fillWithAi'])
-        && data.settings.keys().hasOnly(['circuitId', 'laps', 'weatherPreset', 'fillWithAi'])
-        && data.settings.circuitId is string && data.settings.circuitId.size() >= 1 && data.settings.circuitId.size() <= 40
-        && data.settings.laps is int && data.settings.laps >= 1 && data.settings.laps <= 10
-        && data.settings.weatherPreset in ['dynamic', 'clear', 'overcast', 'light_rain', 'heavy_rain']
-        && data.settings.fillWithAi is bool
-        && data.gridOrder is list && data.gridOrder.size() <= 10
-        && (data.gridOrder.size() == 0 || data.gridOrder[0] is map)
-        && data.countdownLights is int && data.countdownLights >= -1 && data.countdownLights <= 5
-        && data.raceElapsed is number && data.raceElapsed >= 0 && data.raceElapsed <= 14400
-        && data.weatherPhase in ['clear', 'overcast', 'light_rain', 'heavy_rain']
-        && data.wetness is number && data.wetness >= 0 && data.wetness <= 1
-        && data.results is list && data.results.size() <= 10
-        && (data.results.size() == 0 || data.results[0] is map)
-        && (!('fastestLapDriverId' in data) || data.fastestLapDriverId == null || (data.fastestLapDriverId is string && data.fastestLapDriverId.size() <= 128))
-        && (!('fastestLapDriverCode' in data) || data.fastestLapDriverCode == null || (data.fastestLapDriverCode is string && data.fastestLapDriverCode.size() <= 16))
-        && (!('fastestLapTime' in data) || data.fastestLapTime == null || (data.fastestLapTime is number && data.fastestLapTime >= 0 && data.fastestLapTime <= 3600))
-        && data.createdAt is timestamp
-        && data.updatedAt is timestamp;
-    }
-
-    function isValidRoomPlayer(data, roomCode, playerId) {
-      return data.keys().hasAll([
-          'uid', 'roomCode', 'driverName', 'driverCode', 'driverNumber',
-          'friendCode', 'teamId', 'startingCompound', 'ready', 'joinedAtMs', 'updatedAt'
-        ])
-        && data.keys().hasOnly([
-          'uid', 'roomCode', 'driverName', 'driverCode', 'driverNumber',
-          'friendCode', 'teamId', 'startingCompound', 'ready', 'joinedAtMs', 'updatedAt'
-        ])
-        && data.uid is string && data.uid == playerId && data.uid == request.auth.uid
-        && isValidId(data.uid)
-        && data.roomCode is string && data.roomCode == roomCode && isValidRoomCode(data.roomCode)
+        && data.entryId is string && data.entryId == entryId
+        && data.circuitId is string && data.circuitId.size() >= 1 && data.circuitId.size() <= 40
+        && data.uid is string && data.uid == request.auth.uid && isValidId(data.uid)
+        && data.entryId == (data.circuitId + '_' + data.uid)
         && data.driverName is string && data.driverName.size() >= 1 && data.driverName.size() <= 32
         && data.driverCode is string && data.driverCode.size() >= 1 && data.driverCode.size() <= 3
         && data.driverCode.matches('^[A-Z0-9]{1,3}$')
         && data.driverNumber is int && data.driverNumber >= 1 && data.driverNumber <= 99
-        && data.friendCode is string && data.friendCode.size() >= 8 && data.friendCode.size() <= 16
-        && data.friendCode.matches('^APEX-[A-Z0-9]{4,8}$')
         && data.teamId is string && data.teamId.size() >= 1 && data.teamId.size() <= 40
-        && data.startingCompound in ['soft', 'medium', 'hard', 'inter', 'wet']
-        && data.ready is bool
-        && data.joinedAtMs is number && data.joinedAtMs >= 0
+        && data.bestLapSec is number && data.bestLapSec >= 20 && data.bestLapSec <= 3600
+        && data.updatedAtMs is number && data.updatedAtMs >= 0
         && data.updatedAt is timestamp;
     }
 
-    function isValidCarTelemetryDoc(data, roomCode, playerId) {
+    function isValidMultiplayerResult(data, resultId) {
       return data.keys().hasAll([
-          'uid', 'roomCode', 'x', 'y', 'z', 'vx', 'vz', 'heading', 'steerAngle',
-          'rpm', 'gear', 'drsActive', 'ersActive', 'compound', 'lap',
-          'totalProgress', 'pitting', 'pitStops', 'retired', 'finished',
-          'damage', 'updatedAt'
+          'resultId', 'roomCode', 'hostUid', 'circuitId', 'laps',
+          'participantUids', 'standings', 'finishedAtMs', 'createdAt'
         ])
         && data.keys().hasOnly([
-          'uid', 'roomCode', 'x', 'y', 'z', 'vx', 'vz', 'heading', 'steerAngle',
-          'rpm', 'gear', 'drsActive', 'ersActive', 'compound', 'lap',
-          'totalProgress', 'bestLapTime', 'lastLapTime', 'pitting', 'pitStops',
-          'retired', 'dnfReason', 'finished', 'finishTime', 'damage', 'updatedAt'
+          'resultId', 'roomCode', 'hostUid', 'circuitId', 'laps',
+          'participantUids', 'fastestLapDriverId', 'fastestLapDriverCode',
+          'fastestLapTime', 'standings', 'finishedAtMs', 'createdAt'
         ])
-        && data.uid is string && data.uid == playerId && data.uid == request.auth.uid
-        && isValidId(data.uid)
-        && data.roomCode is string && data.roomCode == roomCode && isValidRoomCode(data.roomCode)
-        && data.x is number && data.x >= -5000 && data.x <= 5000
-        && data.y is number && data.y >= -500 && data.y <= 500
-        && data.z is number && data.z >= -5000 && data.z <= 5000
-        && data.vx is number && data.vx >= -180 && data.vx <= 180
-        && data.vz is number && data.vz >= -180 && data.vz <= 180
-        && data.heading is number && data.heading >= -20 && data.heading <= 20
-        && data.steerAngle is number && data.steerAngle >= -2 && data.steerAngle <= 2
-        && data.rpm is number && data.rpm >= 0 && data.rpm <= 18000
-        && data.gear is int && data.gear >= -1 && data.gear <= 8
-        && data.drsActive is bool
-        && data.ersActive is bool
-        && data.compound in ['soft', 'medium', 'hard', 'inter', 'wet']
-        && data.lap is int && data.lap >= 1 && data.lap <= 99
-        && data.totalProgress is number && data.totalProgress >= -5 && data.totalProgress <= 120
-        && (!('bestLapTime' in data) || data.bestLapTime == null || (data.bestLapTime is number && data.bestLapTime >= 0 && data.bestLapTime <= 3600))
-        && (!('lastLapTime' in data) || data.lastLapTime == null || (data.lastLapTime is number && data.lastLapTime >= 0 && data.lastLapTime <= 3600))
-        && data.pitting is bool
-        && data.pitStops is int && data.pitStops >= 0 && data.pitStops <= 30
-        && data.retired is bool
-        && (!('dnfReason' in data) || data.dnfReason == null || (data.dnfReason is string && data.dnfReason.size() <= 64))
-        && data.finished is bool
-        && (!('finishTime' in data) || data.finishTime == null || (data.finishTime is number && data.finishTime >= 0 && data.finishTime <= 14400))
-        && data.damage is map
-        && data.damage.keys().hasOnly(['frontWingLeft', 'frontWingRight', 'rearWing', 'floor', 'suspension', 'powerUnit'])
-        && data.updatedAt is timestamp;
-    }
-
-    function isValidAiPackDoc(data, roomCode) {
-      return data.keys().hasAll(['roomCode', 'hostUid', 'cars', 'updatedAt'])
-        && data.keys().hasOnly(['roomCode', 'hostUid', 'cars', 'updatedAt'])
-        && data.roomCode is string && data.roomCode == roomCode && isValidRoomCode(data.roomCode)
+        && data.resultId is string && data.resultId == resultId
+        && data.resultId.size() >= 1 && data.resultId.size() <= 64
+        && data.resultId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.roomCode is string && data.roomCode.size() == 6 && data.roomCode.matches('^[A-Z0-9]{6}$')
         && data.hostUid is string && data.hostUid == request.auth.uid && isValidId(data.hostUid)
-        && data.cars is list && data.cars.size() <= 10
-        && (data.cars.size() == 0 || data.cars[0] is map)
-        && data.updatedAt is timestamp;
-    }
-
-    function isValidRoomCollisionEvent(data, roomCode, eventId) {
-      return data.keys().hasAll(['eventId', 'roomCode', 'hostUid', 'seq', 'event', 'createdAt'])
-        && data.keys().hasOnly(['eventId', 'roomCode', 'hostUid', 'seq', 'event', 'createdAt'])
-        && data.eventId is string && data.eventId == eventId && isValidId(data.eventId)
-        && data.eventId.size() <= 64
-        && data.roomCode is string && data.roomCode == roomCode && isValidRoomCode(data.roomCode)
-        && data.hostUid is string && data.hostUid == request.auth.uid && isValidId(data.hostUid)
-        && data.seq is int && data.seq >= 0
-        && data.event is map
-        && data.event.keys().hasAll([
-          'targetUid', 'dvx', 'dvz', 'dAngVel', 'dRoll',
-          'impactMag', 'localFront', 'localSide', 'posX', 'posZ'
-        ])
-        && data.event.keys().hasOnly([
-          'targetUid', 'dvx', 'dvz', 'dAngVel', 'dRoll',
-          'impactMag', 'localFront', 'localSide', 'posX', 'posZ'
-        ])
+        && data.circuitId is string && data.circuitId.size() >= 1 && data.circuitId.size() <= 40
+        && data.laps is int && data.laps >= 1 && data.laps <= 10
+        && data.participantUids is list && data.participantUids.size() >= 1 && data.participantUids.size() <= 10
+        && data.participantUids[0] is string
+        && (!('fastestLapDriverId' in data) || data.fastestLapDriverId == null || (data.fastestLapDriverId is string && data.fastestLapDriverId.size() <= 128))
+        && (!('fastestLapDriverCode' in data) || data.fastestLapDriverCode == null || (data.fastestLapDriverCode is string && data.fastestLapDriverCode.size() <= 16))
+        && (!('fastestLapTime' in data) || data.fastestLapTime == null || (data.fastestLapTime is number && data.fastestLapTime >= 0 && data.fastestLapTime <= 3600))
+        && data.standings is list && data.standings.size() >= 1 && data.standings.size() <= 10
+        && data.standings[0] is map
+        && data.finishedAtMs is number && data.finishedAtMs >= 0
         && data.createdAt is timestamp;
     }
 
@@ -412,16 +406,50 @@ service cloud.firestore {
             'season', 'roundIndex', 'credits', 'reputation', 'rnd',
             'driverStandings', 'constructorStandings', 'raceHistory',
             'bestLapsByCircuit', 'lastSeasonSummary', 'achievements',
-            'teamAdminConfig', 'assists', 'updatedAt'
+            'teamAdminConfig', 'contract', 'rival', 'seasonHistory',
+            'careerTotals', 'assists', 'updatedAt'
           ])
           && exists(/databases/$(database)/documents/users/$(userId));
         allow delete: if false;
       }
+
+      // Paginated Career Race History Subcollection (Owner-Only)
+      match /raceHistory/{recordId} {
+        allow get: if isOwner(userId) && isValidId(userId) && isValidId(recordId);
+        allow list: if isOwner(userId)
+          && isValidId(userId)
+          && resource.data.uid == request.auth.uid;
+        allow create: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(recordId)
+          && isValidRaceHistoryRecord(incoming(), userId, recordId)
+          && incoming().createdAt == request.time
+          && (
+            exists(/databases/$(database)/documents/users/$(userId)) ||
+            existsAfter(/databases/$(database)/documents/users/$(userId))
+          );
+        allow update: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(recordId)
+          && isValidRaceHistoryRecord(incoming(), userId, recordId)
+          && incoming().recordId == existing().recordId
+          && incoming().uid == existing().uid
+          && incoming().createdAt == existing().createdAt
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'season', 'round', 'circuitId', 'circuitName', 'finishPosition',
+            'gridStart', 'fastestLapSec', 'fastestLapBonus', 'creditsEarned',
+            'pointsEarned', 'weather', 'beatRival', 'recordedAtMs'
+          ])
+          && exists(/databases/$(database)/documents/users/$(userId));
+        allow delete: if isOwner(userId) && isValidId(userId) && isValidId(recordId);
+      }
     }
 
-    // Public Multiplayer-Ready Driver Profiles (Zero PII)
+    // Driver Profiles Restricted Strictly to Owner and Accepted Friends (Zero PII)
     match /driverProfiles/{userId} {
-      allow get: if isSignedIn() && isValidId(userId);
+      allow get: if isSignedIn()
+        && isValidId(userId)
+        && (isOwner(userId) || isAcceptedFriend(userId));
       allow list: if false;
       allow create: if isOwner(userId)
         && isValidId(userId)
@@ -445,7 +473,7 @@ service cloud.firestore {
         ]);
       allow delete: if false;
 
-      // Live Room Invites sent to this driver (Zero PII, owner-only read/list/update/delete)
+      // Live Room Invites addressed to this driver (Owner-Only Read/List/Update/Delete)
       match /invites/{inviteId} {
         allow get: if isOwner(userId) && isValidId(userId) && isValidId(inviteId);
         allow list: if isOwner(userId)
@@ -474,7 +502,7 @@ service cloud.firestore {
       }
     }
 
-    // Direct Friend ID Lookup (Zero PII, Zero Collection Listing)
+    // Direct Friend ID Invite Card Lookup (Zero PII, No Telemetry Stats, Zero Listing)
     match /friendCodes/{friendCode} {
       allow get: if isSignedIn() && isValidId(friendCode);
       allow list: if false;
@@ -482,11 +510,23 @@ service cloud.firestore {
         && isValidId(friendCode)
         && isValidFriendCodeMap(incoming(), friendCode)
         && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
         && (
           exists(/databases/$(database)/documents/users/$(request.auth.uid)) ||
           existsAfter(/databases/$(database)/documents/users/$(request.auth.uid))
         );
-      allow update, delete: if false;
+      allow update: if isSignedIn()
+        && isValidId(friendCode)
+        && isValidFriendCodeMap(incoming(), friendCode)
+        && existing().uid == request.auth.uid
+        && incoming().uid == existing().uid
+        && incoming().friendCode == existing().friendCode
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'driverName', 'driverCode', 'driverNumber', 'teamId', 'updatedAt'
+        ]);
+      allow delete: if false;
     }
 
     // Mutual Saved Friendships & Pending Requests (Deterministic Pair Key, Zero PII)
@@ -523,197 +563,48 @@ service cloud.firestore {
         && request.auth.uid in existing().memberUids;
     }
 
-    // Cloud Multiplayer Rooms (Serverless Fallback Transport for Static/Vercel Deployments)
-    match /multiplayerRooms/{roomCode} {
-      allow get: if isSignedIn() && isValidRoomCode(roomCode);
-      allow list: if false;
+    // Circuit Lap Leaderboards (Owner-writable PB records, signed-in sorted read)
+    match /circuitLeaderboards/{entryId} {
+      allow get: if isSignedIn() && isValidLeaderboardEntryId(entryId);
+      allow list: if isSignedIn()
+        && resource.data.bestLapSec >= 20
+        && resource.data.bestLapSec <= 3600;
       allow create: if isSignedIn()
-        && isValidRoomCode(roomCode)
-        && isValidMultiplayerRoom(incoming(), roomCode)
-        && incoming().hostUid == request.auth.uid
-        && incoming().status == 'lobby'
-        && incoming().createdAt == request.time
+        && isValidLeaderboardEntryId(entryId)
+        && isValidCircuitLeaderboard(incoming(), entryId)
+        && incoming().uid == request.auth.uid
         && incoming().updatedAt == request.time;
       allow update: if isSignedIn()
-        && isValidRoomCode(roomCode)
-        && isValidMultiplayerRoom(incoming(), roomCode)
-        && existing().hostUid == request.auth.uid
-        && incoming().roomCode == existing().roomCode
-        && incoming().hostUid == existing().hostUid
-        && incoming().createdAt == existing().createdAt
+        && isValidLeaderboardEntryId(entryId)
+        && isValidCircuitLeaderboard(incoming(), entryId)
+        && existing().uid == request.auth.uid
+        && incoming().uid == existing().uid
+        && incoming().circuitId == existing().circuitId
+        && incoming().entryId == existing().entryId
         && incoming().updatedAt == request.time
         && incoming().diff(existing()).affectedKeys().hasOnly([
-          'status', 'settings', 'gridOrder', 'countdownLights', 'raceElapsed',
-          'weatherPhase', 'wetness', 'results', 'fastestLapDriverId',
-          'fastestLapDriverCode', 'fastestLapTime', 'updatedAt'
+          'driverName', 'driverCode', 'driverNumber', 'teamId',
+          'bestLapSec', 'updatedAtMs', 'updatedAt'
         ]);
       allow delete: if isSignedIn()
-        && isValidRoomCode(roomCode)
-        && existing().hostUid == request.auth.uid;
+        && isValidLeaderboardEntryId(entryId)
+        && existing().uid == request.auth.uid;
+    }
 
-      match /players/{playerId} {
-        allow get: if isSignedIn()
-          && isValidRoomCode(roomCode)
-          && isValidId(playerId)
-          && exists(/databases/$(database)/documents/multiplayerRooms/$(roomCode));
-        allow list: if isSignedIn()
-          && resource.data.roomCode == roomCode
-          && exists(/databases/$(database)/documents/multiplayerRooms/$(roomCode));
-        allow create: if isOwner(playerId)
-          && isValidRoomCode(roomCode)
-          && isValidId(playerId)
-          && isValidRoomPlayer(incoming(), roomCode, playerId)
-          && incoming().updatedAt == request.time
-          && (
-            exists(/databases/$(database)/documents/multiplayerRooms/$(roomCode)) ||
-            existsAfter(/databases/$(database)/documents/multiplayerRooms/$(roomCode))
-          );
-        allow update: if isOwner(playerId)
-          && isValidRoomCode(roomCode)
-          && isValidId(playerId)
-          && isValidRoomPlayer(incoming(), roomCode, playerId)
-          && incoming().uid == existing().uid
-          && incoming().roomCode == existing().roomCode
-          && incoming().joinedAtMs == existing().joinedAtMs
-          && incoming().updatedAt == request.time
-          && incoming().diff(existing()).affectedKeys().hasOnly([
-            'driverName', 'driverCode', 'driverNumber', 'friendCode',
-            'teamId', 'startingCompound', 'ready', 'updatedAt'
-          ])
-          && exists(/databases/$(database)/documents/multiplayerRooms/$(roomCode));
-        allow delete: if isSignedIn()
-          && isValidRoomCode(roomCode)
-          && isValidId(playerId)
-          && (
-            playerId == request.auth.uid ||
-            get(/databases/$(database)/documents/multiplayerRooms/$(roomCode)).data.hostUid == request.auth.uid
-          );
-      }
-
-      match /cars/{playerId} {
-        allow get: if isSignedIn()
-          && isValidRoomCode(roomCode)
-          && isValidId(playerId)
-          && exists(/databases/$(database)/documents/multiplayerRooms/$(roomCode));
-        allow list: if isSignedIn()
-          && resource.data.roomCode == roomCode
-          && exists(/databases/$(database)/documents/multiplayerRooms/$(roomCode));
-        allow create: if isOwner(playerId)
-          && isValidRoomCode(roomCode)
-          && isValidId(playerId)
-          && isValidCarTelemetryDoc(incoming(), roomCode, playerId)
-          && incoming().updatedAt == request.time
-          && exists(/databases/$(database)/documents/multiplayerRooms/$(roomCode));
-        allow update: if isOwner(playerId)
-          && isValidRoomCode(roomCode)
-          && isValidId(playerId)
-          && isValidCarTelemetryDoc(incoming(), roomCode, playerId)
-          && incoming().uid == existing().uid
-          && incoming().roomCode == existing().roomCode
-          && incoming().updatedAt == request.time
-          && incoming().diff(existing()).affectedKeys().hasOnly([
-            'x', 'y', 'z', 'vx', 'vz', 'heading', 'steerAngle', 'rpm', 'gear',
-            'drsActive', 'ersActive', 'compound', 'lap', 'totalProgress',
-            'bestLapTime', 'lastLapTime', 'pitting', 'pitStops', 'retired',
-            'dnfReason', 'finished', 'finishTime', 'damage', 'updatedAt'
-          ])
-          && exists(/databases/$(database)/documents/multiplayerRooms/$(roomCode));
-        allow delete: if isSignedIn()
-          && isValidRoomCode(roomCode)
-          && isValidId(playerId)
-          && (
-            playerId == request.auth.uid ||
-            get(/databases/$(database)/documents/multiplayerRooms/$(roomCode)).data.hostUid == request.auth.uid
-          );
-      }
-
-      match /aiState/{docId} {
-        allow get: if isSignedIn()
-          && isValidRoomCode(roomCode)
-          && docId == 'pack'
-          && exists(/databases/$(database)/documents/multiplayerRooms/$(roomCode));
-        allow list: if false;
-        allow create, update: if isSignedIn()
-          && isValidRoomCode(roomCode)
-          && docId == 'pack'
-          && isValidAiPackDoc(incoming(), roomCode)
-          && incoming().updatedAt == request.time
-          && get(/databases/$(database)/documents/multiplayerRooms/$(roomCode)).data.hostUid == request.auth.uid;
-        allow delete: if isSignedIn()
-          && isValidRoomCode(roomCode)
-          && docId == 'pack'
-          && get(/databases/$(database)/documents/multiplayerRooms/$(roomCode)).data.hostUid == request.auth.uid;
-      }
-
-      match /events/{eventId} {
-        allow get: if isSignedIn()
-          && isValidRoomCode(roomCode)
-          && isValidId(eventId)
-          && exists(/databases/$(database)/documents/multiplayerRooms/$(roomCode));
-        allow list: if isSignedIn()
-          && resource.data.roomCode == roomCode
-          && exists(/databases/$(database)/documents/multiplayerRooms/$(roomCode));
-        allow create: if isSignedIn()
-          && isValidRoomCode(roomCode)
-          && isValidId(eventId)
-          && isValidRoomCollisionEvent(incoming(), roomCode, eventId)
-          && incoming().createdAt == request.time
-          && get(/databases/$(database)/documents/multiplayerRooms/$(roomCode)).data.hostUid == request.auth.uid;
-        allow update: if false;
-        allow delete: if isSignedIn()
-          && isValidRoomCode(roomCode)
-          && isValidId(eventId)
-          && get(/databases/$(database)/documents/multiplayerRooms/$(roomCode)).data.hostUid == request.auth.uid;
-      }
-
-      // Room-Scoped Encrypted WebRTC Voice Signaling (Direct peer-to-peer offers, answers, ICE & mic state)
-      match /voiceSignals/{signalId} {
-        allow get: if isSignedIn()
-          && isValidRoomCode(roomCode)
-          && isValidId(signalId)
-          && (resource.data.fromUid == request.auth.uid || resource.data.toUid == request.auth.uid)
-          && exists(/databases/$(database)/documents/multiplayerRooms/$(roomCode)/players/$(request.auth.uid));
-        allow list: if isSignedIn()
-          && isValidRoomCode(roomCode)
-          && resource.data.roomCode == roomCode
-          && (
-            (
-              resource.data.toUid == request.auth.uid
-              && exists(/databases/$(database)/documents/multiplayerRooms/$(roomCode)/players/$(request.auth.uid))
-            ) ||
-            get(/databases/$(database)/documents/multiplayerRooms/$(roomCode)).data.hostUid == request.auth.uid
-          );
-        allow create: if isSignedIn()
-          && isValidRoomCode(roomCode)
-          && isValidId(signalId)
-          && incoming().keys().hasAll(['signalId', 'roomCode', 'fromUid', 'toUid', 'kind', 'body', 'createdAt'])
-          && incoming().keys().hasOnly(['signalId', 'roomCode', 'fromUid', 'toUid', 'kind', 'body', 'createdAt'])
-          && incoming().signalId is string
-          && incoming().signalId == signalId
-          && incoming().signalId.size() <= 96
-          && incoming().roomCode is string
-          && incoming().roomCode == roomCode
-          && isValidId(incoming().fromUid)
-          && incoming().fromUid == request.auth.uid
-          && isValidId(incoming().toUid)
-          && incoming().toUid != incoming().fromUid
-          && incoming().kind in ['offer', 'answer', 'ice', 'mic_state']
-          && incoming().body is string
-          && incoming().body.size() >= 1
-          && incoming().body.size() <= 24576
-          && incoming().createdAt == request.time
-          && exists(/databases/$(database)/documents/multiplayerRooms/$(roomCode)/players/$(request.auth.uid))
-          && exists(/databases/$(database)/documents/multiplayerRooms/$(roomCode)/players/$(incoming().toUid));
-        allow update: if false;
-        allow delete: if isSignedIn()
-          && isValidRoomCode(roomCode)
-          && isValidId(signalId)
-          && (
-            resource.data.toUid == request.auth.uid ||
-            resource.data.fromUid == request.auth.uid ||
-            get(/databases/$(database)/documents/multiplayerRooms/$(roomCode)).data.hostUid == request.auth.uid
-          );
-      }
+    // Final Multiplayer Results Archive (One-time write by host, readable solely by participants)
+    match /multiplayerResults/{resultId} {
+      allow get: if isSignedIn()
+        && isValidId(resultId)
+        && request.auth.uid in existing().participantUids;
+      allow list: if isSignedIn()
+        && request.auth.uid in resource.data.participantUids;
+      allow create: if isSignedIn()
+        && isValidId(resultId)
+        && isValidMultiplayerResult(incoming(), resultId)
+        && incoming().hostUid == request.auth.uid
+        && request.auth.uid in incoming().participantUids
+        && incoming().createdAt == request.time;
+      allow update, delete: if false;
     }
   }
 }

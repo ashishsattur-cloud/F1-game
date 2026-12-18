@@ -36,7 +36,7 @@
     },
     "CareerSave": {
       "title": "CareerSave",
-      "description": "Owner-only cloud save storing full Championship progression, R&D levels, standings, race history, and assist preferences.",
+      "description": "Owner-only compact cloud save storing Championship progression, R&D levels, standings, latest race summary window, and assist preferences.",
       "type": "object",
       "properties": {
         "uid": {
@@ -96,6 +96,18 @@
         "teamAdminConfig": {
           "type": "object"
         },
+        "contract": {
+          "type": "object"
+        },
+        "rival": {
+          "type": "object"
+        },
+        "seasonHistory": {
+          "type": "array"
+        },
+        "careerTotals": {
+          "type": "object"
+        },
         "assists": {
           "type": "object"
         },
@@ -122,9 +134,59 @@
         "updatedAt"
       ]
     },
+    "RaceHistoryRecord": {
+      "title": "RaceHistoryRecord",
+      "description": "Paginated per-race Championship history entry stored under /users/{userId}/raceHistory/{recordId}.",
+      "type": "object",
+      "properties": {
+        "recordId": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "uid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "season": { "type": "integer" },
+        "round": { "type": "integer" },
+        "circuitId": { "type": "string", "maxLength": 40 },
+        "circuitName": { "type": "string", "maxLength": 64 },
+        "finishPosition": { "type": "integer" },
+        "gridStart": { "type": "integer" },
+        "fastestLapSec": { "type": "number" },
+        "fastestLapBonus": { "type": "boolean" },
+        "creditsEarned": { "type": "number" },
+        "pointsEarned": { "type": "number" },
+        "weather": {
+          "type": "string",
+          "enum": ["clear", "overcast", "light_rain", "heavy_rain"],
+          "maxLength": 20
+        },
+        "beatRival": { "type": "boolean" },
+        "recordedAtMs": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "recordId",
+        "uid",
+        "season",
+        "round",
+        "circuitId",
+        "circuitName",
+        "finishPosition",
+        "fastestLapBonus",
+        "creditsEarned",
+        "pointsEarned",
+        "weather",
+        "recordedAtMs",
+        "createdAt"
+      ]
+    },
     "DriverProfile": {
       "title": "DriverProfile",
-      "description": "PII-free public racing license and lifetime telemetry summary ready for friend discovery and future multiplayer lobbies.",
+      "description": "PII-free driver telemetry summary readable solely by owner and accepted friends.",
       "type": "object",
       "properties": {
         "uid": {
@@ -208,7 +270,7 @@
     },
     "FriendCodeMap": {
       "title": "FriendCodeMap",
-      "description": "Direct friend-code to driver UID pointer for instant multiplayer friend lookups without collection scans.",
+      "description": "Zero-PII direct friend-code invite card (no collection listing, no career telemetry stats).",
       "type": "object",
       "properties": {
         "uid": {
@@ -221,7 +283,27 @@
           "maxLength": 16,
           "pattern": "^APEX-[A-Z0-9]{4,8}$"
         },
+        "driverName": {
+          "type": "string",
+          "maxLength": 32
+        },
+        "driverCode": {
+          "type": "string",
+          "maxLength": 3,
+          "pattern": "^[A-Z0-9]{1,3}$"
+        },
+        "driverNumber": {
+          "type": "integer"
+        },
+        "teamId": {
+          "type": "string",
+          "maxLength": 40
+        },
         "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
           "type": "string",
           "format": "date-time"
         }
@@ -353,253 +435,53 @@
         "updatedAt"
       ]
     },
-    "MultiplayerRoomDoc": {
-      "title": "MultiplayerRoomDoc",
-      "description": "Authoritative cloud multiplayer room configuration, grid order, weather, countdown, and final classification.",
+    "CircuitLeaderboardEntry": {
+      "title": "CircuitLeaderboardEntry",
+      "description": "Personal best lap leaderboard entry keyed deterministically as {circuitId}_{uid}.",
       "type": "object",
       "properties": {
-        "roomCode": {
+        "entryId": {
           "type": "string",
-          "maxLength": 6,
-          "pattern": "^[A-Z0-9]{6}$"
-        },
-        "hostUid": {
-          "type": "string",
-          "maxLength": 128,
+          "maxLength": 180,
           "pattern": "^[a-zA-Z0-9_\\-]+$"
         },
-        "status": {
-          "type": "string",
-          "enum": ["lobby", "countdown", "racing", "finished"],
-          "maxLength": 16
-        },
-        "settings": {
-          "type": "object"
-        },
-        "gridOrder": {
-          "type": "array"
-        },
-        "countdownLights": {
-          "type": "integer"
-        },
-        "raceElapsed": {
-          "type": "number"
-        },
-        "weatherPhase": {
-          "type": "string",
-          "enum": ["clear", "overcast", "light_rain", "heavy_rain"],
-          "maxLength": 20
-        },
-        "wetness": {
-          "type": "number"
-        },
-        "results": {
-          "type": "array"
-        },
-        "fastestLapDriverId": {
-          "type": "string",
-          "maxLength": 128
-        },
-        "fastestLapDriverCode": {
-          "type": "string",
-          "maxLength": 16
-        },
-        "fastestLapTime": {
-          "type": "number"
-        },
-        "createdAt": {
-          "type": "string",
-          "format": "date-time"
-        },
-        "updatedAt": {
-          "type": "string",
-          "format": "date-time"
-        }
-      },
-      "required": [
-        "roomCode",
-        "hostUid",
-        "status",
-        "settings",
-        "gridOrder",
-        "countdownLights",
-        "raceElapsed",
-        "weatherPhase",
-        "wetness",
-        "results",
-        "createdAt",
-        "updatedAt"
-      ]
-    },
-    "MultiplayerRoomPlayerDoc": {
-      "title": "MultiplayerRoomPlayerDoc",
-      "description": "Human racer slot inside a cloud multiplayer room lobby.",
-      "type": "object",
-      "properties": {
+        "circuitId": { "type": "string", "maxLength": 40 },
         "uid": {
           "type": "string",
           "maxLength": 128,
           "pattern": "^[a-zA-Z0-9_\\-]+$"
         },
-        "roomCode": {
-          "type": "string",
-          "maxLength": 6,
-          "pattern": "^[A-Z0-9]{6}$"
-        },
-        "driverName": {
-          "type": "string",
-          "maxLength": 32
-        },
+        "driverName": { "type": "string", "maxLength": 32 },
         "driverCode": {
           "type": "string",
           "maxLength": 3,
           "pattern": "^[A-Z0-9]{1,3}$"
         },
-        "driverNumber": {
-          "type": "integer"
-        },
-        "friendCode": {
-          "type": "string",
-          "maxLength": 16,
-          "pattern": "^APEX-[A-Z0-9]{4,8}$"
-        },
-        "teamId": {
-          "type": "string",
-          "maxLength": 40
-        },
-        "startingCompound": {
-          "type": "string",
-          "enum": ["soft", "medium", "hard", "inter", "wet"],
-          "maxLength": 16
-        },
-        "ready": {
-          "type": "boolean"
-        },
-        "joinedAtMs": {
-          "type": "number"
-        },
-        "updatedAt": {
-          "type": "string",
-          "format": "date-time"
-        }
+        "driverNumber": { "type": "integer" },
+        "teamId": { "type": "string", "maxLength": 40 },
+        "bestLapSec": { "type": "number" },
+        "updatedAtMs": { "type": "number" },
+        "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": [
+        "entryId",
+        "circuitId",
         "uid",
-        "roomCode",
         "driverName",
         "driverCode",
         "driverNumber",
-        "friendCode",
         "teamId",
-        "startingCompound",
-        "ready",
-        "joinedAtMs",
+        "bestLapSec",
+        "updatedAtMs",
         "updatedAt"
       ]
     },
-    "MultiplayerCarSyncDoc": {
-      "title": "MultiplayerCarSyncDoc",
-      "description": "Live telemetry state streamed by an individual human racer during a cloud multiplayer Grand Prix.",
+    "MultiplayerResult": {
+      "title": "MultiplayerResult",
+      "description": "Final race standings archived once per finished Colyseus multiplayer session for participants.",
       "type": "object",
       "properties": {
-        "uid": {
-          "type": "string",
-          "maxLength": 128,
-          "pattern": "^[a-zA-Z0-9_\\-]+$"
-        },
-        "roomCode": {
-          "type": "string",
-          "maxLength": 6,
-          "pattern": "^[A-Z0-9]{6}$"
-        },
-        "x": { "type": "number" },
-        "y": { "type": "number" },
-        "z": { "type": "number" },
-        "vx": { "type": "number" },
-        "vz": { "type": "number" },
-        "heading": { "type": "number" },
-        "steerAngle": { "type": "number" },
-        "rpm": { "type": "number" },
-        "gear": { "type": "integer" },
-        "drsActive": { "type": "boolean" },
-        "ersActive": { "type": "boolean" },
-        "compound": {
-          "type": "string",
-          "enum": ["soft", "medium", "hard", "inter", "wet"],
-          "maxLength": 16
-        },
-        "lap": { "type": "integer" },
-        "totalProgress": { "type": "number" },
-        "bestLapTime": { "type": "number" },
-        "lastLapTime": { "type": "number" },
-        "pitting": { "type": "boolean" },
-        "pitStops": { "type": "integer" },
-        "retired": { "type": "boolean" },
-        "dnfReason": { "type": "string", "maxLength": 64 },
-        "finished": { "type": "boolean" },
-        "finishTime": { "type": "number" },
-        "damage": { "type": "object" },
-        "updatedAt": {
-          "type": "string",
-          "format": "date-time"
-        }
-      },
-      "required": [
-        "uid",
-        "roomCode",
-        "x",
-        "y",
-        "z",
-        "vx",
-        "vz",
-        "heading",
-        "steerAngle",
-        "rpm",
-        "gear",
-        "drsActive",
-        "ersActive",
-        "compound",
-        "lap",
-        "totalProgress",
-        "pitting",
-        "pitStops",
-        "retired",
-        "finished",
-        "damage",
-        "updatedAt"
-      ]
-    },
-    "MultiplayerAiPackDoc": {
-      "title": "MultiplayerAiPackDoc",
-      "description": "Host-simulated AI grid state snapshot for cloud multiplayer races.",
-      "type": "object",
-      "properties": {
-        "roomCode": {
-          "type": "string",
-          "maxLength": 6,
-          "pattern": "^[A-Z0-9]{6}$"
-        },
-        "hostUid": {
-          "type": "string",
-          "maxLength": 128,
-          "pattern": "^[a-zA-Z0-9_\\-]+$"
-        },
-        "cars": {
-          "type": "array"
-        },
-        "updatedAt": {
-          "type": "string",
-          "format": "date-time"
-        }
-      },
-      "required": ["roomCode", "hostUid", "cars", "updatedAt"]
-    },
-    "MultiplayerCollisionEventDoc": {
-      "title": "MultiplayerCollisionEventDoc",
-      "description": "Authoritative car-to-car collision impulse and damage event emitted by the room host.",
-      "type": "object",
-      "properties": {
-        "eventId": {
+        "resultId": {
           "type": "string",
           "maxLength": 64,
           "pattern": "^[a-zA-Z0-9_\\-]+$"
@@ -614,133 +496,65 @@
           "maxLength": 128,
           "pattern": "^[a-zA-Z0-9_\\-]+$"
         },
-        "seq": {
-          "type": "integer"
-        },
-        "event": {
-          "type": "object"
-        },
-        "createdAt": {
-          "type": "string",
-          "format": "date-time"
-        }
+        "circuitId": { "type": "string", "maxLength": 40 },
+        "laps": { "type": "integer" },
+        "participantUids": { "type": "array" },
+        "fastestLapDriverId": { "type": "string", "maxLength": 128 },
+        "fastestLapDriverCode": { "type": "string", "maxLength": 16 },
+        "fastestLapTime": { "type": "number" },
+        "standings": { "type": "array" },
+        "finishedAtMs": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" }
       },
-      "required": ["eventId", "roomCode", "hostUid", "seq", "event", "createdAt"]
-    },
-    "MultiplayerVoiceSignalDoc": {
-      "title": "MultiplayerVoiceSignalDoc",
-      "description": "Ephemeral room-scoped WebRTC signaling message (SDP offer/answer, ICE candidate, or mic state) exchanged strictly between joined members of a multiplayer room.",
-      "type": "object",
-      "properties": {
-        "signalId": {
-          "type": "string",
-          "maxLength": 96,
-          "pattern": "^[a-zA-Z0-9_\\-]+$"
-        },
-        "roomCode": {
-          "type": "string",
-          "maxLength": 6,
-          "pattern": "^[A-Z0-9]{6}$"
-        },
-        "fromUid": {
-          "type": "string",
-          "maxLength": 128,
-          "pattern": "^[a-zA-Z0-9_\\-]+$"
-        },
-        "toUid": {
-          "type": "string",
-          "maxLength": 128,
-          "pattern": "^[a-zA-Z0-9_\\-]+$"
-        },
-        "kind": {
-          "type": "string",
-          "enum": ["offer", "answer", "ice", "mic_state"],
-          "maxLength": 16
-        },
-        "body": {
-          "type": "string",
-          "maxLength": 24576
-        },
-        "createdAt": {
-          "type": "string",
-          "format": "date-time"
-        }
-      },
-      "required": ["signalId", "roomCode", "fromUid", "toUid", "kind", "body", "createdAt"]
+      "required": [
+        "resultId",
+        "roomCode",
+        "hostUid",
+        "circuitId",
+        "laps",
+        "participantUids",
+        "standings",
+        "finishedAtMs",
+        "createdAt"
+      ]
     }
   },
   "firestore": {
     "/users/{userId}": {
-      "schema": {
-        "$ref": "#/entities/UserAccount"
-      },
+      "schema": { "$ref": "#/entities/UserAccount" },
       "description": "Private user account root containing email PII and friend lookup code, accessible strictly by the owning user."
     },
     "/users/{userId}/saveData/{saveId}": {
-      "schema": {
-        "$ref": "#/entities/CareerSave"
-      },
-      "description": "Private Championship career save and assist settings owned by {userId} (document ID 'career')."
+      "schema": { "$ref": "#/entities/CareerSave" },
+      "description": "Private compact Championship career save and assist settings owned by {userId} (document ID 'career')."
+    },
+    "/users/{userId}/raceHistory/{recordId}": {
+      "schema": { "$ref": "#/entities/RaceHistoryRecord" },
+      "description": "Paginated per-race Championship history entries owned strictly by {userId}."
     },
     "/driverProfiles/{userId}": {
-      "schema": {
-        "$ref": "#/entities/DriverProfile"
-      },
-      "description": "Multiplayer-ready public driver profile without PII, readable by signed-in racers for friend discovery and writable strictly by owner."
+      "schema": { "$ref": "#/entities/DriverProfile" },
+      "description": "PII-free driver profile readable solely by the owner and accepted friends, writable strictly by owner."
     },
     "/friendCodes/{friendCode}": {
-      "schema": {
-        "$ref": "#/entities/FriendCodeMap"
-      },
-      "description": "Direct lookup mapping from shareable Friend ID (APEX-XXXXXX) to user UID for multiplayer friend invites."
+      "schema": { "$ref": "#/entities/FriendCodeMap" },
+      "description": "Zero-PII direct invite card lookup from Friend ID (APEX-XXXXXX) without exposing career stats to non-friends."
     },
     "/driverProfiles/{userId}/invites/{inviteId}": {
-      "schema": {
-        "$ref": "#/entities/RoomInvite"
-      },
+      "schema": { "$ref": "#/entities/RoomInvite" },
       "description": "Live multiplayer room invitations addressed to {userId}, readable and dismissible solely by the recipient."
     },
     "/friendships/{pairId}": {
-      "schema": {
-        "$ref": "#/entities/Friendship"
-      },
-      "description": "Mutual friend requests and accepted friendships keyed by sorted UID pair, readable and deletable solely by the two members and acceptable solely by the recipient."
+      "schema": { "$ref": "#/entities/Friendship" },
+      "description": "Mutual friend requests and accepted friendships keyed by sorted UID pair, readable and deletable solely by the two members."
     },
-    "/multiplayerRooms/{roomCode}": {
-      "schema": {
-        "$ref": "#/entities/MultiplayerRoomDoc"
-      },
-      "description": "Cloud multiplayer race rooms synced via Firestore when a WebSocket server is not present (e.g. serverless static hosting)."
+    "/circuitLeaderboards/{entryId}": {
+      "schema": { "$ref": "#/entities/CircuitLeaderboardEntry" },
+      "description": "Personal best lap records per circuit keyed as {circuitId}_{uid} for paginated track leaderboards."
     },
-    "/multiplayerRooms/{roomCode}/players/{playerId}": {
-      "schema": {
-        "$ref": "#/entities/MultiplayerRoomPlayerDoc"
-      },
-      "description": "Joined human drivers in a cloud multiplayer room, each writable strictly by its owning user."
-    },
-    "/multiplayerRooms/{roomCode}/cars/{playerId}": {
-      "schema": {
-        "$ref": "#/entities/MultiplayerCarSyncDoc"
-      },
-      "description": "Live car telemetry for each human driver in a cloud multiplayer race, writable strictly by its owning user."
-    },
-    "/multiplayerRooms/{roomCode}/aiState/{docId}": {
-      "schema": {
-        "$ref": "#/entities/MultiplayerAiPackDoc"
-      },
-      "description": "Host-simulated AI opponent cars pack (document ID 'pack') for cloud multiplayer races."
-    },
-    "/multiplayerRooms/{roomCode}/events/{eventId}": {
-      "schema": {
-        "$ref": "#/entities/MultiplayerCollisionEventDoc"
-      },
-      "description": "Host-emitted car-to-car physical bump and damage events for cloud multiplayer races."
-    },
-    "/multiplayerRooms/{roomCode}/voiceSignals/{signalId}": {
-      "schema": {
-        "$ref": "#/entities/MultiplayerVoiceSignalDoc"
-      },
-      "description": "Ephemeral room-scoped WebRTC voice signaling payloads exchanged strictly between active members of the same multiplayer room."
+    "/multiplayerResults/{resultId}": {
+      "schema": { "$ref": "#/entities/MultiplayerResult" },
+      "description": "Archived final results for finished Colyseus multiplayer races, readable strictly by participating drivers."
     }
   }
 }

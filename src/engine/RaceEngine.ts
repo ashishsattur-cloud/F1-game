@@ -7,11 +7,16 @@ import type {
   CoolDownShotMode,
   DamageState,
   LapAnalyticsEntry,
+  QualifyingGridEntry,
   RaceAnalyticsReport,
+  RaceIncidentEntry,
   RaceLaunchConfig,
   RadioTransmission,
+  ReplayHighlightBookmark,
+  ReplayStatusSnapshot,
   SectorStatus,
   SpectateTargetInfo,
+  StewardBanner,
   TeamSpecs,
   TelemetrySnapshot,
   TireCompound,
@@ -62,6 +67,8 @@ interface RacerAgent {
   team: TeamSpecs;
   skill: number;
   isPlayer: boolean;
+  isRival: boolean;
+  stewardPenaltiesSec: number;
   car: CarDynamicState;
   rig: F1CarRig;
   lap: number;
@@ -110,6 +117,28 @@ interface RacerAgent {
   predHeading?: number;
   visualOffset?: THREE.Vector3;
   hasRemotePacket?: boolean;
+  wasExtrapolating?: boolean;
+  rxBuffer?: Array<{
+    timeMs: number;
+    x: number;
+    y: number;
+    z: number;
+    vx: number;
+    vz: number;
+    heading: number;
+    steerAngle: number;
+  }>;
+}
+
+const REPLAY_CAPACITY = 600; // 30s @ 20Hz
+const REPLAY_STEP_SEC = 0.05;
+const REPLAY_STRIDE = 14; // x,y,z,heading,roadPitch,roadRoll,steer,wheelSpin,suspPitch,suspRoll,drs,brakeHeat,retired,sampleIdx
+
+interface ReplayFrame {
+  valid: boolean;
+  raceElapsed: number;
+  carCount: number;
+  carData: Float32Array;
 }
 
 interface DebrisParticle {
@@ -264,9 +293,17 @@ export class RaceEngine {
   private debrisGeo?: THREE.BoxGeometry;
   private debrisMat?: THREE.MeshStandardMaterial;
 
-  // Penalties & Camera smoothness
+  // Penalties, FIA Stewards & Camera smoothness
   private penaltiesSec = 0;
+  private stewardPenaltySec = 0;
   private offTrackAccum = 0;
+  private trackLimitsWarnings = 0;
+  private stewardBanner: StewardBanner | null = null;
+  private stewardBannerTimer = 0;
+  private stewardSeq = 0;
+  private incidentLog: RaceIncidentEntry[] = [];
+  private stewardPairCooldowns = new Map<string, number>();
+  private qualiAiBenchmarks: QualifyingGridEntry[] = [];
   private currentCamFov = 64;
   private currentCamRoll = 0;
   private smoothCamPos = new THREE.Vector3();
@@ -275,6 +312,39 @@ export class RaceEngine {
   private telemetryThrottle = 0;
   private broadcastAnchor = new THREE.Vector3();
   private broadcastSampleIdx = -999;
+
+  // Zero-allocation 30-second Instant Replay & Overtake Highlights ring buffer
+  private replayBuffer: ReplayFrame[] = [];
+  private replayHead = 0;
+  private replayCount = 0;
+  private replaySampleAccum = 0;
+  private replayActive = false;
+  private replayPlaying = false;
+  private replaySpeed: 0.25 | 0.5 | 1 | 2 = 1;
+  private replayCamMode: 'tv' | 'helicopter' | 'chase' | 'cockpit' = 'tv';
+  private replayCursorSec = 0;
+  private replayTracksideIdx = -999;
+  private replayTracksideAnchor = new THREE.Vector3();
+  private replayHighlights: ReplayHighlightBookmark[] = [];
+  private replayHighlightSeq = 0;
+  private prevPlayerRacePos = 0;
+  private lastOvertakeBookmarkTime = -10;
+  private replaySavedLivePoses: Array<{
+    x: number;
+    y: number;
+    z: number;
+    heading: number;
+    roadPitch: number;
+    roadRoll: number;
+    steer: number;
+    spin: number;
+    suspRoll: number;
+    suspPitch: number;
+    lockup: number;
+    drs: boolean;
+    brakeHeat: number;
+    helmetVis: boolean;
+  }> = [];
 
   // Driver-Crew Team Radio Queue
   private activeRadio: RadioTransmission | null = null;
@@ -286,6 +356,7 @@ export class RaceEngine {
   private wearRadioSent = false;
   private damageRadioSent = false;
   private limpModeAlertSent = false;
+  private rivalRadioSent = false;
   private aiDnfRadioCooldown = 0;
   private aiPitRadioCooldown = 0;
   private mandatoryPitRadioSent = false;
@@ -327,6 +398,10 @@ export class RaceEngine {
   private mpWaitingForFinishers = false;
   private mpFinishedAll = false;
   private mpPingMs = 0;
+  private mpServerClockOffsetMs: number | null = null;
+  private mpLastSnapArrivalMs = 0;
+  private mpSnapIntervalAvgMs = 40;
+  private mpSnapJitterMs = 8;
   private mpTelemetrySendAccum = 0;
   private nameTagTextures: THREE.Texture[] = [];
   private nameTagMaterials: THREE.SpriteMaterial[] = [];
@@ -422,6 +497,16 @@ export class RaceEngine {
 
     // Apply initial Graphics Quality tier (Auto or explicit preset)
     this.applyGraphicsTier(this.resolveInitialQuality(this.assists.graphicsQuality));
+
+    // Pre-allocate 600-frame (30s @ 20Hz) replay ring buffer
+    for (let i = 0; i < REPLAY_CAPACITY; i++) {
+      this.replayBuffer.push({
+        valid: false,
+        raceElapsed: 0,
+        carCount: 0,
+        carData: new Float32Array(10 * REPLAY_STRIDE),
+      });
+    }
 
     // Spawn 10-Car Grid
     this.spawnGrid();
@@ -891,12 +976,47 @@ export class RaceEngine {
         skill: 1.0,
         isPlayer: true,
       });
+
+      if (this.config.mode === 'qualifying') {
+        const circuitTarget = CIRCUITS[this.config.circuitId].targetLapTimeSec;
+        const wetPenalty =
+          this.weatherPhase === 'heavy_rain'
+            ? 1.14
+            : this.weatherPhase === 'light_rain'
+              ? 1.06
+              : 1.0;
+        const benchList: QualifyingGridEntry[] = [];
+        TEAMS.forEach((team) => {
+          team.drivers.forEach((drv, idx) => {
+            if (team.id === basePlayerTeam.id && idx === 1) return;
+            const carEdge = (team.baseAero + team.basePower + team.baseChassis) / 3;
+            const paceMult = 1.0 / (0.94 + (drv.skill - 0.96) * 0.55 + (carEdge - 1.0) * 0.48);
+            const jitter = 0.992 + Math.random() * 0.017;
+            const lapTimeSec = Number((circuitTarget * wetPenalty * paceMult * jitter).toFixed(3));
+            benchList.push({
+              id: `${team.id}_${drv.code}`,
+              name: drv.name,
+              code: drv.code,
+              teamId: team.id,
+              teamName: team.name,
+              teamColor: team.primaryColor,
+              lapTimeSec,
+              position: 1,
+              isPlayer: false,
+            });
+          });
+        });
+        this.qualiAiBenchmarks = benchList;
+      }
     } else {
       // Build 10-car field across the 5 constructors (replacing 2nd driver of player's team)
       const aiPool: typeof gridDrivers = [];
       TEAMS.forEach((team) => {
         team.drivers.forEach((drv, idx) => {
           if (team.id === playerTeam.id && idx === 1) return;
+          const isRival = Boolean(
+            this.config.rivalDriverCode && drv.code === this.config.rivalDriverCode
+          );
           aiPool.push({
             id: `${team.id}_${drv.code}`,
             isHuman: false,
@@ -904,7 +1024,7 @@ export class RaceEngine {
             code: drv.code,
             number: drv.number,
             team,
-            skill: drv.skill,
+            skill: drv.skill + (isRival ? 0.016 : 0),
             isPlayer: false,
           });
         });
@@ -996,6 +1116,10 @@ export class RaceEngine {
         team: entry.team,
         skill: entry.skill,
         isPlayer: entry.isPlayer,
+        isRival: Boolean(
+          !entry.isPlayer && this.config.rivalDriverCode && entry.code === this.config.rivalDriverCode
+        ),
+        stewardPenaltiesSec: 0,
         car,
         rig,
         lap: 1,
@@ -1199,6 +1323,357 @@ export class RaceEngine {
     });
   }
 
+  private pushStewardBanner(
+    title: string,
+    detail: string,
+    penaltySec: number,
+    severity: StewardBanner['severity'],
+    logText?: string
+  ) {
+    this.stewardSeq += 1;
+    this.stewardBanner = {
+      id: this.stewardSeq,
+      title,
+      detail,
+      penaltySec,
+      severity,
+    };
+    this.stewardBannerTimer = 4.8;
+    if (logText) {
+      this.incidentLog.unshift({
+        lap: Math.min(this.playerAgent?.lap ?? 1, this.config.laps),
+        text: logText,
+        penaltySec,
+      });
+      if (this.incidentLog.length > 14) {
+        this.incidentLog.length = 14;
+      }
+    }
+  }
+
+  private recordHighlight(
+    label: string,
+    timeSec: number,
+    kind: ReplayHighlightBookmark['kind']
+  ) {
+    this.replayHighlightSeq += 1;
+    this.replayHighlights.unshift({
+      id: this.replayHighlightSeq,
+      label,
+      timeSec,
+      kind,
+    });
+    if (this.replayHighlights.length > 10) {
+      this.replayHighlights.length = 10;
+    }
+  }
+
+  private getReplayBounds(): { minTime: number; maxTime: number; duration: number; startSlot: number } {
+    if (this.replayCount === 0) {
+      return { minTime: 0, maxTime: 0, duration: 0, startSlot: 0 };
+    }
+    const startSlot =
+      (this.replayHead - this.replayCount + REPLAY_CAPACITY) % REPLAY_CAPACITY;
+    const newestSlot =
+      (this.replayHead - 1 + REPLAY_CAPACITY) % REPLAY_CAPACITY;
+    const minTime = this.replayBuffer[startSlot].raceElapsed;
+    const maxTime = this.replayBuffer[newestSlot].raceElapsed;
+    return {
+      minTime,
+      maxTime,
+      duration: Math.max(0, maxTime - minTime),
+      startSlot,
+    };
+  }
+
+  private recordReplayFrame() {
+    const slot = this.replayBuffer[this.replayHead];
+    slot.valid = true;
+    slot.raceElapsed = this.raceElapsed;
+    const count = Math.min(10, this.racers.length);
+    slot.carCount = count;
+    const data = slot.carData;
+    for (let i = 0; i < count; i++) {
+      const r = this.racers[i];
+      const c = r.car;
+      const base = i * REPLAY_STRIDE;
+      data[base] = c.position.x;
+      data[base + 1] = c.position.y;
+      data[base + 2] = c.position.z;
+      data[base + 3] = c.heading;
+      data[base + 4] = c.roadPitch;
+      data[base + 5] = c.roadRoll;
+      data[base + 6] = c.steerAngle;
+      data[base + 7] = c.velocity.length();
+      data[base + 8] = c.suspensionPitch;
+      data[base + 9] = c.suspensionRoll;
+      data[base + 10] = c.drsActive ? 1 : 0;
+      data[base + 11] = c.brakeHeat;
+      data[base + 12] = c.retired ? 1 : 0;
+      data[base + 13] = c.lastSampleIdx;
+    }
+    this.replayHead = (this.replayHead + 1) % REPLAY_CAPACITY;
+    if (this.replayCount < REPLAY_CAPACITY) {
+      this.replayCount += 1;
+    }
+  }
+
+  private applyReplayPose(cursorSec: number, dt: number) {
+    const bounds = this.getReplayBounds();
+    if (this.replayCount < 2) return;
+
+    const clampedCursor = THREE.MathUtils.clamp(cursorSec, 0, bounds.duration);
+    const targetRaceTime = bounds.minTime + clampedCursor;
+
+    // Locate bracketing frame indices via linear walk over <= 600 items (fast, zero-alloc)
+    let idxA = bounds.startSlot;
+    let idxB = bounds.startSlot;
+    for (let i = 0; i < this.replayCount; i++) {
+      const sIdx = (bounds.startSlot + i) % REPLAY_CAPACITY;
+      const f = this.replayBuffer[sIdx];
+      if (f.raceElapsed <= targetRaceTime) {
+        idxA = sIdx;
+        idxB = (bounds.startSlot + Math.min(i + 1, this.replayCount - 1)) % REPLAY_CAPACITY;
+      } else {
+        break;
+      }
+    }
+
+    const fA = this.replayBuffer[idxA];
+    const fB = this.replayBuffer[idxB];
+    const span = Math.max(1e-4, fB.raceElapsed - fA.raceElapsed);
+    const alpha = idxA === idxB ? 0 : THREE.MathUtils.clamp((targetRaceTime - fA.raceElapsed) / span, 0, 1);
+
+    const count = Math.min(this.racers.length, fA.carCount);
+    const dA = fA.carData;
+    const dB = fB.carData;
+
+    let playerX = 0;
+    let playerY = 0;
+    let playerZ = 0;
+    let playerH = 0;
+    let playerPitch = 0;
+    let playerRoll = 0;
+    let playerSpd = 0;
+    let playerSampleIdx = 0;
+
+    for (let i = 0; i < count; i++) {
+      const r = this.racers[i];
+      const base = i * REPLAY_STRIDE;
+
+      const x = THREE.MathUtils.lerp(dA[base], dB[base], alpha);
+      const y = THREE.MathUtils.lerp(dA[base + 1], dB[base + 1], alpha);
+      const z = THREE.MathUtils.lerp(dA[base + 2], dB[base + 2], alpha);
+
+      let hDiff = dB[base + 3] - dA[base + 3];
+      while (hDiff > Math.PI) hDiff -= Math.PI * 2;
+      while (hDiff < -Math.PI) hDiff += Math.PI * 2;
+      const heading = dA[base + 3] + hDiff * alpha;
+
+      const roadPitch = THREE.MathUtils.lerp(dA[base + 4], dB[base + 4], alpha);
+      const roadRoll = THREE.MathUtils.lerp(dA[base + 5], dB[base + 5], alpha);
+      const steer = THREE.MathUtils.lerp(dA[base + 6], dB[base + 6], alpha);
+      const spdMs = THREE.MathUtils.lerp(dA[base + 7], dB[base + 7], alpha);
+      const suspPitch = THREE.MathUtils.lerp(dA[base + 8], dB[base + 8], alpha);
+      const suspRoll = THREE.MathUtils.lerp(dA[base + 9], dB[base + 9], alpha);
+      const drs = dA[base + 10] > 0.5;
+      const brakeHeat = THREE.MathUtils.lerp(dA[base + 11], dB[base + 11], alpha);
+
+      r.rig.root.position.set(x, y, z);
+      r.rig.root.rotation.order = 'YXZ';
+      r.rig.root.rotation.set(roadPitch, heading, roadRoll, 'YXZ');
+      const spinDelta = this.replayPlaying ? (spdMs / 0.34) * dt * this.replaySpeed : 0;
+      r.rig.setSteerAndSpin(steer, spinDelta, suspRoll, suspPitch, 0);
+      r.rig.setDrsOpen(drs, dt);
+      r.rig.setBrakeGlow(brakeHeat);
+      r.rig.helmetGroup.visible = !(r.isPlayer && this.replayCamMode === 'cockpit');
+
+      if (r.isPlayer) {
+        playerX = x;
+        playerY = y;
+        playerZ = z;
+        playerH = heading;
+        playerPitch = roadPitch;
+        playerRoll = roadRoll;
+        playerSpd = spdMs;
+        playerSampleIdx = Math.round(dA[base + 13]) % this.track.samples.length;
+      }
+    }
+
+    // Update Broadcast Replay Camera
+    const sinH = Math.sin(playerH);
+    const cosH = Math.cos(playerH);
+    _v1.set(-sinH, 0, -cosH);
+    _v2.set(cosH, 0, -sinH);
+
+    if (this.replayCamMode === 'cockpit') {
+      const cosP = Math.cos(playerPitch);
+      const sinP = Math.sin(playerPitch);
+      _v3.set(-sinH * cosP, sinP, -cosH * cosP);
+      _camPos.set(playerX + sinH * -0.02, playerY + 0.71, playerZ + cosH * -0.02);
+      _camTarget.copy(_camPos).addScaledVector(_v3, 22);
+      _camTarget.y -= 0.78;
+      this.camera.position.copy(_camPos);
+      this.camera.lookAt(_camTarget);
+      this.camera.rotateZ(playerRoll * 0.85);
+      this.currentCamFov = THREE.MathUtils.damp(this.currentCamFov, 74, 8, dt);
+    } else if (this.replayCamMode === 'helicopter') {
+      const orbitAngle = clampedCursor * 0.32;
+      _camPos.set(
+        playerX + Math.sin(orbitAngle) * 16.5,
+        playerY + 11.5,
+        playerZ + Math.cos(orbitAngle) * 16.5
+      );
+      _camTarget.set(playerX, playerY + 0.55, playerZ);
+      this.camera.position.lerp(_camPos, 1 - Math.exp(-8 * dt));
+      this.camera.lookAt(_camTarget);
+      this.currentCamFov = THREE.MathUtils.damp(this.currentCamFov, 46, 6, dt);
+    } else if (this.replayCamMode === 'chase') {
+      const speedKmh = playerSpd * 3.6;
+      const dist = 6.2 + (speedKmh / 350) * 1.2;
+      _camPos.set(playerX - _v1.x * dist, playerY + 2.35, playerZ - _v1.z * dist);
+      _camTarget.set(playerX + _v1.x * 9, playerY + 0.85, playerZ + _v1.z * 9);
+      this.camera.position.lerp(_camPos, 1 - Math.exp(-12 * dt));
+      this.camera.lookAt(_camTarget);
+      this.currentCamFov = THREE.MathUtils.damp(this.currentCamFov, 63, 6, dt);
+    } else {
+      // Broadcast Trackside Telephoto Cam jumping smoothly along corners
+      const total = this.track.samples.length;
+      const fwdDelta =
+        this.replayTracksideIdx >= 0
+          ? (this.replayTracksideIdx - playerSampleIdx + total) % total
+          : 999;
+      if (this.replayTracksideIdx < 0 || (fwdDelta > 95 && fwdDelta < total - 18)) {
+        const nextIdx = (playerSampleIdx + 36) % total;
+        this.replayTracksideIdx = nextIdx;
+        const sp = this.track.samples[nextIdx];
+        const sideSign = nextIdx % 2 === 0 ? 1 : -1;
+        const latDist = Math.min(sp.wallDist - 1.2, sp.halfWidth + 6.4);
+        this.replayTracksideAnchor
+          .copy(sp.point)
+          .addScaledVector(sp.right, sideSign * latDist);
+        this.replayTracksideAnchor.y += 2.2;
+        this.camera.position.copy(this.replayTracksideAnchor);
+      }
+      _camTarget.set(playerX, playerY + 0.55, playerZ);
+      const dist = this.camera.position.distanceTo(_camTarget);
+      this.camera.lookAt(_camTarget);
+      this.currentCamFov = THREE.MathUtils.clamp(44 - (dist - 12) * 0.25, 28, 44);
+    }
+
+    if (Math.abs(this.camera.fov - this.currentCamFov) > 0.05) {
+      this.camera.fov = this.currentCamFov;
+      this.camera.updateProjectionMatrix();
+    }
+    this.sunLight.position.set(playerX + 120, playerY + 180, playerZ + 90);
+    this.sunLight.target.position.set(playerX, playerY, playerZ);
+  }
+
+  public enterReplay(targetRaceTimeSec?: number) {
+    if (this.disposed || this.replayCount < 2 || this.replayActive) return;
+    this.replaySavedLivePoses = this.racers.map((r) => ({
+      x: r.rig.root.position.x,
+      y: r.rig.root.position.y,
+      z: r.rig.root.position.z,
+      heading: r.car.heading,
+      roadPitch: r.car.roadPitch,
+      roadRoll: r.car.roadRoll,
+      steer: r.car.steerAngle,
+      spin: r.car.wheelSpinAccum,
+      suspRoll: r.car.suspensionRoll,
+      suspPitch: r.car.suspensionPitch,
+      lockup: r.car.frontLockupFactor,
+      drs: r.car.drsActive,
+      brakeHeat: r.car.brakeHeat,
+      helmetVis: r.rig.helmetGroup.visible,
+    }));
+
+    const bounds = this.getReplayBounds();
+    this.replayActive = true;
+    this.replayPlaying = true;
+    this.replaySpeed = 1;
+    this.replayTracksideIdx = -999;
+    if (typeof targetRaceTimeSec === 'number') {
+      this.replayCursorSec = THREE.MathUtils.clamp(
+        targetRaceTimeSec - bounds.minTime - 3.0,
+        0,
+        Math.max(0, bounds.duration - 0.2)
+      );
+    } else {
+      this.replayCursorSec = Math.max(0, bounds.duration - Math.min(8, bounds.duration));
+    }
+    this.applyReplayPose(this.replayCursorSec, 0.016);
+    this.emitTelemetry(this.inputManager.poll(this.assists, 0.016, 0));
+  }
+
+  public exitReplay() {
+    if (!this.replayActive) return;
+    this.replayActive = false;
+    this.replayPlaying = false;
+    this.racers.forEach((r, i) => {
+      const saved = this.replaySavedLivePoses[i];
+      if (!saved) return;
+      r.rig.root.position.set(saved.x, saved.y, saved.z);
+      r.rig.root.rotation.order = 'YXZ';
+      r.rig.root.rotation.set(saved.roadPitch, saved.heading, saved.roadRoll, 'YXZ');
+      r.rig.setSteerAndSpin(saved.steer, 0, saved.suspRoll, saved.suspPitch, saved.lockup);
+      r.rig.setDrsOpen(saved.drs, 0.016);
+      r.rig.setBrakeGlow(saved.brakeHeat);
+      r.rig.helmetGroup.visible = saved.helmetVis;
+    });
+    this.replaySavedLivePoses.length = 0;
+    this.camInitialized = false;
+    this.emitTelemetry(this.inputManager.poll(this.assists, 0.016, 0));
+  }
+
+  public setReplayPlaying(playing: boolean) {
+    if (!this.replayActive) return;
+    const bounds = this.getReplayBounds();
+    if (playing && this.replayCursorSec >= bounds.duration - 0.05) {
+      this.replayCursorSec = 0;
+    }
+    this.replayPlaying = playing;
+    this.emitTelemetry(this.inputManager.poll(this.assists, 0.016, 0));
+  }
+
+  public setReplaySpeed(speed: 0.25 | 0.5 | 1 | 2) {
+    this.replaySpeed = speed;
+    this.emitTelemetry(this.inputManager.poll(this.assists, 0.016, 0));
+  }
+
+  public setReplayCamMode(mode: 'tv' | 'helicopter' | 'chase' | 'cockpit') {
+    this.replayCamMode = mode;
+    this.replayTracksideIdx = -999;
+    this.emitTelemetry(this.inputManager.poll(this.assists, 0.016, 0));
+  }
+
+  public seekReplay(cursorSec: number) {
+    if (!this.replayActive) return;
+    const bounds = this.getReplayBounds();
+    this.replayCursorSec = THREE.MathUtils.clamp(cursorSec, 0, bounds.duration);
+    this.applyReplayPose(this.replayCursorSec, 0.016);
+    this.emitTelemetry(this.inputManager.poll(this.assists, 0.016, 0));
+  }
+
+  public jumpToReplayHighlight(highlightId: number) {
+    const item = this.replayHighlights.find((h) => h.id === highlightId);
+    if (!item) return;
+    if (!this.replayActive) {
+      this.enterReplay(item.timeSec);
+      return;
+    }
+    const bounds = this.getReplayBounds();
+    this.replayCursorSec = THREE.MathUtils.clamp(
+      item.timeSec - bounds.minTime - 3.0,
+      0,
+      Math.max(0, bounds.duration - 0.2)
+    );
+    this.replayPlaying = true;
+    this.replayTracksideIdx = -999;
+    this.applyReplayPose(this.replayCursorSec, 0.016);
+    this.emitTelemetry(this.inputManager.poll(this.assists, 0.016, 0));
+  }
+
   public cycleSpectateTarget(delta: -1 | 1) {
     if (this.racePhase !== 'dnf' || this.racers.length === 0 || this.dnfSpectateLockSec > 0) return;
     const ordered = this.getSortedRacers();
@@ -1347,60 +1822,90 @@ export class RaceEngine {
       }
     }
 
+    const recvMs = performance.now();
+    if (this.mpLastSnapArrivalMs > 0) {
+      const arrivalDt = recvMs - this.mpLastSnapArrivalMs;
+      if (arrivalDt > 4 && arrivalDt < 250) {
+        const deltaErr = Math.abs(arrivalDt - this.mpSnapIntervalAvgMs);
+        this.mpSnapJitterMs = this.mpSnapJitterMs * 0.85 + Math.min(80, deltaErr) * 0.15;
+        this.mpSnapIntervalAvgMs = this.mpSnapIntervalAvgMs * 0.9 + Math.min(120, arrivalDt) * 0.1;
+      }
+    }
+    this.mpLastSnapArrivalMs = recvMs;
+
+    const snapServerMs =
+      typeof snap.serverTimeMs === 'number' && Number.isFinite(snap.serverTimeMs)
+        ? snap.serverTimeMs
+        : Date.now();
+    const rawClockOffset = recvMs - snapServerMs;
+    if (this.mpServerClockOffsetMs === null) {
+      this.mpServerClockOffsetMs = rawClockOffset;
+    } else if (Math.abs(rawClockOffset - this.mpServerClockOffsetMs) > 800) {
+      this.mpServerClockOffsetMs = rawClockOffset;
+    } else if (rawClockOffset < this.mpServerClockOffsetMs) {
+      // Pull quickly toward lower-latency packets to track minimum queue delay
+      this.mpServerClockOffsetMs += (rawClockOffset - this.mpServerClockOffsetMs) * 0.28;
+    } else {
+      // Drift upward gently so network jitter spikes never advance the render clock
+      this.mpServerClockOffsetMs += (rawClockOffset - this.mpServerClockOffsetMs) * 0.025;
+    }
+
     for (const remote of snap.cars) {
       const agent = this.racers.find((r) => r.id === remote.id);
       if (!agent || agent.isPlayer) continue;
 
       const wasRetired = agent.car.retired;
 
-      // Only reset remote prediction anchor when kinematics actually changed (prevents stale snapshot snap-backs!)
+      // Timestamp jitter buffer using server simulation time so Hermite velocity tangents remain exact
+      if (!agent.rxBuffer) agent.rxBuffer = [];
+      const buf = agent.rxBuffer;
+      const prevSample = buf.length > 0 ? buf[buf.length - 1] : null;
+      const sampleTimeMs =
+        prevSample && snapServerMs <= prevSample.timeMs
+          ? prevSample.timeMs + 1
+          : snapServerMs;
+      buf.push({
+        timeMs: sampleTimeMs,
+        x: remote.x,
+        y: remote.y,
+        z: remote.z,
+        vx: remote.vx,
+        vz: remote.vz,
+        heading: remote.heading,
+        steerAngle: remote.steerAngle,
+      });
+      if (buf.length > 16) {
+        buf.splice(0, buf.length - 16);
+      }
+
       const rxP = agent.rxPos!;
       const rxV = agent.rxVel!;
-      const posChanged =
-        Math.abs(remote.x - rxP.x) > 1e-3 ||
-        Math.abs(remote.z - rxP.z) > 1e-3 ||
-        Math.abs(remote.y - rxP.y) > 2e-3;
-      const velChanged =
-        Math.abs(remote.vx - rxV.x) > 1e-2 || Math.abs(remote.vz - rxV.z) > 1e-2;
-      const angChanged =
-        Math.abs(remote.heading - (agent.rxHeading ?? 0)) > 1e-3 ||
-        Math.abs(remote.steerAngle - (agent.rxSteer ?? 0)) > 2e-3;
+      rxP.set(remote.x, remote.y, remote.z);
+      rxV.set(remote.vx, 0, remote.vz);
+      agent.rxHeading = remote.heading;
+      agent.rxSteer = remote.steerAngle;
+      agent.rxPacketAge = 0;
 
-      if (!agent.hasRemotePacket || posChanged || velChanged || angChanged) {
-        rxP.set(remote.x, remote.y, remote.z);
-        rxV.set(remote.vx, 0, remote.vz);
-        agent.rxHeading = remote.heading;
-        agent.rxSteer = remote.steerAngle;
-        agent.rxPacketAge = 0;
+      agent.targetPos?.set(remote.x, remote.y, remote.z);
+      agent.targetVel?.set(remote.vx, 0, remote.vz);
+      agent.targetHeading = remote.heading;
+      agent.targetSteer = remote.steerAngle;
 
-        agent.targetPos?.set(remote.x, remote.y, remote.z);
-        agent.targetVel?.set(remote.vx, 0, remote.vz);
-        agent.targetHeading = remote.heading;
-        agent.targetSteer = remote.steerAngle;
-
-        const predPos = agent.predPos!;
-        const predVel = agent.predVel!;
-        const visOff = agent.visualOffset!;
-
-        if (!agent.hasRemotePacket || agent.car.position.distanceToSquared(rxP) > 256) {
-          agent.hasRemotePacket = true;
-          predPos.copy(rxP);
-          predVel.copy(rxV);
-          agent.predHeading = remote.heading;
-          visOff.set(0, 0, 0);
-          agent.car.position.copy(rxP);
-          agent.car.velocity.copy(rxV);
-          agent.car.heading = remote.heading;
-        } else {
-          // Preserve current rendered location as error offset and decay it smoothly onto the new anchor
-          visOff.subVectors(agent.car.position, rxP);
-          if (visOff.lengthSq() > 100) {
-            visOff.setLength(10);
-          }
-          predPos.copy(rxP);
-          predVel.copy(rxV);
-          agent.predHeading = remote.heading;
-        }
+      if (!agent.hasRemotePacket) {
+        agent.hasRemotePacket = true;
+        agent.wasExtrapolating = false;
+        agent.predPos?.copy(rxP);
+        agent.predVel?.copy(rxV);
+        agent.predHeading = remote.heading;
+        agent.visualOffset?.set(0, 0, 0);
+        agent.car.position.copy(rxP);
+        agent.car.velocity.copy(rxV);
+        agent.car.heading = remote.heading;
+      } else if (agent.wasExtrapolating) {
+        // Re-anchoring after brief packet delay: keep smooth residual while interpolation resumes
+        agent.predPos?.copy(rxP);
+        agent.predVel?.copy(rxV);
+        agent.predHeading = remote.heading;
       }
 
       const prevLap = agent.lap;
@@ -2578,6 +3083,78 @@ export class RaceEngine {
                 }
               }
 
+              // FIA Stewards Collision Fault Evaluation (without interrupting race via Safety Car)
+              if (
+                impactMag > 4.6 &&
+                (ra.isPlayer || rb.isPlayer) &&
+                this.racePhase === 'racing' &&
+                this.raceElapsed > 2.2 &&
+                this.config.mode !== 'test_drive'
+              ) {
+                const pairKey = ra.id < rb.id ? `${ra.id}_${rb.id}` : `${rb.id}_${ra.id}`;
+                const lastEval = this.stewardPairCooldowns.get(pairKey) ?? -99;
+                if (this.raceElapsed - lastEval > 3.5) {
+                  this.stewardPairCooldowns.set(pairKey, this.raceElapsed);
+                  const playerSide = ra.isPlayer ? ra : rb;
+                  const aiSide = ra.isPlayer ? rb : ra;
+                  const pLocalFront = ra.isPlayer ? localFrontA : localFrontB;
+                  const aiLocalFront = ra.isPlayer ? localFrontB : localFrontA;
+                  const pSpd = playerSide.car.velocity.length();
+                  const aiSpd = aiSide.car.velocity.length();
+
+                  const playerFault =
+                    (pLocalFront > 0.42 && pSpd > aiSpd + 1.8) ||
+                    (impactMag > 6.0 &&
+                      pLocalFront > 0.22 &&
+                      playerSide.totalProgress <= aiSide.totalProgress + 0.004);
+                  const aiFault = aiLocalFront > 0.44 && aiSpd > pSpd + 1.8;
+
+                  if (playerFault) {
+                    const penSec = impactMag >= 8.2 ? 10 : 5;
+                    this.stewardPenaltySec += penSec;
+                    this.penaltiesSec += penSec;
+                    this.pushStewardBanner(
+                      `+${penSec}s TIME PENALTY`,
+                      `Causing a collision with ${aiSide.code} (${aiSide.name})`,
+                      penSec,
+                      'penalty',
+                      `+${penSec}s Causing collision w/ ${aiSide.code}`
+                    );
+                    this.recordHighlight(
+                      `Contact w/ ${aiSide.code} (+${penSec}s)`,
+                      this.raceElapsed,
+                      'incident'
+                    );
+                    this.pushRadio(
+                      'engineer',
+                      'RACE ENGINEER',
+                      `FIA Stewards gave us a +${penSec}s penalty for contact with ${aiSide.code}. Keep it clean!`
+                    );
+                  } else if (aiFault) {
+                    aiSide.stewardPenaltiesSec += 5;
+                    this.pushStewardBanner(
+                      'NO FURTHER ACTION',
+                      `${aiSide.code} handed +5s penalty for rear-end contact`,
+                      0,
+                      'cleared',
+                      `${aiSide.code} +5s for contact (NFA)`
+                    );
+                    this.recordHighlight(
+                      `Contact by ${aiSide.code} (NFA)`,
+                      this.raceElapsed,
+                      'incident'
+                    );
+                  } else if (impactMag > 5.8) {
+                    this.pushStewardBanner(
+                      'INCIDENT NOTED',
+                      `Wheel-to-wheel contact with ${aiSide.code} — Racing incident`,
+                      0,
+                      'warning'
+                    );
+                  }
+                }
+              }
+
               _v3.copy(a.position).lerp(b.position, 0.5);
               this.emitSparks(_v3, a.heading, a.velocity, impactMag > 5.4 ? 10 : 5);
               if (impactMag > 4.2) {
@@ -2927,6 +3504,15 @@ export class RaceEngine {
             });
             this.playerCurrentLapTopSpeedKmh = 0;
           }
+          if (agent.isPlayer && (agent.bestLapTime === lapTime || this.config.mode === 'qualifying')) {
+            if (agent.bestLapTime === lapTime && this.raceElapsed > 15) {
+              this.recordHighlight(
+                `Personal Best ${lapTime.toFixed(2)}s`,
+                Math.max(0, this.raceElapsed - 1.5),
+                'fastest'
+              );
+            }
+          }
         }
         agent.currentLapStartTime = this.raceElapsed;
         if (agent.lap >= this.config.laps && !agent.finished) {
@@ -2935,7 +3521,7 @@ export class RaceEngine {
             this.config.mode !== 'qualifying' &&
             this.config.mode !== 'test_drive' &&
             this.config.laps >= 3;
-          let extraPen = 0;
+          let extraPen = agent.isPlayer ? 0 : agent.stewardPenaltiesSec;
           if (agent.isPlayer) {
             if (pitMandatory && agent.pitStops === 0) {
               this.pitPenaltySec = 20;
@@ -3445,19 +4031,75 @@ export class RaceEngine {
                 : r.finished && leader.finished
                   ? Math.max(0.08, (r.finishTime ?? 0) - (leader.finishTime ?? 0))
                   : Math.max(0.08, ((leader.totalProgress - r.totalProgress) * totalLen) / 58),
-            bestLap: r.bestLapTime,
+              bestLap: r.bestLapTime,
             isPlayer: r.isPlayer,
+            isRival: r.isRival,
             pitting: r.pitting,
             pitStops: r.pitStops,
             retired: r.car.retired,
             dnfReason: r.car.dnfReason,
             compound: r.car.tires.compound,
             drsActive: r.car.drsActive,
+            penaltiesSec: r.isPlayer ? Math.round(this.penaltiesSec) : Math.round(r.stewardPenaltiesSec),
             sectors: [...r.sectorStates] as [SectorStatus, SectorStatus, SectorStatus],
           }));
 
+    let qualifyingGrid: QualifyingGridEntry[] | undefined;
+    if (this.config.mode === 'qualifying') {
+      const playerQualiEntry: QualifyingGridEntry = {
+        id: 'player',
+        name: this.playerAgent.name,
+        code: this.playerAgent.code,
+        teamId: this.playerAgent.team.id,
+        teamName: this.playerAgent.team.name,
+        teamColor: this.playerAgent.team.primaryColor,
+        lapTimeSec: this.playerAgent.bestLapTime,
+        position: 1,
+        isPlayer: true,
+      };
+      const combined = [...this.qualiAiBenchmarks, playerQualiEntry].sort((a, b) => {
+        if (a.lapTimeSec === null && b.lapTimeSec === null) return 0;
+        if (a.lapTimeSec === null) return 1;
+        if (b.lapTimeSec === null) return -1;
+        return a.lapTimeSec - b.lapTimeSec;
+      });
+      qualifyingGrid = combined.map((entry, idx) => ({
+        ...entry,
+        position: idx + 1,
+      }));
+    }
+
     const playerStandingPos =
-      mappedStandings.find((s) => s.isPlayer)?.position ?? playerPosIdx + 1;
+      this.config.mode === 'qualifying' && qualifyingGrid
+        ? (qualifyingGrid.find((g) => g.isPlayer)?.position ?? 10)
+        : (mappedStandings.find((s) => s.isPlayer)?.position ?? playerPosIdx + 1);
+
+    // Detect clean race overtakes for Highlight Bookmarks
+    if (
+      !this.replayActive &&
+      this.racePhase === 'racing' &&
+      this.raceElapsed > 3.2 &&
+      !this.playerAgent.pitting &&
+      this.config.mode !== 'qualifying' &&
+      this.config.mode !== 'test_drive'
+    ) {
+      if (
+        this.prevPlayerRacePos > 0 &&
+        playerStandingPos < this.prevPlayerRacePos &&
+        this.raceElapsed - this.lastOvertakeBookmarkTime > 2.8
+      ) {
+        const passed = mappedStandings.find((s) => s.position === playerStandingPos + 1);
+        if (passed && !passed.pitting && !passed.retired) {
+          this.lastOvertakeBookmarkTime = this.raceElapsed;
+          this.recordHighlight(
+            `Overtake P${playerStandingPos} on ${passed.code}`,
+            this.raceElapsed,
+            'overtake'
+          );
+        }
+      }
+      this.prevPlayerRacePos = playerStandingPos;
+    }
 
     const pSpeedKmh = Math.round(pCar.velocity.length() * 3.6);
     const pTireMetrics = computeTireWeatherGripMetrics(
@@ -3536,6 +4178,26 @@ export class RaceEngine {
       pitMandatory,
       playerPitStops: this.playerAgent.pitStops,
       pitPenaltySec: this.pitPenaltySec,
+      stewardPenaltySec: Math.round(this.stewardPenaltySec),
+      stewardBanner: this.stewardBanner,
+      incidentLog: [...this.incidentLog],
+      qualifyingGrid,
+      rivalDriverCode: this.config.rivalDriverCode ?? null,
+      replayStatus: (() => {
+        const bounds = this.getReplayBounds();
+        return {
+          active: this.replayActive,
+          playing: this.replayPlaying,
+          speed: this.replaySpeed,
+          camMode: this.replayCamMode,
+          cursorSec: Number(this.replayCursorSec.toFixed(2)),
+          durationSec: Number(bounds.duration.toFixed(2)),
+          replayRaceTimeSec: Number((bounds.minTime + this.replayCursorSec).toFixed(2)),
+          highlights: this.replayHighlights.filter(
+            (h) => h.timeSec >= bounds.minTime && h.timeSec <= bounds.maxTime
+          ),
+        } satisfies ReplayStatusSnapshot;
+      })(),
       lap: Math.min(this.playerAgent.lap, this.config.laps),
       totalLaps: this.config.laps,
       position: playerStandingPos,
@@ -3692,9 +4354,48 @@ export class RaceEngine {
     const playerSpeedMs = this.playerAgent ? this.playerAgent.car.velocity.length() : 0;
     const polled = this.inputManager.poll(this.assists, dt, playerSpeedMs);
 
-    if (polled.pauseToggle) {
-      this.onPauseToggle();
+    if (polled.replayToggle && !this.isMultiplayer && this.replayCount >= 2 && this.racePhase !== 'countdown') {
+      if (this.replayActive) {
+        this.exitReplay();
+      } else {
+        this.enterReplay();
+      }
     }
+    if (polled.pauseToggle) {
+      if (this.replayActive) {
+        this.exitReplay();
+      } else {
+        this.onPauseToggle();
+      }
+    }
+
+    if (this.replayActive) {
+      const bounds = this.getReplayBounds();
+      if (this.replayPlaying && bounds.duration > 0) {
+        this.replayCursorSec += dt * this.replaySpeed;
+        if (this.replayCursorSec >= bounds.duration) {
+          this.replayCursorSec = bounds.duration;
+          this.replayPlaying = false;
+        }
+      }
+      this.applyReplayPose(this.replayCursorSec, dt);
+      this.audio.update(4000, 0, 0, 0, this.assists.audioVolume, true, false);
+      this.telemetryThrottle += dt;
+      if (this.telemetryThrottle >= 0.066) {
+        this.telemetryThrottle = 0;
+        this.emitTelemetry(polled);
+      }
+      if (!this.contextLost && !tabHidden) {
+        this.renderer.render(this.scene, this.camera);
+      }
+      if (this.isSoftwareGl && !this.contextLost && !tabHidden) {
+        this.afterDraw(this.tick);
+      } else {
+        this.frameId = requestAnimationFrame(this.tick);
+      }
+      return;
+    }
+
     if (polled.cameraCycle) {
       this.cycleCameraMode();
     }
@@ -3739,6 +4440,12 @@ export class RaceEngine {
         : polled;
 
     if (!this.paused || this.isMultiplayer) {
+      if (this.stewardBannerTimer > 0) {
+        this.stewardBannerTimer -= dt;
+        if (this.stewardBannerTimer <= 0) {
+          this.stewardBanner = null;
+        }
+      }
       if (this.aiDnfRadioCooldown > 0) {
         this.aiDnfRadioCooldown = Math.max(0, this.aiDnfRadioCooldown - dt);
       }
@@ -4024,16 +4731,37 @@ export class RaceEngine {
                 }
               }
 
-              // Track limits penalty accumulator
+              // FIA Track Limits Warning & Penalty System (2 warnings -> +5s penalty)
               if (
                 !agent.car.retired &&
                 agent.car.offTrack &&
-                agent.car.velocity.length() > 28
+                agent.car.velocity.length() > 28 &&
+                this.racePhase === 'racing' &&
+                this.config.mode !== 'test_drive'
               ) {
                 this.offTrackAccum += subDt;
-                if (this.offTrackAccum > 2.2) {
-                  this.penaltiesSec += 2;
+                if (this.offTrackAccum > 1.85) {
                   this.offTrackAccum = 0;
+                  this.trackLimitsWarnings += 1;
+                  if (this.trackLimitsWarnings < 3) {
+                    this.pushStewardBanner(
+                      `TRACK LIMITS WARNING (${this.trackLimitsWarnings}/3)`,
+                      'Stay inside white track boundary lines — 3rd strike incurs +5s',
+                      0,
+                      'warning'
+                    );
+                  } else {
+                    this.trackLimitsWarnings = 0;
+                    this.stewardPenaltySec += 5;
+                    this.penaltiesSec += 5;
+                    this.pushStewardBanner(
+                      '+5s TIME PENALTY',
+                      'Repeated track limits violations (3/3)',
+                      5,
+                      'penalty',
+                      '+5s Track limits (3/3)'
+                    );
+                  }
                 }
               } else {
                 this.offTrackAccum = Math.max(0, this.offTrackAccum - subDt * 0.5);
@@ -4093,8 +4821,18 @@ export class RaceEngine {
           this.resolveCarCollisions();
         }
 
-        // Smooth spline-guided prediction & error-decay interpolation for remote multiplayer cars
-        if (this.isMultiplayer) {
+        // Smooth buffered snapshot interpolation + spline-guided prediction fallback for remote cars
+        if (this.isMultiplayer && this.mpServerClockOffsetMs !== null) {
+          const interpDelayMs = THREE.MathUtils.clamp(
+            Math.max(
+              92,
+              this.mpSnapIntervalAvgMs * 2.1 + this.mpSnapJitterMs * 1.35 + this.mpPingMs * 0.15
+            ),
+            92,
+            185
+          );
+          const renderTimeMs = performance.now() - this.mpServerClockOffsetMs - interpDelayMs;
+
           for (const agent of this.racers) {
             if (agent.isPlayer || !agent.predPos || !agent.predVel || !agent.visualOffset) continue;
 
@@ -4104,75 +4842,154 @@ export class RaceEngine {
             const predPos = agent.predPos;
             const predVel = agent.predVel;
             const visOff = agent.visualOffset;
-            const predSpd = Math.hypot(predVel.x, predVel.z);
 
-            if (age < 0.45 && predSpd > 0.4) {
-              // Follow local track curvature softly so cars corner cleanly between Firestore/WS packets
-              const closest = this.track.findClosestSample(
-                predPos.x,
-                predPos.y,
-                predPos.z,
-                agent.rxSampleHint
-              );
-              agent.rxSampleHint = closest.sample.index;
-
-              // Gently align velocity & heading toward local track tangent when moving forward on track
-              const tDirX = closest.sample.tangent.x;
-              const tDirZ = closest.sample.tangent.z;
-              const velDotTrack = predVel.x * tDirX + predVel.z * tDirZ;
-              if (velDotTrack > predSpd * 0.45) {
-                const trackYaw = Math.atan2(-tDirX, -tDirZ);
-                let yawErr = trackYaw - (agent.predHeading ?? agent.car.heading);
-                while (yawErr > Math.PI) yawErr -= Math.PI * 2;
-                while (yawErr < -Math.PI) yawErr += Math.PI * 2;
-                const steerYawRate =
-                  -(agent.targetSteer ?? 0) * Math.min(1.6, predSpd * 0.032) + yawErr * 2.2;
-                const dYaw = THREE.MathUtils.clamp(steerYawRate, -2.6, 2.6) * dt;
-                agent.predHeading = (agent.predHeading ?? agent.car.heading) + dYaw;
-
-                // Rotate velocity vector gently with predicted cornering heading
-                const cosD = Math.cos(dYaw);
-                const sinD = Math.sin(dYaw);
-                const nvx = predVel.x * cosD + predVel.z * sinD;
-                const nvz = -predVel.x * sinD + predVel.z * cosD;
-                predVel.x = nvx;
-                predVel.z = nvz;
+            const buf = agent.rxBuffer;
+            let interpolatedFromBuffer = false;
+            if (buf && buf.length >= 2) {
+              while (buf.length >= 2 && buf[1].timeMs <= renderTimeMs) {
+                buf.shift();
               }
+              if (buf.length >= 2 && buf[0].timeMs <= renderTimeMs && buf[1].timeMs >= renderTimeMs) {
+                const s0 = buf[0];
+                const s1 = buf[1];
+                const spanMs = Math.max(1, s1.timeMs - s0.timeMs);
+                const t = THREE.MathUtils.clamp((renderTimeMs - s0.timeMs) / spanMs, 0, 1);
+                const dtSpan = spanMs / 1000;
+                const distSq = (s1.x - s0.x) ** 2 + (s1.z - s0.z) ** 2;
 
-              predPos.x += predVel.x * dt;
-              predPos.z += predVel.z * dt;
-              predPos.y = THREE.MathUtils.damp(
-                predPos.y,
-                closest.centerY + closest.lateralOffset * closest.rightY,
-                22,
-                dt
-              );
-              const rFwdSlope =
-                -Math.sin(agent.car.heading) * closest.sample.tangent.x * closest.sample.tangent.y -
-                Math.cos(agent.car.heading) * closest.sample.tangent.z * closest.sample.tangent.y;
-              agent.car.roadPitch = THREE.MathUtils.damp(
-                agent.car.roadPitch,
-                THREE.MathUtils.clamp(rFwdSlope, -0.4, 0.4),
-                12,
-                dt
-              );
-              agent.car.roadRoll = THREE.MathUtils.damp(
-                agent.car.roadRoll,
-                THREE.MathUtils.clamp(closest.sample.bankAngle, -0.4, 0.4),
-                12,
-                dt
-              );
-            } else if (age >= 0.45) {
-              // Packet stalled: smoothly coast down rather than flying off-track
-              const coast = Math.exp(-3.5 * dt);
-              predVel.multiplyScalar(coast);
-              predPos.x += predVel.x * dt;
-              predPos.z += predVel.z * dt;
+                if (distSq < 256) {
+                  // Cubic Hermite interpolation using exact server simulation dtSpan
+                  const t2 = t * t;
+                  const t3 = t2 * t;
+                  const h00 = 2 * t3 - 3 * t2 + 1;
+                  const h10 = t3 - 2 * t2 + t;
+                  const h01 = -2 * t3 + 3 * t2;
+                  const h11 = t3 - t2;
+
+                  const ix = h00 * s0.x + h10 * (s0.vx * dtSpan) + h01 * s1.x + h11 * (s1.vx * dtSpan);
+                  const iz = h00 * s0.z + h10 * (s0.vz * dtSpan) + h01 * s1.z + h11 * (s1.vz * dtSpan);
+                  const iy = THREE.MathUtils.lerp(s0.y, s1.y, t);
+
+                  predPos.set(ix, iy, iz);
+                  predVel.set(
+                    THREE.MathUtils.lerp(s0.vx, s1.vx, t),
+                    0,
+                    THREE.MathUtils.lerp(s0.vz, s1.vz, t)
+                  );
+                  let hd = s1.heading - s0.heading;
+                  while (hd > Math.PI) hd -= Math.PI * 2;
+                  while (hd < -Math.PI) hd += Math.PI * 2;
+                  agent.predHeading = s0.heading + hd * t;
+                  agent.targetSteer = THREE.MathUtils.lerp(s0.steerAngle, s1.steerAngle, t);
+
+                  if (agent.wasExtrapolating) {
+                    visOff.subVectors(agent.car.position, predPos);
+                    if (visOff.lengthSq() > 64) {
+                      visOff.setLength(8);
+                    }
+                    agent.wasExtrapolating = false;
+                  } else {
+                    visOff.multiplyScalar(Math.exp(-16 * dt));
+                  }
+
+                  const closest = this.track.findClosestSample(ix, iy, iz, agent.rxSampleHint);
+                  agent.rxSampleHint = closest.sample.index;
+                  const rFwdSlope =
+                    -Math.sin(agent.car.heading) * closest.sample.tangent.x * closest.sample.tangent.y -
+                    Math.cos(agent.car.heading) * closest.sample.tangent.z * closest.sample.tangent.y;
+                  agent.car.roadPitch = THREE.MathUtils.damp(
+                    agent.car.roadPitch,
+                    THREE.MathUtils.clamp(rFwdSlope, -0.4, 0.4),
+                    14,
+                    dt
+                  );
+                  agent.car.roadRoll = THREE.MathUtils.damp(
+                    agent.car.roadRoll,
+                    THREE.MathUtils.clamp(closest.sample.bankAngle, -0.4, 0.4),
+                    14,
+                    dt
+                  );
+                  interpolatedFromBuffer = true;
+                }
+              }
             }
 
-            // Decay visual residual smoothly for jitter-free frame-to-frame motion
-            const decay = Math.exp(-12.5 * dt);
-            visOff.multiplyScalar(decay);
+            if (!interpolatedFromBuffer) {
+              if (!agent.wasExtrapolating && agent.hasRemotePacket) {
+                // Transition cleanly from last rendered position without jumping to future rxP
+                predPos.copy(agent.car.position);
+                if (agent.rxVel) predVel.copy(agent.rxVel);
+                agent.predHeading = agent.car.heading;
+                visOff.set(0, 0, 0);
+                agent.wasExtrapolating = true;
+              }
+              const predSpd = Math.hypot(predVel.x, predVel.z);
+
+              if (age < 0.45 && predSpd > 0.4) {
+                // Follow local track curvature softly so cars corner cleanly during brief packet jitter
+                const closest = this.track.findClosestSample(
+                  predPos.x,
+                  predPos.y,
+                  predPos.z,
+                  agent.rxSampleHint
+                );
+                agent.rxSampleHint = closest.sample.index;
+
+                const tDirX = closest.sample.tangent.x;
+                const tDirZ = closest.sample.tangent.z;
+                const velDotTrack = predVel.x * tDirX + predVel.z * tDirZ;
+                if (velDotTrack > predSpd * 0.45) {
+                  const trackYaw = Math.atan2(-tDirX, -tDirZ);
+                  let yawErr = trackYaw - (agent.predHeading ?? agent.car.heading);
+                  while (yawErr > Math.PI) yawErr -= Math.PI * 2;
+                  while (yawErr < -Math.PI) yawErr += Math.PI * 2;
+                  const steerYawRate =
+                    -(agent.targetSteer ?? 0) * Math.min(1.6, predSpd * 0.032) + yawErr * 2.2;
+                  const dYaw = THREE.MathUtils.clamp(steerYawRate, -2.6, 2.6) * dt;
+                  agent.predHeading = (agent.predHeading ?? agent.car.heading) + dYaw;
+
+                  const cosD = Math.cos(dYaw);
+                  const sinD = Math.sin(dYaw);
+                  const nvx = predVel.x * cosD + predVel.z * sinD;
+                  const nvz = -predVel.x * sinD + predVel.z * cosD;
+                  predVel.x = nvx;
+                  predVel.z = nvz;
+                }
+
+                predPos.x += predVel.x * dt;
+                predPos.z += predVel.z * dt;
+                predPos.y = THREE.MathUtils.damp(
+                  predPos.y,
+                  closest.centerY + closest.lateralOffset * closest.rightY,
+                  22,
+                  dt
+                );
+                const rFwdSlope =
+                  -Math.sin(agent.car.heading) * closest.sample.tangent.x * closest.sample.tangent.y -
+                  Math.cos(agent.car.heading) * closest.sample.tangent.z * closest.sample.tangent.y;
+                agent.car.roadPitch = THREE.MathUtils.damp(
+                  agent.car.roadPitch,
+                  THREE.MathUtils.clamp(rFwdSlope, -0.4, 0.4),
+                  12,
+                  dt
+                );
+                agent.car.roadRoll = THREE.MathUtils.damp(
+                  agent.car.roadRoll,
+                  THREE.MathUtils.clamp(closest.sample.bankAngle, -0.4, 0.4),
+                  12,
+                  dt
+                );
+              } else if (age >= 0.45) {
+                const coast = Math.exp(-3.5 * dt);
+                predVel.multiplyScalar(coast);
+                predPos.x += predVel.x * dt;
+                predPos.z += predVel.z * dt;
+              }
+
+              // Decay visual residual smoothly for jitter-free frame-to-frame motion
+              const decay = Math.exp(-12.5 * dt);
+              visOff.multiplyScalar(decay);
+            }
 
             agent.car.position.copy(predPos).add(visOff);
             agent.car.velocity.lerp(predVel, 1 - Math.exp(-16 * dt));
@@ -4210,7 +5027,7 @@ export class RaceEngine {
               16,
               dt
             );
-            agent.car.wheelSpinAccum = (curSpd / 0.34) * dt;
+            agent.car.wheelSpinAccum += (curSpd / 0.34) * dt;
 
             const remoteHeavyDamage =
               agent.car.damage.powerUnit < 68 ||
@@ -4428,6 +5245,29 @@ export class RaceEngine {
       this.audio.update(4000, 0, 0, 0, this.assists.audioVolume, true, false);
     }
 
+    if (
+      !this.isMultiplayer &&
+      !this.paused &&
+      (this.racePhase === 'racing' || this.racePhase === 'pitting')
+    ) {
+      this.replaySampleAccum += dt;
+      if (this.replaySampleAccum >= REPLAY_STEP_SEC) {
+        this.replaySampleAccum -= REPLAY_STEP_SEC;
+        this.recordReplayFrame();
+      }
+      if (!this.rivalRadioSent && this.config.rivalDriverCode && this.raceElapsed > 18 && this.radioTimer <= 0) {
+        const rivalAgent = this.racers.find((r) => r.isRival && !r.car.retired);
+        if (rivalAgent && Math.abs(rivalAgent.totalProgress - this.playerAgent.totalProgress) < 0.032) {
+          this.rivalRadioSent = true;
+          this.pushRadio(
+            'engineer',
+            'RACE ENGINEER',
+            `Championship rival ${rivalAgent.code} is right in your gearbox — keep the pace up and race clean!`
+          );
+        }
+      }
+    }
+
     if (this.isMultiplayer) {
       this.mpTelemetrySendAccum += dt;
       if (this.mpTelemetrySendAccum >= 0.032) {
@@ -4499,6 +5339,12 @@ export class RaceEngine {
     this.playerStints.length = 0;
     this.weatherTimeline.length = 0;
     this.weatherPlan.length = 0;
+    this.replayBuffer.length = 0;
+    this.replaySavedLivePoses.length = 0;
+    this.replayHighlights.length = 0;
+    this.qualiAiBenchmarks.length = 0;
+    this.incidentLog.length = 0;
+    this.stewardPairCooldowns.clear();
     (this.scene.environment as THREE.Texture | null | undefined)?.dispose();
     this.scene.environment = null;
     this.renderer.renderLists?.dispose();

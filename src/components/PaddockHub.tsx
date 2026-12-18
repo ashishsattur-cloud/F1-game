@@ -21,19 +21,24 @@ import {
   Wrench,
   X,
 } from 'lucide-react';
+import type { QueryDocumentSnapshot } from 'firebase/firestore';
 import {
   AssistSettings,
+  CareerRaceRecord,
   CareerState,
   CircuitId,
   CloudAccountMeta,
+  ContractOffer,
   GamepadInputSource,
   GraphicsQualityPreset,
+  PendingQualiGrid,
   PublicDriverProfile,
   RaceLaunchConfig,
   TireCompound,
   WeatherPreset,
 } from '../types/game';
 import {
+  CircuitLeaderboardEntry,
   FriendSnapshot,
   FriendshipDoc,
   MultiplayerRoomState,
@@ -47,16 +52,22 @@ import {
 } from '../data/teamsAndCircuits';
 import {
   DEFAULT_GAMEPAD_MAPPING,
+  generateContractOffers,
   getRnDUpgradeCost,
   getUpgradeMultipliers,
   sanitizeDriverCode,
   sanitizeDriverNumber,
+  signContractOffer,
   updateDriverProfile,
 } from '../store/careerStore';
 import {
+  fetchCircuitLeaderboard,
+  fetchRaceHistoryPage,
+  FriendLookupProfile,
   getEffectiveOnlineStatus,
   getFriendshipPairId,
   lookupDriverByFriendCode,
+  migrateLegacyRaceHistoryIfNeeded,
   sendRoomInviteToUid,
 } from '../store/cloudCareer';
 import { multiplayerClient } from '../store/multiplayerClient';
@@ -87,6 +98,7 @@ interface PaddockHubProps {
   isGuest?: boolean;
   cloudSyncStatus: 'synced' | 'saving' | 'error';
   initialTab?: HubTab;
+  pendingQualiGrid?: PendingQualiGrid | null;
   pendingInvites: RoomInviteDoc[];
   friendships: FriendshipDoc[];
   friendProfiles: Record<string, PublicDriverProfile>;
@@ -151,6 +163,7 @@ export default function PaddockHub({
   isGuest = false,
   cloudSyncStatus,
   initialTab,
+  pendingQualiGrid,
   pendingInvites,
   friendships,
   friendProfiles,
@@ -205,7 +218,7 @@ export default function PaddockHub({
     | { status: 'idle' }
     | { status: 'not_found' }
     | { status: 'error'; message: string }
-    | { status: 'found'; profile: PublicDriverProfile }
+    | { status: 'found'; profile: FriendLookupProfile }
   >({ status: 'idle' });
   const [friendActionFeedback, setFriendActionFeedback] = useState<{
     ok: boolean;
@@ -279,11 +292,99 @@ export default function PaddockHub({
   const [quickLaps, setQuickLaps] = useState<number>(3);
   const [quickWeather, setQuickWeather] = useState<WeatherPreset>('dynamic');
   const [quickCompound, setQuickCompound] = useState<TireCompound>('medium');
+  const [circuitLeaderboard, setCircuitLeaderboard] = useState<CircuitLeaderboardEntry[]>([]);
+  const leaderboardCacheRef = useRef<
+    Map<CircuitId, { entries: CircuitLeaderboardEntry[]; fetchedAtMs: number }>
+  >(new Map());
 
-  // Career race prep state
+  useEffect(() => {
+    if (activeTab !== 'quick_gp' || !accountMeta?.uid) {
+      return;
+    }
+    const cached = leaderboardCacheRef.current.get(quickCircuit);
+    if (cached && Date.now() - cached.fetchedAtMs < 120_000) {
+      setCircuitLeaderboard(cached.entries);
+      return;
+    }
+    let cancelled = false;
+    void fetchCircuitLeaderboard(quickCircuit, 5).then((res) => {
+      if (cancelled) return;
+      leaderboardCacheRef.current.set(quickCircuit, {
+        entries: res.entries,
+        fetchedAtMs: Date.now(),
+      });
+      setCircuitLeaderboard(res.entries);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeTab, quickCircuit, accountMeta?.uid]);
+
+  // Career race prep & paginated race history state (8 races per page)
   const [careerCompound, setCareerCompound] = useState<TireCompound>('medium');
   const [careerWeather, setCareerWeather] = useState<WeatherPreset>('dynamic');
   const [standingsView, setStandingsView] = useState<'drivers' | 'constructors'>('drivers');
+  const [historyPageIndex, setHistoryPageIndex] = useState(0);
+  const [historyCursors, setHistoryCursors] = useState<Array<QueryDocumentSnapshot | null>>([null]);
+  const [historyItems, setHistoryItems] = useState<CareerRaceRecord[]>([]);
+  const [historyNextCursor, setHistoryNextCursor] = useState<QueryDocumentSnapshot | null>(null);
+  const [historyHasMore, setHistoryHasMore] = useState(false);
+  const [historyLoading, setHistoryLoading] = useState(false);
+  const migratedHistoryUidRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    if (activeTab !== 'standings') return;
+    if (!accountMeta?.uid) {
+      const start = historyPageIndex * 8;
+      setHistoryItems(career.raceHistory.slice(start, start + 8));
+      setHistoryHasMore(start + 8 < career.raceHistory.length);
+      return;
+    }
+
+    let cancelled = false;
+    const uid = accountMeta.uid;
+    const cursor = historyCursors[historyPageIndex] ?? null;
+
+    const loadPage = async () => {
+      setHistoryLoading(true);
+      try {
+        let res = await fetchRaceHistoryPage(uid, 8, cursor);
+        if (
+          !cancelled &&
+          historyPageIndex === 0 &&
+          res.items.length === 0 &&
+          career.raceHistory.length > 0 &&
+          migratedHistoryUidRef.current !== uid
+        ) {
+          migratedHistoryUidRef.current = uid;
+          await migrateLegacyRaceHistoryIfNeeded(uid, career.raceHistory);
+          res = await fetchRaceHistoryPage(uid, 8, null);
+        }
+        if (cancelled) return;
+        setHistoryItems(res.items);
+        setHistoryNextCursor(res.lastDoc);
+        setHistoryHasMore(res.hasMore);
+      } catch {
+        if (!cancelled) {
+          const start = historyPageIndex * 8;
+          setHistoryItems(career.raceHistory.slice(start, start + 8));
+          setHistoryHasMore(start + 8 < career.raceHistory.length);
+        }
+      } finally {
+        if (!cancelled) setHistoryLoading(false);
+      }
+    };
+
+    void loadPage();
+    return () => {
+      cancelled = true;
+    };
+  }, [activeTab, accountMeta?.uid, historyPageIndex, historyCursors, career.raceHistory]);
+
+  useEffect(() => {
+    setHistoryPageIndex(0);
+    setHistoryCursors([null]);
+  }, [accountMeta?.uid, career.raceHistory.length]);
 
   // Editable driver identity drafts synced with career
   const [nameDraft, setNameDraft] = useState(career.driverName);
@@ -496,6 +597,26 @@ export default function PaddockHub({
   const careerTeam = TEAMS.find((t) => t.id === career.teamId) ?? TEAMS[0];
   const upgrades = getUpgradeMultipliers(career, true);
 
+  const quickQualiGrid =
+    pendingQualiGrid?.mode === 'quick_race' && pendingQualiGrid.circuitId === quickCircuit
+      ? pendingQualiGrid
+      : null;
+  const careerQualiGrid =
+    pendingQualiGrid?.mode === 'career_race' &&
+    pendingQualiGrid.circuitId === careerCircuitId &&
+    pendingQualiGrid.roundIndex === career.roundIndex &&
+    pendingQualiGrid.season === career.season
+      ? pendingQualiGrid
+      : null;
+
+  const contractOffers = useMemo(() => generateContractOffers(career), [career]);
+  const activeContract = career.contract;
+  const activeRival = career.rival;
+  const playerStandingRow = career.driverStandings.find((d) => d.isPlayer);
+  const rivalStandingRow = activeRival
+    ? career.driverStandings.find((d) => !d.isPlayer && d.driverCode === activeRival.driverCode)
+    : undefined;
+
   const circuitPaths = useMemo(() => {
     const map = {} as Record<CircuitId, string>;
     CIRCUIT_ORDER.forEach((cid) => {
@@ -555,10 +676,11 @@ export default function PaddockHub({
         laps: careerCircuit.defaultLaps,
         weatherPreset: careerWeather,
         startingCompound: careerCompound,
-        gridStartPosition: 5,
+        gridStartPosition: careerQualiGrid?.gridPosition ?? 5,
         driverName: career.driverName,
         driverCode: career.driverCode,
         driverNumber: career.driverNumber,
+        rivalDriverCode: activeRival?.driverCode ?? null,
       });
     } else {
       onLaunchRace({
@@ -568,7 +690,7 @@ export default function PaddockHub({
         laps: quickLaps,
         weatherPreset: quickWeather,
         startingCompound: quickCompound,
-        gridStartPosition: 6,
+        gridStartPosition: quickQualiGrid?.gridPosition ?? 6,
         driverName: career.driverName,
         driverCode: career.driverCode,
         driverNumber: career.driverNumber,
@@ -591,21 +713,9 @@ export default function PaddockHub({
     });
   };
 
-  const handleSignTeam = (teamId: string) => {
-    if (teamId === career.teamId) return;
-    const target = TEAMS.find((t) => t.id === teamId);
-    if (!target) return;
-    const reqRep = target.tier === 1 ? 60 : target.tier === 2 ? 35 : 0;
-    if (career.reputation < reqRep) return;
-
-    const updatedStandings = career.driverStandings.map((d) =>
-      d.isPlayer ? { ...d, teamId: target.id, teamName: target.name, teamColor: target.primaryColor } : d
-    );
-    onUpdateCareer({
-      ...career,
-      teamId: target.id,
-      driverStandings: updatedStandings,
-    });
+  const handleSignOffer = (offer: ContractOffer) => {
+    if (!offer.unlocked) return;
+    onUpdateCareer(signContractOffer(career, offer));
   };
 
   return (
@@ -847,6 +957,31 @@ export default function PaddockHub({
                       Signature: {CIRCUITS[quickCircuit].signatureFeatures.signatureTrait}
                     </div>
                   )}
+                  {accountMeta && (
+                    <div className="pt-1 border-t border-white/10 flex flex-wrap items-center gap-2 text-[11px]">
+                      <span className="text-slate-400 font-semibold uppercase tracking-wider">
+                        Track Records:
+                      </span>
+                      {circuitLeaderboard.length === 0 ? (
+                        <span className="text-slate-500 font-mono">
+                          Set a valid lap to claim P1 on {CIRCUITS[quickCircuit].country}
+                        </span>
+                      ) : (
+                        circuitLeaderboard.map((entry, idx) => (
+                          <span
+                            key={entry.entryId}
+                            className={`px-2 py-0.5 rounded border font-mono tabular-nums ${
+                              entry.uid === accountMeta.uid
+                                ? 'bg-[#E10600]/20 border-[#E10600]/50 text-white'
+                                : 'bg-[#0B0D11]/70 border-white/10 text-slate-300'
+                            }`}
+                          >
+                            P{idx + 1} {entry.driverCode} {formatLapTime(entry.bestLapSec)}
+                          </span>
+                        ))
+                      )}
+                    </div>
+                  )}
                 </div>
 
                 {/* Driver Identity, Race Setup & Livery */}
@@ -996,6 +1131,15 @@ export default function PaddockHub({
                     />
                   </div>
 
+                  {quickQualiGrid && (
+                    <div className="px-3 py-1.5 rounded-md bg-emerald-950/50 border border-emerald-500/40 flex items-center justify-between text-[11px] font-mono">
+                      <span className="text-emerald-300 font-semibold">
+                        Qualified P{quickQualiGrid.gridPosition} · Grid Locked
+                      </span>
+                      <span className="text-slate-300">{formatLapTime(quickQualiGrid.bestLapSec)}</span>
+                    </div>
+                  )}
+
                   <div className="flex items-center gap-3 pt-1">
                     <button
                       onClick={() =>
@@ -1006,7 +1150,7 @@ export default function PaddockHub({
                           laps: quickLaps,
                           weatherPreset: quickWeather,
                           startingCompound: quickCompound,
-                          gridStartPosition: 6,
+                          gridStartPosition: quickQualiGrid?.gridPosition ?? 6,
                           driverName: career.driverName,
                           driverCode: career.driverCode,
                           driverNumber: career.driverNumber,
@@ -1015,7 +1159,9 @@ export default function PaddockHub({
                       className="flex-1 py-2.5 px-4 bg-[#E10600] hover:bg-[#c50500] text-white text-xs font-semibold uppercase tracking-wide rounded-md transition-colors cursor-pointer flex items-center justify-center gap-2"
                     >
                       <Flag className="w-3.5 h-3.5" />
-                      Grid Race (10 Cars)
+                      {quickQualiGrid
+                        ? `Grid Race (Start P${quickQualiGrid.gridPosition})`
+                        : 'Grid Race (Start P6)'}
                     </button>
                     <button
                       onClick={() =>
@@ -1030,11 +1176,13 @@ export default function PaddockHub({
                           driverName: career.driverName,
                           driverCode: career.driverCode,
                           driverNumber: career.driverNumber,
+                          weekendTarget: 'quick_race',
+                          weekendLaps: quickLaps,
                         })
                       }
-                      className="py-2.5 px-4 bg-[#1B202C] hover:bg-[#252c3b] border border-white/15 text-slate-100 text-xs font-semibold uppercase tracking-wide rounded-md transition-colors cursor-pointer"
+                      className="py-2.5 px-4 bg-[#1B202C] hover:bg-[#252c3b] border border-cyan-500/40 text-cyan-200 text-xs font-semibold uppercase tracking-wide rounded-md transition-colors cursor-pointer whitespace-nowrap"
                     >
-                      Time Trial
+                      Qualify (Sets Grid)
                     </button>
                   </div>
                 </div>
@@ -1089,7 +1237,7 @@ export default function PaddockHub({
                             : `${career.lastSeasonSummary.driverChampionName} (${career.lastSeasonSummary.driverChampionPoints} PTS)`}
                         </div>
                         <div className="text-slate-300 font-mono tabular-nums mt-0.5">
-                          Constructors Champion: {career.lastSeasonSummary.constructorChampionName} ({career.lastSeasonSummary.constructorChampionPoints} PTS) · Your Rank: P{career.lastSeasonSummary.playerFinalRank} ({career.lastSeasonSummary.playerFinalPoints} PTS)
+                          Constructors Champion: {career.lastSeasonSummary.constructorChampionName} ({career.lastSeasonSummary.constructorChampionPoints} PTS) · Your Rank: P{career.lastSeasonSummary.playerFinalRank} ({career.lastSeasonSummary.playerFinalPoints} PTS) · 50% R&amp;D Carryover Applied
                         </div>
                       </div>
                     </div>
@@ -1102,8 +1250,36 @@ export default function PaddockHub({
                   </div>
                 )}
 
-                {/* 8-Round Championship Calendar Strip */}
-                <div className="grid grid-cols-4 sm:grid-cols-8 gap-1.5">
+                {activeContract?.pendingSeasonDecision && (
+                  <div className="p-3.5 rounded-lg bg-[#131720] border border-cyan-400/50 flex flex-wrap items-center justify-between gap-3 text-xs">
+                    <div>
+                      <div className="font-display font-bold text-white text-sm">
+                        Season {career.season} Contract Window Open
+                      </div>
+                      <div className="text-slate-300 mt-0.5">
+                        {activeContract.seasonsRemaining === 0
+                          ? `Your seat with ${careerTeam.name} expired. Renew your seat or sign a new constructor offer on the right.`
+                          : `${activeContract.seasonsRemaining} season(s) remaining on ${careerTeam.name} (${activeContract.role}). Keep your seat or switch constructors before Round 1.`}
+                      </div>
+                    </div>
+                    {(() => {
+                      const currentOffer = contractOffers.find((o) => o.teamId === career.teamId);
+                      return currentOffer ? (
+                        <button
+                          onClick={() => handleSignOffer(currentOffer)}
+                          className="px-3.5 py-2 rounded-md bg-cyan-600 hover:bg-cyan-500 text-white font-semibold cursor-pointer whitespace-nowrap"
+                        >
+                          {activeContract.seasonsRemaining === 0
+                            ? `Renew ${currentOffer.shortName} (+${currentOffer.signingBonus.toLocaleString()} CR)`
+                            : `Confirm ${currentOffer.shortName} Seat`}
+                        </button>
+                      ) : null;
+                    })()}
+                  </div>
+                )}
+
+                {/* 11-Round Championship Calendar Strip */}
+                <div className="grid grid-cols-4 sm:grid-cols-11 gap-1.5">
                   {CIRCUIT_ORDER.map((cid, idx) => {
                     const c = CIRCUITS[cid];
                     const isDone = idx < career.roundIndex;
@@ -1111,7 +1287,7 @@ export default function PaddockHub({
                     return (
                       <div
                         key={cid}
-                        className={`px-2 py-1.5 rounded border text-center ${
+                        className={`px-1.5 py-1.5 rounded border text-center ${
                           isCurrent
                             ? 'bg-[#1B202C] border-[#E10600] text-white'
                             : isDone
@@ -1122,15 +1298,15 @@ export default function PaddockHub({
                         <div className="font-mono text-[10px] font-bold">
                           R{idx + 1} {isDone ? '✓' : isCurrent ? 'NOW' : ''}
                         </div>
-                        <div className="text-[11px] font-medium truncate">{c.country}</div>
+                        <div className="text-[10.5px] font-medium truncate">{c.country}</div>
                       </div>
                     );
                   })}
                 </div>
 
                 <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-                  {/* Left: Active Contract & Next Championship Round */}
-                  <div className="lg:col-span-5 space-y-3.5">
+                  {/* Left: Active Contract, Championship Rival & Next Round */}
+                  <div className="lg:col-span-5 space-y-3">
                     <div className="flex items-center justify-between">
                       <div>
                         <div className="text-xs text-slate-400">
@@ -1209,23 +1385,62 @@ export default function PaddockHub({
                       </div>
                     </div>
 
-                    <div className="p-3 rounded-lg bg-[#0B0D11]/80 border border-white/10 space-y-1.5">
-                      <div className="flex items-center justify-between text-xs">
-                        <span className="text-slate-400">Active Constructor</span>
-                        <span className="font-semibold text-white">{careerTeam.name}</span>
+                    {/* Active Contract & Championship Rival Card */}
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                      <div className="p-2.5 rounded-lg bg-[#0B0D11]/85 border border-white/10 space-y-1 text-[11px]">
+                        <div className="flex items-center justify-between">
+                          <span className="text-slate-400">Contract</span>
+                          <span className="font-semibold text-white truncate ml-1">
+                            {careerTeam.shortName} · {activeContract?.role ?? 'Second Driver'}
+                          </span>
+                        </div>
+                        <div className="flex items-center justify-between font-mono">
+                          <span className="text-slate-400">Target</span>
+                          <span className="text-amber-300 font-semibold">
+                            P{activeContract?.targetPosition ?? careerTeam.contractTargetPosition}+ (+900)
+                          </span>
+                        </div>
+                        <div className="flex items-center justify-between font-mono">
+                          <span className="text-slate-400">Pay / Win</span>
+                          <span className="text-emerald-400 font-semibold">
+                            {activeContract?.salaryPerRace ?? 700} / +{activeContract?.winBonus ?? 1200}
+                          </span>
+                        </div>
+                        <div className="flex items-center justify-between font-mono">
+                          <span className="text-slate-400">Rep / Term</span>
+                          <span className="text-cyan-300 font-semibold">
+                            {career.reputation} Rep · {activeContract?.seasonsRemaining ?? 1}S
+                          </span>
+                        </div>
                       </div>
-                      <div className="flex items-center justify-between text-xs">
-                        <span className="text-slate-400">Contract Race Target</span>
-                        <span className="font-mono text-amber-400 font-semibold">
-                          P{careerTeam.contractTargetPosition} or better (+1,200 CR)
-                        </span>
-                      </div>
-                      <div className="flex items-center justify-between text-xs">
-                        <span className="text-slate-400">Driver Reputation</span>
-                        <span className="font-mono text-cyan-400 font-semibold tabular-nums">
-                          {career.reputation} / 100
-                        </span>
-                      </div>
+
+                      {activeRival && (
+                        <div className="p-2.5 rounded-lg bg-[#0B0D11]/85 border border-amber-500/35 space-y-1 text-[11px]">
+                          <div className="flex items-center justify-between">
+                            <span className="text-amber-300 font-semibold uppercase tracking-wide text-[10px]">
+                              Season Rival
+                            </span>
+                            <span className="font-mono font-bold text-white">
+                              {activeRival.driverCode}
+                            </span>
+                          </div>
+                          <div className="font-semibold text-white truncate">
+                            {activeRival.driverName}
+                          </div>
+                          <div className="flex items-center justify-between font-mono">
+                            <span className="text-slate-400">Pts</span>
+                            <span className="text-slate-200">
+                              You {playerStandingRow?.points ?? 0} vs {rivalStandingRow?.points ?? 0}
+                            </span>
+                          </div>
+                          <div className="flex items-center justify-between font-mono">
+                            <span className="text-slate-400">H2H</span>
+                            <span className="text-amber-300 font-semibold">
+                              {activeRival.playerWins}-{activeRival.rivalWins} (+450 CR)
+                            </span>
+                          </div>
+                        </div>
+                      )}
                     </div>
 
                     <div className="grid grid-cols-2 gap-3">
@@ -1262,12 +1477,42 @@ export default function PaddockHub({
                       </div>
                     </div>
 
-                    <div className="flex items-center gap-3">
+                    {careerQualiGrid && (
+                      <div className="px-3 py-1.5 rounded-md bg-emerald-950/50 border border-emerald-500/40 flex items-center justify-between text-[11px] font-mono">
+                        <span className="text-emerald-300 font-semibold">
+                          Qualified P{careerQualiGrid.gridPosition} for R{career.roundIndex + 1}
+                        </span>
+                        <span className="text-slate-300">{formatLapTime(careerQualiGrid.bestLapSec)}</span>
+                      </div>
+                    )}
+
+                    <div className="flex items-center gap-2">
                       <button
                         onClick={handlePrimaryLaunch}
-                        className="flex-1 py-2.5 px-4 bg-[#E10600] hover:bg-[#c50500] text-white text-xs font-semibold uppercase tracking-wide rounded-md transition-colors cursor-pointer"
+                        className="flex-1 py-2.5 px-3 bg-[#E10600] hover:bg-[#c50500] text-white text-xs font-semibold uppercase tracking-wide rounded-md transition-colors cursor-pointer whitespace-nowrap"
                       >
-                        Race Round {career.roundIndex + 1} · {careerCircuit.defaultLaps} Laps
+                        Race R{career.roundIndex + 1} ({careerQualiGrid ? `P${careerQualiGrid.gridPosition}` : 'P5'} · {careerCircuit.defaultLaps}L)
+                      </button>
+                      <button
+                        onClick={() =>
+                          onLaunchRace({
+                            mode: 'qualifying',
+                            circuitId: careerCircuitId,
+                            teamId: career.teamId,
+                            laps: 2,
+                            weatherPreset: careerWeather,
+                            startingCompound: careerCompound,
+                            gridStartPosition: 1,
+                            driverName: career.driverName,
+                            driverCode: career.driverCode,
+                            driverNumber: career.driverNumber,
+                            weekendTarget: 'career_race',
+                            weekendLaps: careerCircuit.defaultLaps,
+                          })
+                        }
+                        className="py-2.5 px-3 bg-[#1B202C] hover:bg-[#252c3b] border border-cyan-500/40 text-cyan-200 text-xs font-semibold uppercase tracking-wide rounded-md transition-colors cursor-pointer whitespace-nowrap"
+                      >
+                        Qualify
                       </button>
                       <button
                         onClick={onResetCareer}
@@ -1279,7 +1524,7 @@ export default function PaddockHub({
                     </div>
                   </div>
 
-                  {/* Right: R&D Engineering Tree & Constructor Contracts */}
+                  {/* Right: R&D Engineering Tree & Constructor Contract Offers */}
                   <div className="lg:col-span-7 space-y-4 border-t lg:border-t-0 lg:border-l border-white/10 pt-4 lg:pt-0 lg:pl-6">
                     <div className="flex items-center justify-between">
                       <h3 className="font-display text-base font-bold text-white flex items-center gap-2">
@@ -1352,36 +1597,51 @@ export default function PaddockHub({
                       })}
                     </div>
 
-                    {/* Team Contracts Switcher */}
+                    {/* Multi-Season Contract Offers */}
                     <div>
-                      <div className="text-xs font-medium text-slate-400 mb-2">
-                        Constructor Contract Offers (Unlocked by Reputation)
+                      <div className="flex items-center justify-between text-xs font-medium text-slate-400 mb-2">
+                        <span>Constructor Contract Offers (Role · Salary · Target)</span>
+                        <span className="font-mono text-[10px]">
+                          Reputation: {career.reputation}/100
+                        </span>
                       </div>
-                      <div className="grid grid-cols-5 gap-2">
-                        {TEAMS.map((t) => {
-                          const reqRep = t.tier === 1 ? 60 : t.tier === 2 ? 35 : 0;
-                          const unlocked = career.reputation >= reqRep;
-                          const active = career.teamId === t.id;
+                      <div className="grid grid-cols-1 sm:grid-cols-5 gap-2">
+                        {contractOffers.map((offer) => {
+                          const active = career.teamId === offer.teamId && !activeContract?.pendingSeasonDecision;
                           return (
                             <button
-                              key={t.id}
-                              disabled={!unlocked}
-                              onClick={() => handleSignTeam(t.id)}
+                              key={offer.teamId}
+                              disabled={!offer.unlocked || active}
+                              onClick={() => handleSignOffer(offer)}
                               className={`p-2 rounded-md border text-left transition-colors ${
                                 active
                                   ? 'border-[#E10600] bg-[#1B202C]'
-                                  : unlocked
-                                    ? 'border-white/10 bg-[#0B0D11]/70 hover:border-white/30 cursor-pointer'
+                                  : offer.unlocked
+                                    ? 'border-white/10 bg-[#0B0D11]/70 hover:border-white/35 cursor-pointer'
                                     : 'border-white/5 bg-[#0B0D11]/30 opacity-45 cursor-not-allowed'
                               }`}
                             >
                               <div
                                 className="h-1.5 w-full rounded-sm mb-1.5"
-                                style={{ backgroundColor: t.primaryColor }}
+                                style={{ backgroundColor: offer.teamColor }}
                               />
-                              <div className="font-mono text-xs font-bold text-white">{t.shortName}</div>
-                              <div className="text-[10px] text-slate-400">
-                                {active ? 'Signed' : unlocked ? `Target P${t.contractTargetPosition}` : `Rep ${reqRep}`}
+                              <div className="flex items-center justify-between">
+                                <span className="font-mono text-xs font-bold text-white">
+                                  {offer.shortName}
+                                </span>
+                                <span className="font-mono text-[9px] text-cyan-300">
+                                  {offer.role === 'Lead Driver' ? 'LEAD' : 'NO.2'}
+                                </span>
+                              </div>
+                              <div className="text-[10px] font-mono text-slate-300 mt-0.5">
+                                {offer.salaryPerRace} CR/R · P{offer.targetPosition}+
+                              </div>
+                              <div className="text-[9.5px] text-slate-400 mt-0.5 truncate">
+                                {active
+                                  ? 'Active Seat'
+                                  : offer.unlocked
+                                    ? `+${offer.signingBonus.toLocaleString()} Sign`
+                                    : `Need ${offer.requiredReputation} Rep`}
                               </div>
                             </button>
                           );
@@ -1515,10 +1775,18 @@ export default function PaddockHub({
                           </tr>
                         </thead>
                         <tbody className="divide-y divide-white/5">
-                          {career.driverStandings.map((d, idx) => (
+                          {career.driverStandings.map((d, idx) => {
+                            const isRival = Boolean(activeRival && !d.isPlayer && d.driverCode === activeRival.driverCode);
+                            return (
                             <tr
                               key={`${d.teamId}_${d.driverCode}`}
-                              className={d.isPlayer ? 'bg-[#E10600]/15 text-white font-semibold' : 'text-slate-300'}
+                              className={
+                                d.isPlayer
+                                  ? 'bg-[#E10600]/15 text-white font-semibold'
+                                  : isRival
+                                    ? 'bg-amber-500/10 text-amber-100'
+                                    : 'text-slate-300'
+                              }
                             >
                               <td className="py-2 px-3 font-mono tabular-nums">{idx + 1}</td>
                               <td className="py-2 px-3">
@@ -1526,6 +1794,11 @@ export default function PaddockHub({
                                   {d.driverCode}
                                 </span>
                                 {d.driverName}
+                                {isRival && (
+                                  <span className="ml-1.5 px-1 py-0.5 rounded bg-amber-500/20 text-amber-300 font-mono text-[9px] font-bold">
+                                    RIVAL
+                                  </span>
+                                )}
                               </td>
                               <td className="py-2 px-3 flex items-center gap-2">
                                 <span
@@ -1543,7 +1816,8 @@ export default function PaddockHub({
                                 {d.points}
                               </td>
                             </tr>
-                          ))}
+                          );
+                          })}
                         </tbody>
                       </table>
                     ) : (
@@ -1593,40 +1867,139 @@ export default function PaddockHub({
                 </div>
 
                 <div className="lg:col-span-5 space-y-3 border-t lg:border-t-0 lg:border-l border-white/10 pt-4 lg:pt-0 lg:pl-6">
+                  {/* Multi-Season Career Totals */}
+                  {career.careerTotals && (
+                    <div className="grid grid-cols-6 gap-1.5 text-center bg-[#0B0D11]/80 border border-white/10 rounded-lg p-2">
+                      {[
+                        { label: 'Races', val: career.careerTotals.races },
+                        { label: 'Wins', val: career.careerTotals.wins },
+                        { label: 'Pods', val: career.careerTotals.podiums },
+                        { label: 'Poles', val: career.careerTotals.poles },
+                        { label: 'Titles', val: career.careerTotals.championships },
+                        { label: 'Pts', val: career.careerTotals.points },
+                      ].map((stat) => (
+                        <div key={stat.label}>
+                          <div className="font-mono text-xs font-bold text-white tabular-nums">
+                            {stat.val}
+                          </div>
+                          <div className="text-[9.5px] text-slate-400 uppercase">{stat.label}</div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  {career.seasonHistory && career.seasonHistory.length > 0 && (
+                    <div className="space-y-1.5">
+                      <div className="text-[11px] font-semibold uppercase tracking-wider text-amber-300">
+                        Past Season Champions
+                      </div>
+                      <div className="space-y-1 max-h-24 overflow-y-auto pr-1">
+                        {career.seasonHistory.map((sh) => (
+                          <div
+                            key={sh.season}
+                            className="px-2.5 py-1.5 rounded bg-[#0B0D11]/75 border border-amber-500/25 flex items-center justify-between text-[11px] font-mono"
+                          >
+                            <span className="text-white font-semibold">
+                              S{sh.season}: {sh.driverChampionCode}{' '}
+                              {sh.driverChampionIsPlayer ? '(YOU)' : ''}
+                            </span>
+                            <span className="text-slate-400">
+                              {sh.constructorChampionName} · Your P{sh.playerFinalRank}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
                   <div className="flex items-center justify-between">
                     <h3 className="font-display text-base font-bold text-white">
-                      Recent Championship Results
+                      Race History (8 / Page)
                     </h3>
                     <span className="font-mono text-[11px] text-slate-400">
                       Round {career.roundIndex + 1}/{CIRCUIT_ORDER.length}
                     </span>
                   </div>
-                  {career.raceHistory.length === 0 ? (
+                  {historyLoading && historyItems.length === 0 ? (
+                    <div className="p-6 rounded-lg border border-white/10 bg-[#0B0D11]/60 text-xs text-slate-400 text-center">
+                      Loading Championship race log...
+                    </div>
+                  ) : historyItems.length === 0 ? (
                     <div className="p-6 rounded-lg border border-white/10 bg-[#0B0D11]/60 text-xs text-slate-400 text-center">
                       No Championship rounds completed yet. Quick Race does not affect Championship points — launch Round 1 to start your season!
                     </div>
                   ) : (
-                    <div className="space-y-2 max-h-72 overflow-y-auto pr-1">
-                      {career.raceHistory.map((rec, i) => (
-                        <div
-                          key={`${rec.season}-${rec.round}-${i}`}
-                          className="p-3 rounded-lg border border-white/10 bg-[#0B0D11]/70 flex items-center justify-between text-xs"
-                        >
-                          <div>
-                            <div className="font-semibold text-white">
-                              S{rec.season} R{rec.round} · {rec.circuitName}
+                    <div className="space-y-2">
+                      <div className="space-y-2 max-h-48 overflow-y-auto pr-1">
+                        {historyItems.map((rec, i) => (
+                          <div
+                            key={`${rec.season}-${rec.round}-${i}`}
+                            className="p-2.5 rounded-lg border border-white/10 bg-[#0B0D11]/70 flex items-center justify-between text-xs"
+                          >
+                            <div>
+                              <div className="font-semibold text-white flex items-center gap-1.5">
+                                <span>
+                                  S{rec.season} R{rec.round} · {rec.circuitName}
+                                </span>
+                                {rec.gridStart && (
+                                  <span className="font-mono text-[10px] text-slate-400">
+                                    (Grid P{rec.gridStart})
+                                  </span>
+                                )}
+                                {rec.beatRival !== undefined && (
+                                  <span
+                                    className={`font-mono text-[9.5px] px-1 rounded ${
+                                      rec.beatRival
+                                        ? 'bg-emerald-500/20 text-emerald-300'
+                                        : 'bg-red-500/15 text-red-300'
+                                    }`}
+                                  >
+                                    {rec.beatRival ? 'Beat Rival' : 'Lost Rival'}
+                                  </span>
+                                )}
+                              </div>
+                              <div className="text-slate-400 mt-0.5 font-mono tabular-nums">
+                                Best: {formatLapTime(rec.fastestLapSec)}
+                                {rec.fastestLapBonus ? ' (+1 FL)' : ''} · {rec.weather.replace('_', ' ')}
+                              </div>
                             </div>
-                            <div className="text-slate-400 mt-0.5 font-mono tabular-nums">
-                              Best: {formatLapTime(rec.fastestLapSec)}
-                              {rec.fastestLapBonus ? ' (+1 FL)' : ''} · {rec.weather.replace('_', ' ')}
+                            <div className="text-right font-mono tabular-nums">
+                              <div className="text-sm font-bold text-white">P{rec.finishPosition}</div>
+                              <div className="text-emerald-400">+{rec.pointsEarned} PTS</div>
                             </div>
                           </div>
-                          <div className="text-right font-mono tabular-nums">
-                            <div className="text-sm font-bold text-white">P{rec.finishPosition}</div>
-                            <div className="text-emerald-400">+{rec.pointsEarned} PTS</div>
-                          </div>
+                        ))}
+                      </div>
+                      {(historyPageIndex > 0 || historyHasMore) && (
+                        <div className="flex items-center justify-between pt-1 text-[11px] font-mono">
+                          <button
+                            type="button"
+                            disabled={historyPageIndex === 0 || historyLoading}
+                            onClick={() => setHistoryPageIndex((p) => Math.max(0, p - 1))}
+                            className="px-2.5 py-1 rounded bg-[#1B202C] hover:bg-[#252c3b] disabled:opacity-40 border border-white/10 text-slate-200 cursor-pointer"
+                          >
+                            Prev
+                          </button>
+                          <span className="text-slate-400">Page {historyPageIndex + 1}</span>
+                          <button
+                            type="button"
+                            disabled={!historyHasMore || historyLoading}
+                            onClick={() => {
+                              if (accountMeta?.uid && historyNextCursor) {
+                                setHistoryCursors((prev) => {
+                                  const next = [...prev];
+                                  next[historyPageIndex + 1] = historyNextCursor;
+                                  return next;
+                                });
+                              }
+                              setHistoryPageIndex((p) => p + 1);
+                            }}
+                            className="px-2.5 py-1 rounded bg-[#1B202C] hover:bg-[#252c3b] disabled:opacity-40 border border-white/10 text-slate-200 cursor-pointer"
+                          >
+                            Next
+                          </button>
                         </div>
-                      ))}
+                      )}
                     </div>
                   )}
                 </div>
@@ -2158,7 +2531,7 @@ export default function PaddockHub({
                             career.driverStandings.find((d) => d.isPlayer)?.wins ?? 0
                           ),
                         },
-                        { label: 'Races', value: String(career.raceHistory.length) },
+                        { label: 'Races', value: String(career.careerTotals?.races ?? career.raceHistory.length) },
                       ].map((stat) => (
                         <div
                           key={stat.label}
@@ -2289,7 +2662,7 @@ export default function PaddockHub({
                           career.driverStandings.find((d) => d.isPlayer)?.wins ?? 0
                         ),
                       },
-                      { label: 'Races', value: String(career.raceHistory.length) },
+                      { label: 'Races', value: String(career.careerTotals?.races ?? career.raceHistory.length) },
                     ].map((stat) => (
                       <div
                         key={stat.label}
@@ -2322,7 +2695,18 @@ export default function PaddockHub({
                       setFriendSearchLoading(true);
                       setFriendActionFeedback(null);
                       try {
-                        const res = await lookupDriverByFriendCode(friendSearchInput);
+                        let res = await lookupDriverByFriendCode(friendSearchInput);
+                        if (res.status === 'found') {
+                          const targetUid = res.profile.uid;
+                          const isSelfOrAcceptedFriend =
+                            targetUid === accountMeta.uid ||
+                            friendshipByOtherUid.get(targetUid)?.status === 'accepted';
+                          if (isSelfOrAcceptedFriend) {
+                            res = await lookupDriverByFriendCode(friendSearchInput, {
+                              isAcceptedFriendOrSelf: true,
+                            });
+                          }
+                        }
                         setFriendSearchResult(res);
                       } catch (err) {
                         setFriendSearchResult({
@@ -2445,28 +2829,35 @@ export default function PaddockHub({
                         </div>
                         <div className="flex items-center justify-between text-xs text-slate-400">
                           <span>
-                            {TEAMS.find((t) => t.id === target.teamId)?.name ?? target.teamId} · S{target.season}
+                            {TEAMS.find((t) => t.id === target.teamId)?.name ?? target.teamId}
+                            {target.statsVisible && target.season ? ` · S${target.season}` : ''}
                           </span>
                           <span className="font-mono text-cyan-300">{target.friendCode}</span>
                         </div>
-                        <div className="grid grid-cols-4 gap-2 pt-2 border-t border-white/10 text-xs font-mono tabular-nums">
-                          <div>
-                            <span className="text-slate-400 block text-[10px]">PTS</span>
-                            <span className="text-white">{target.careerPoints}</span>
+                        {target.statsVisible ? (
+                          <div className="grid grid-cols-4 gap-2 pt-2 border-t border-white/10 text-xs font-mono tabular-nums">
+                            <div>
+                              <span className="text-slate-400 block text-[10px]">PTS</span>
+                              <span className="text-white">{target.careerPoints ?? 0}</span>
+                            </div>
+                            <div>
+                              <span className="text-slate-400 block text-[10px]">WINS</span>
+                              <span className="text-white">{target.wins ?? 0}</span>
+                            </div>
+                            <div>
+                              <span className="text-slate-400 block text-[10px]">PODIUMS</span>
+                              <span className="text-white">{target.podiums ?? 0}</span>
+                            </div>
+                            <div>
+                              <span className="text-slate-400 block text-[10px]">RACES</span>
+                              <span className="text-white">{target.racesCompleted ?? 0}</span>
+                            </div>
                           </div>
-                          <div>
-                            <span className="text-slate-400 block text-[10px]">WINS</span>
-                            <span className="text-white">{target.wins}</span>
+                        ) : (
+                          <div className="pt-2 border-t border-white/10 text-[11px] text-slate-400">
+                            Full telemetry stats unlock once you are Saved Friends.
                           </div>
-                          <div>
-                            <span className="text-slate-400 block text-[10px]">PODIUMS</span>
-                            <span className="text-white">{target.podiums}</span>
-                          </div>
-                          <div>
-                            <span className="text-slate-400 block text-[10px]">RACES</span>
-                            <span className="text-white">{target.racesCompleted}</span>
-                          </div>
-                        </div>
+                        )}
                       </div>
                     );
                   })()}

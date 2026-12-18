@@ -1,0 +1,1909 @@
+import * as THREE from 'three';
+import { type AuthContext, type Client, Room, ServerError } from 'colyseus';
+import { getApp } from 'firebase-admin/app';
+import { getAuth } from 'firebase-admin/auth';
+import type {
+  CircuitId,
+  DamageState,
+  TeamSpecs,
+  TireCompound,
+  WeatherPhase,
+  WeatherPreset,
+} from '../src/types/game.ts';
+import { CIRCUITS, TEAMS, TIRE_COMPOUND_SPECS } from '../src/data/teamsAndCircuits.ts';
+import {
+  applyCollisionDamage,
+  computeTireWeatherGripMetrics,
+  createInitialCarState,
+  stepVehiclePhysics,
+  type CarDynamicState,
+  type PhysicsInputs,
+  type UpgradeMultipliers,
+} from '../src/engine/physics.ts';
+import { buildTrackSpline, type TrackSplineData } from '../src/engine/trackSpline.ts';
+import {
+  ApexRoomSchema,
+  PlayerSchema,
+  type ApexRoomSchemaType,
+} from '../src/shared/raceSchema.ts';
+import type {
+  ClientTelemetryFrame,
+  MultiplayerCarNetState,
+  MultiplayerGridEntry,
+  MultiplayerRoomSettings,
+  MultiplayerRoomState,
+  MultiplayerStandingEntry,
+  VoiceSignalPayload,
+} from '../src/types/multiplayer.ts';
+
+const ROOM_CODE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+const WEATHER_CYCLE: WeatherPhase[] = [
+  'clear',
+  'overcast',
+  'light_rain',
+  'heavy_rain',
+  'overcast',
+  'clear',
+];
+const NEUTRAL_UPGRADES: UpgradeMultipliers = { aero: 1, power: 1, chassis: 1, tireWear: 1 };
+const DEFAULT_ASSISTS = {
+  abs: true,
+  tractionControl: true,
+  autoGearbox: true,
+  racingLine: false,
+  keyboardAssist: false,
+  graphicsQuality: 'auto' as const,
+  steeringSensitivity: 1.0,
+  gamepadDeadzone: 0.08,
+  audioVolume: 0.7,
+  muted: true,
+  gamepadMapping: {
+    preferredPadIndex: null,
+    steerAxis: 0,
+    steerInvert: false,
+    throttleSource: { type: 'button' as const, index: 7, restValue: 0, activeSign: 1 as const },
+    brakeSource: { type: 'button' as const, index: 6, restValue: 0, activeSign: 1 as const },
+    shiftUpButton: 5,
+    shiftDownButton: 4,
+    drsButton: 3,
+    ersButton: 1,
+    cameraButton: 0,
+    pitButton: 9,
+    pauseButton: 9,
+  },
+};
+
+export interface VerifiedDriverAuth {
+  uid: string;
+  driverName: string;
+  driverCode: string;
+  driverNumber: number;
+  friendCode: string;
+  teamId: string;
+}
+
+interface ServerPlayerRuntime {
+  uid: string;
+  sessionId: string;
+  telemetry: ClientTelemetryFrame;
+  lastTelemetryAtMs: number;
+  lastTelemetryAcceptedAtMs: number;
+}
+
+interface ServerAiAgent {
+  id: string;
+  name: string;
+  code: string;
+  number: number;
+  team: TeamSpecs;
+  skill: number;
+  car: CarDynamicState;
+  lap: number;
+  startedRaceLine: boolean;
+  totalProgress: number;
+  lastT: number;
+  currentLapStartTime: number;
+  lastLapTime: number | null;
+  bestLapTime: number | null;
+  finished: boolean;
+  finishTime: number | null;
+  aiLaneOffset: number;
+  aiSteer: number;
+  gridSlotOffset: number;
+  pitting: boolean;
+  pitStops: number;
+  pitStage: 'none' | 'entry' | 'box' | 'exit';
+  pitBoxTimer: number;
+  aiPitTargetLap: number;
+}
+
+const _v1 = new THREE.Vector3();
+const _v2 = new THREE.Vector3();
+const _v3 = new THREE.Vector3();
+
+// Global roomCode -> Colyseus roomId lookup for instant 6-character code joins
+const activeRoomsByCode = new Map<string, string>();
+
+export function resolveRoomIdByCode(rawCode: string): string | null {
+  const code = (rawCode || '').trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+  if (code.length !== 6) return null;
+  return activeRoomsByCode.get(code) ?? null;
+}
+
+function allocateRoomCode(): string {
+  for (let attempt = 0; attempt < 50; attempt++) {
+    let code = '';
+    for (let i = 0; i < 6; i++) {
+      code += ROOM_CODE_CHARS[Math.floor(Math.random() * ROOM_CODE_CHARS.length)];
+    }
+    if (!activeRoomsByCode.has(code)) return code;
+  }
+  return `GP${Math.floor(1000 + Math.random() * 8999)}`;
+}
+
+function clampString(val: unknown, maxLen: number, fallback: string): string {
+  if (typeof val !== 'string') return fallback;
+  const trimmed = val.trim();
+  return trimmed ? trimmed.slice(0, maxLen) : fallback;
+}
+
+function sanitizeCode(val: unknown, fallback = 'DRV'): string {
+  if (typeof val !== 'string') return fallback;
+  const cleaned = val.replace(/[^a-zA-Z0-9]/g, '').toUpperCase().slice(0, 3);
+  return cleaned || fallback;
+}
+
+function sanitizeNum(val: unknown, fallback = 27): number {
+  const n = typeof val === 'number' ? val : Number(val);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(1, Math.min(99, Math.round(n)));
+}
+
+function sanitizeTeamId(val: unknown): string {
+  if (typeof val === 'string' && TEAMS.some((t) => t.id === val)) return val;
+  return TEAMS[0].id;
+}
+
+function sanitizeCircuitId(val: unknown): CircuitId {
+  if (typeof val === 'string' && val in CIRCUITS) return val as CircuitId;
+  return 'spa';
+}
+
+function sanitizeCompound(val: unknown): TireCompound {
+  if (val === 'soft' || val === 'medium' || val === 'hard' || val === 'inter' || val === 'wet') {
+    return val;
+  }
+  return 'medium';
+}
+
+function sanitizeWeatherPreset(val: unknown): WeatherPreset {
+  if (
+    val === 'dynamic' ||
+    val === 'clear' ||
+    val === 'overcast' ||
+    val === 'light_rain' ||
+    val === 'heavy_rain'
+  ) {
+    return val;
+  }
+  return 'dynamic';
+}
+
+function makeDefaultDamage(): DamageState {
+  return {
+    frontWingLeft: 100,
+    frontWingRight: 100,
+    rearWing: 100,
+    floor: 100,
+    suspension: 100,
+    powerUnit: 100,
+  };
+}
+
+function makeInitialTelemetryFrame(
+  x: number,
+  y: number,
+  z: number,
+  heading: number,
+  compound: TireCompound,
+  totalProgress: number
+): ClientTelemetryFrame {
+  return {
+    x,
+    y,
+    z,
+    vx: 0,
+    vz: 0,
+    heading,
+    steerAngle: 0,
+    rpm: 4000,
+    gear: 1,
+    drsActive: false,
+    ersActive: false,
+    compound,
+    lap: 1,
+    totalProgress,
+    bestLapTime: null,
+    lastLapTime: null,
+    pitting: false,
+    pitStops: 0,
+    retired: false,
+    dnfReason: null,
+    finished: false,
+    finishTime: null,
+    damage: makeDefaultDamage(),
+  };
+}
+
+const round2 = (n: number) => Math.round(n * 100) / 100;
+const round3 = (n: number) => Math.round(n * 1000) / 1000;
+
+export class ApexRaceRoom extends Room<{
+  state: ApexRoomSchemaType;
+  metadata: { roomCode: string };
+}> {
+  maxClients = 10;
+  patchRate = 50;
+
+  private runtimePlayers = new Map<string, ServerPlayerRuntime>();
+  private sessionToUid = new Map<string, string>();
+  private aiAgents: ServerAiAgent[] = [];
+  private spline: TrackSplineData | null = null;
+  private collisionCooldowns = new Map<string, number>();
+
+  private lastTickMs = 0;
+  private snapshotAccum = 0;
+  private countdownTimer = 0;
+  private weatherCycleIdx = 0;
+  private weatherCycleTimer = 0;
+  private trackWetness = 0;
+  private rainIntensity = 0;
+  private results: MultiplayerStandingEntry[] = [];
+
+  async onAuth(
+    _client: Client,
+    options: Record<string, unknown>,
+    context: AuthContext
+  ): Promise<VerifiedDriverAuth> {
+    const rawToken =
+      typeof options?.token === 'string' && options.token.trim()
+        ? options.token.trim()
+        : typeof context?.token === 'string' && context.token.trim()
+          ? context.token.trim()
+          : '';
+
+    if (!rawToken) {
+      throw new ServerError(401, 'Firebase authentication token is required.');
+    }
+
+    let decoded;
+    try {
+      const adminAuth = getAuth(getApp());
+      decoded = await adminAuth.verifyIdToken(rawToken);
+    } catch {
+      throw new ServerError(401, 'Invalid or expired Firebase session token.');
+    }
+
+    const rawProfile = (options?.profile as Record<string, unknown>) ?? {};
+    const driverName = clampString(rawProfile.driverName, 32, 'Driver');
+    const driverCode = sanitizeCode(rawProfile.driverCode, 'DRV');
+    const driverNumber = sanitizeNum(rawProfile.driverNumber, 27);
+    const friendCode =
+      typeof rawProfile.friendCode === 'string' &&
+      /^APEX-[A-Z0-9]{4,8}$/.test(rawProfile.friendCode)
+        ? rawProfile.friendCode
+        : 'APEX-000000';
+    const teamId = sanitizeTeamId(rawProfile.teamId);
+
+    return {
+      uid: decoded.uid,
+      driverName,
+      driverCode,
+      driverNumber,
+      friendCode,
+      teamId,
+    };
+  }
+
+  onCreate(options: Record<string, unknown>) {
+    const requestedCode =
+      typeof options?.roomCode === 'string'
+        ? options.roomCode.trim().toUpperCase().replace(/[^A-Z0-9]/g, '')
+        : '';
+    const roomCode =
+      requestedCode.length === 6 && !activeRoomsByCode.has(requestedCode)
+        ? requestedCode
+        : allocateRoomCode();
+
+    // Use the human-friendly 6-char roomCode directly as the Colyseus roomId
+    this.roomId = roomCode;
+    activeRoomsByCode.set(roomCode, this.roomId);
+    void this.setMetadata({ roomCode });
+
+    const settingsPatch = (options?.settings as Partial<MultiplayerRoomSettings>) ?? {};
+    const circuitId = sanitizeCircuitId(settingsPatch.circuitId ?? 'spa');
+    const defaultLaps = CIRCUITS[circuitId].defaultLaps;
+    const rawLaps = settingsPatch.laps ?? defaultLaps;
+    const laps = Math.max(1, Math.min(10, Math.round(Number(rawLaps) || defaultLaps)));
+
+    const state = new ApexRoomSchema();
+    state.roomCode = roomCode;
+    state.hostUid = '';
+    state.status = 'lobby';
+    state.settings.circuitId = circuitId;
+    state.settings.laps = laps;
+    state.settings.weatherPreset = sanitizeWeatherPreset(settingsPatch.weatherPreset ?? 'dynamic');
+    state.settings.fillWithAi =
+      settingsPatch.fillWithAi !== undefined ? Boolean(settingsPatch.fillWithAi) : true;
+    state.countdownLights = 0;
+    state.weatherPhase =
+      state.settings.weatherPreset === 'dynamic' ? 'clear' : state.settings.weatherPreset;
+    state.raceElapsed = 0;
+    state.fastestLapDriverId = '';
+    state.fastestLapDriverCode = '';
+    state.fastestLapTime = 0;
+    state.resultsJson = '[]';
+    this.setState(state);
+
+    this.onMessage('ping', (client, msg: { ts?: number }) => {
+      client.send('pong', { ts: Number(msg?.ts) || Date.now(), serverTime: Date.now() });
+    });
+
+    this.onMessage('room:leave', (client) => {
+      this.handleExplicitLeave(client);
+    });
+
+    this.onMessage(
+      'room:update_settings',
+      (client, msg: { settings?: Partial<MultiplayerRoomSettings> }) => {
+        this.updateRoomSettings(client, msg?.settings ?? {});
+      }
+    );
+
+    this.onMessage(
+      'room:update_player',
+      (
+        client,
+        msg: {
+          teamId?: string;
+          startingCompound?: TireCompound;
+          ready?: boolean;
+          driverName?: string;
+          driverCode?: string;
+          driverNumber?: number;
+        }
+      ) => {
+        this.updatePlayerOptions(client, msg ?? {});
+      }
+    );
+
+    this.onMessage('room:start', (client) => {
+      this.startRoomRace(client);
+    });
+
+    this.onMessage('room:return_lobby', (client) => {
+      this.returnRoomToLobby(client);
+    });
+
+    this.onMessage('race:telemetry', (client, msg: { frame?: ClientTelemetryFrame }) => {
+      if (msg?.frame) {
+        this.ingestTelemetry(client, msg.frame);
+      }
+    });
+
+    this.onMessage(
+      'voice:signal',
+      (client, msg: { targetUid?: string; payload?: VoiceSignalPayload }) => {
+        this.relayVoiceSignal(client, msg?.targetUid, msg?.payload);
+      }
+    );
+  }
+
+  onJoin(client: Client, options: Record<string, unknown>) {
+    const auth = client.auth as VerifiedDriverAuth;
+    if (!auth?.uid) {
+      throw new ServerError(401, 'Unauthorized player.');
+    }
+
+    const compound = sanitizeCompound(options?.startingCompound);
+    const existing = this.state.players.get(auth.uid);
+
+    if (existing) {
+      const runtime = this.runtimePlayers.get(auth.uid);
+      if (runtime) {
+        if (runtime.sessionId !== client.sessionId) {
+          this.sessionToUid.delete(runtime.sessionId);
+        }
+        runtime.sessionId = client.sessionId;
+      }
+      this.sessionToUid.set(client.sessionId, auth.uid);
+      existing.connected = true;
+      existing.driverName = auth.driverName;
+      existing.driverCode = auth.driverCode;
+      existing.driverNumber = auth.driverNumber;
+      existing.teamId = auth.teamId;
+      if (options?.startingCompound) {
+        existing.startingCompound = compound;
+      }
+      this.broadcastRoomState();
+
+      if (this.state.status === 'countdown' || this.state.status === 'racing') {
+        client.send('race:start', {
+          room: this.buildRoomStateSnapshot(),
+          gridOrder: this.buildGridOrder(),
+        });
+      }
+      return;
+    }
+
+    if (this.state.status !== 'lobby') {
+      throw new ServerError(
+        409,
+        'Race is already underway. Wait for the host to return to lobby.'
+      );
+    }
+
+    if (this.state.players.size >= 10) {
+      throw new ServerError(403, 'This room is full (10/10 drivers).');
+    }
+
+    const isFirst = this.state.players.size === 0 || !this.state.hostUid;
+    if (isFirst) {
+      this.state.hostUid = auth.uid;
+    }
+
+    const slot = this.state.players.size + 1;
+    const p = new PlayerSchema();
+    p.uid = auth.uid;
+    p.driverName = auth.driverName;
+    p.driverCode = auth.driverCode;
+    p.driverNumber = auth.driverNumber;
+    p.friendCode = auth.friendCode;
+    p.teamId = auth.teamId;
+    p.startingCompound = compound;
+    p.ready = isFirst;
+    p.connected = true;
+    p.gridSlot = slot;
+    p.isHost = isFirst;
+    this.state.players.set(auth.uid, p);
+
+    this.runtimePlayers.set(auth.uid, {
+      uid: auth.uid,
+      sessionId: client.sessionId,
+      telemetry: makeInitialTelemetryFrame(0, 0, 0, 0, compound, -0.05),
+      lastTelemetryAtMs: 0,
+      lastTelemetryAcceptedAtMs: 0,
+    });
+    this.sessionToUid.set(client.sessionId, auth.uid);
+
+    this.broadcastRoomState();
+  }
+
+  async onDrop(client: Client) {
+    const uid = this.sessionToUid.get(client.sessionId);
+    const p = uid ? this.state.players.get(uid) : undefined;
+    if (p) {
+      p.connected = false;
+      this.broadcastRoomState();
+    }
+
+    try {
+      await this.allowReconnection(client, 20);
+    } catch {
+      // Reconnection window expired -> onLeave will clean up player
+    }
+  }
+
+  onReconnect(client: Client) {
+    const uid = this.sessionToUid.get(client.sessionId);
+    if (!uid) return;
+    const p = this.state.players.get(uid);
+    const runtime = this.runtimePlayers.get(uid);
+    if (runtime) {
+      runtime.sessionId = client.sessionId;
+    }
+    if (p) {
+      p.connected = true;
+      this.broadcastRoomState();
+      if (this.state.status === 'countdown' || this.state.status === 'racing') {
+        client.send('race:start', {
+          room: this.buildRoomStateSnapshot(),
+          gridOrder: this.buildGridOrder(),
+        });
+      }
+    }
+  }
+
+  onLeave(client: Client, _code?: number) {
+    const uid = this.sessionToUid.get(client.sessionId);
+    if (!uid) return;
+    const runtime = this.runtimePlayers.get(uid);
+    if (runtime && runtime.sessionId !== client.sessionId) {
+      this.sessionToUid.delete(client.sessionId);
+      return;
+    }
+    this.removePlayerByUid(uid);
+    this.sessionToUid.delete(client.sessionId);
+  }
+
+  onDispose() {
+    this.setSimulationInterval(undefined);
+    if (this.state?.roomCode) {
+      activeRoomsByCode.delete(this.state.roomCode);
+    }
+  }
+
+  private handleExplicitLeave(client: Client) {
+    const uid = this.sessionToUid.get(client.sessionId);
+    if (uid) {
+      this.removePlayerByUid(uid);
+      this.sessionToUid.delete(client.sessionId);
+    }
+    client.send('room:left');
+    void client.leave(4000);
+  }
+
+  private removePlayerByUid(uid: string) {
+    this.state.players.delete(uid);
+    this.runtimePlayers.delete(uid);
+
+    if (this.state.players.size === 0) {
+      this.setSimulationInterval(undefined);
+      return;
+    }
+
+    const ordered = Array.from(this.state.players.values()).sort(
+      (a, b) => a.gridSlot - b.gridSlot
+    );
+    ordered.forEach((p, idx) => {
+      p.gridSlot = idx + 1;
+    });
+
+    if (this.state.hostUid === uid) {
+      const nextHost = ordered.find((p) => p.connected) ?? ordered[0];
+      if (nextHost) {
+        this.state.hostUid = nextHost.uid;
+        nextHost.ready = true;
+        ordered.forEach((p) => {
+          p.isHost = p.uid === nextHost.uid;
+        });
+      }
+    }
+
+    this.broadcastRoomState();
+  }
+
+  private updateRoomSettings(client: Client, patch: Partial<MultiplayerRoomSettings>) {
+    const uid = this.sessionToUid.get(client.sessionId);
+    if (!uid || uid !== this.state.hostUid || this.state.status !== 'lobby') return;
+
+    if (patch.circuitId !== undefined) {
+      this.state.settings.circuitId = sanitizeCircuitId(patch.circuitId);
+      if (patch.laps === undefined) {
+        this.state.settings.laps = CIRCUITS[this.state.settings.circuitId as CircuitId].defaultLaps;
+      }
+    }
+    if (patch.laps !== undefined) {
+      const n = Number(patch.laps);
+      if (Number.isFinite(n)) {
+        this.state.settings.laps = Math.max(1, Math.min(10, Math.round(n)));
+      }
+    }
+    if (patch.weatherPreset !== undefined) {
+      this.state.settings.weatherPreset = sanitizeWeatherPreset(patch.weatherPreset);
+    }
+    if (patch.fillWithAi !== undefined) {
+      this.state.settings.fillWithAi = Boolean(patch.fillWithAi);
+    }
+
+    this.broadcastRoomState();
+  }
+
+  private updatePlayerOptions(
+    client: Client,
+    msg: {
+      teamId?: string;
+      startingCompound?: TireCompound;
+      ready?: boolean;
+      driverName?: string;
+      driverCode?: string;
+      driverNumber?: number;
+    }
+  ) {
+    const uid = this.sessionToUid.get(client.sessionId);
+    if (!uid || this.state.status !== 'lobby') return;
+    const p = this.state.players.get(uid);
+    if (!p) return;
+
+    if (msg.teamId !== undefined) p.teamId = sanitizeTeamId(msg.teamId);
+    if (msg.startingCompound !== undefined) {
+      p.startingCompound = sanitizeCompound(msg.startingCompound);
+    }
+    if (msg.driverName !== undefined) {
+      p.driverName = clampString(msg.driverName, 32, p.driverName);
+    }
+    if (msg.driverCode !== undefined) {
+      p.driverCode = sanitizeCode(msg.driverCode, p.driverCode);
+    }
+    if (msg.driverNumber !== undefined) {
+      p.driverNumber = sanitizeNum(msg.driverNumber, p.driverNumber);
+    }
+    if (msg.ready !== undefined) {
+      p.ready = p.uid === this.state.hostUid ? true : Boolean(msg.ready);
+    }
+
+    this.broadcastRoomState();
+  }
+
+  private relayVoiceSignal(client: Client, targetUid: unknown, rawPayload: unknown) {
+    const fromUid = this.sessionToUid.get(client.sessionId);
+    if (!fromUid || typeof targetUid !== 'string' || !targetUid || targetUid === fromUid) return;
+    const targetRuntime = this.runtimePlayers.get(targetUid);
+    if (!targetRuntime) return;
+    const targetClient = this.clients.find((c) => c.sessionId === targetRuntime.sessionId);
+    if (!targetClient || !rawPayload || typeof rawPayload !== 'object') return;
+
+    const p = rawPayload as Record<string, unknown>;
+    let sanitized: VoiceSignalPayload | null = null;
+    if ((p.kind === 'offer' || p.kind === 'answer') && typeof p.sdp === 'string') {
+      if (p.sdp.length > 0 && p.sdp.length <= 24000) {
+        sanitized = { kind: p.kind, sdp: p.sdp };
+      }
+    } else if (p.kind === 'ice' && p.candidate && typeof p.candidate === 'object') {
+      const c = p.candidate as Record<string, unknown>;
+      if (typeof c.candidate === 'string' && c.candidate.length <= 2048) {
+        const cleanCand: RTCIceCandidateInit = {
+          candidate: c.candidate,
+          ...(typeof c.sdpMid === 'string' && c.sdpMid.length <= 64 ? { sdpMid: c.sdpMid } : {}),
+          ...(typeof c.sdpMLineIndex === 'number' &&
+          Number.isFinite(c.sdpMLineIndex) &&
+          c.sdpMLineIndex >= 0 &&
+          c.sdpMLineIndex <= 16
+            ? { sdpMLineIndex: Math.round(c.sdpMLineIndex) }
+            : {}),
+          ...(typeof c.usernameFragment === 'string' && c.usernameFragment.length <= 128
+            ? { usernameFragment: c.usernameFragment }
+            : {}),
+        };
+        sanitized = { kind: 'ice', candidate: cleanCand };
+      }
+    } else if (p.kind === 'mic_state') {
+      sanitized = { kind: 'mic_state', micActive: Boolean(p.micActive) };
+    }
+
+    if (!sanitized) return;
+    targetClient.send('voice:signal', { fromUid, payload: sanitized });
+  }
+
+  private buildRoomStateSnapshot(): MultiplayerRoomState {
+    const players = Array.from(this.state.players.values())
+      .sort((a, b) => a.gridSlot - b.gridSlot)
+      .map((p) => ({
+        uid: p.uid,
+        driverName: p.driverName,
+        driverCode: p.driverCode,
+        driverNumber: p.driverNumber,
+        friendCode: p.friendCode,
+        teamId: p.teamId,
+        startingCompound: p.startingCompound as TireCompound,
+        ready: p.ready,
+        connected: p.connected,
+        gridSlot: p.gridSlot,
+        isHost: p.uid === this.state.hostUid,
+      }));
+
+    return {
+      roomCode: this.state.roomCode,
+      hostUid: this.state.hostUid,
+      status: this.state.status as MultiplayerRoomState['status'],
+      settings: {
+        circuitId: this.state.settings.circuitId as CircuitId,
+        laps: this.state.settings.laps,
+        weatherPreset: this.state.settings.weatherPreset as WeatherPreset,
+        fillWithAi: this.state.settings.fillWithAi,
+      },
+      players,
+      countdownLights: this.state.countdownLights,
+      weatherPhase: this.state.weatherPhase as WeatherPhase,
+      raceElapsed: this.state.raceElapsed,
+      fastestLapDriverId: this.state.fastestLapDriverId || null,
+      fastestLapDriverCode: this.state.fastestLapDriverCode || null,
+      fastestLapTime: this.state.fastestLapTime > 0 ? this.state.fastestLapTime : null,
+      results: this.results,
+    };
+  }
+
+  private broadcastRoomState() {
+    this.broadcast('room:state', { room: this.buildRoomStateSnapshot() });
+  }
+
+  private buildGridOrder(): MultiplayerGridEntry[] {
+    const orderedPlayers = Array.from(this.state.players.values()).sort(
+      (a, b) => a.gridSlot - b.gridSlot
+    );
+    const grid: MultiplayerGridEntry[] = [];
+
+    orderedPlayers.forEach((p, idx) => {
+      grid.push({
+        id: p.uid,
+        uid: p.uid,
+        name: p.driverName,
+        code: p.driverCode,
+        number: p.driverNumber,
+        teamId: p.teamId,
+        isHuman: true,
+        startingCompound: p.startingCompound as TireCompound,
+        gridSlot: idx + 1,
+      });
+    });
+
+    if (this.state.settings.fillWithAi) {
+      const takenHumanTeams = new Set(orderedPlayers.map((p) => p.teamId));
+      const aiPool: Array<{
+        id: string;
+        name: string;
+        code: string;
+        number: number;
+        team: TeamSpecs;
+        skill: number;
+      }> = [];
+
+      TEAMS.forEach((team) => {
+        team.drivers.forEach((drv, idx) => {
+          if (takenHumanTeams.has(team.id) && idx === 1) return;
+          aiPool.push({
+            id: `ai_${team.id}_${drv.code}`,
+            name: drv.name,
+            code: drv.code,
+            number: drv.number,
+            team,
+            skill: drv.skill,
+          });
+        });
+      });
+
+      TEAMS.forEach((team) => {
+        team.drivers.forEach((drv) => {
+          const id = `ai_${team.id}_${drv.code}`;
+          if (!aiPool.some((a) => a.id === id)) {
+            aiPool.push({
+              id,
+              name: drv.name,
+              code: drv.code,
+              number: drv.number,
+              team,
+              skill: drv.skill,
+            });
+          }
+        });
+      });
+
+      while (grid.length < 10 && aiPool.length > 0) {
+        const ai = aiPool.shift()!;
+        const slotNum = grid.length + 1;
+        const compound: TireCompound =
+          this.state.weatherPhase === 'heavy_rain'
+            ? 'wet'
+            : this.state.weatherPhase === 'light_rain'
+              ? 'inter'
+              : slotNum % 3 === 0
+                ? 'soft'
+                : 'medium';
+        grid.push({
+          id: ai.id,
+          name: ai.name,
+          code: ai.code,
+          number: ai.number,
+          teamId: ai.team.id,
+          isHuman: false,
+          startingCompound: compound,
+          gridSlot: slotNum,
+        });
+      }
+    }
+
+    return grid;
+  }
+
+  private startRoomRace(client: Client) {
+    const uid = this.sessionToUid.get(client.sessionId);
+    if (!uid || uid !== this.state.hostUid || this.state.status !== 'lobby') return;
+
+    const connectedNonHost = Array.from(this.state.players.values()).filter(
+      (p) => p.connected && p.uid !== this.state.hostUid
+    );
+    if (connectedNonHost.some((p) => !p.ready)) {
+      client.send('room:error', {
+        message: 'All connected friends must mark Ready before starting the race.',
+      });
+      return;
+    }
+
+    const circuit = CIRCUITS[this.state.settings.circuitId as CircuitId];
+    const spline = buildTrackSpline(circuit);
+    this.spline = spline;
+
+    const preset = this.state.settings.weatherPreset as WeatherPreset;
+    const initialPhase: WeatherPhase = preset === 'dynamic' ? 'clear' : preset;
+    this.state.weatherPhase = initialPhase;
+    this.weatherCycleIdx = 0;
+    this.weatherCycleTimer = 0;
+    this.trackWetness =
+      initialPhase === 'heavy_rain' ? 0.92 : initialPhase === 'light_rain' ? 0.45 : 0;
+    this.rainIntensity =
+      initialPhase === 'heavy_rain' ? 0.95 : initialPhase === 'light_rain' ? 0.42 : 0;
+
+    this.state.status = 'countdown';
+    this.countdownTimer = 0;
+    this.state.countdownLights = 0;
+    this.state.raceElapsed = 0;
+    this.state.fastestLapDriverId = '';
+    this.state.fastestLapDriverCode = '';
+    this.state.fastestLapTime = 0;
+    this.state.resultsJson = '[]';
+    this.results = [];
+    this.collisionCooldowns.clear();
+
+    const gridOrder = this.buildGridOrder();
+    const totalSamples = spline.samples.length;
+    const aiAgents: ServerAiAgent[] = [];
+
+    gridOrder.forEach((entry, idx) => {
+      const rowOffsetSamples = -(idx * 3 + 4);
+      const sampleIdx = (rowOffsetSamples + totalSamples * 4) % totalSamples;
+      const sample = spline.samples[sampleIdx];
+      const sideOffset = idx % 2 === 0 ? -2.6 : 2.6;
+      const startPos = sample.point.clone().addScaledVector(sample.right, sideOffset);
+      const heading = Math.atan2(-sample.tangent.x, -sample.tangent.z);
+      const initialProg = sample.t > 0.5 ? sample.t - 1 : sample.t;
+
+      if (entry.isHuman && entry.uid) {
+        const p = this.state.players.get(entry.uid);
+        const runtime = this.runtimePlayers.get(entry.uid);
+        if (p) p.gridSlot = entry.gridSlot;
+        if (runtime) {
+          runtime.telemetry = makeInitialTelemetryFrame(
+            startPos.x,
+            startPos.y,
+            startPos.z,
+            heading,
+            entry.startingCompound,
+            initialProg
+          );
+          runtime.lastTelemetryAtMs = Date.now();
+          runtime.lastTelemetryAcceptedAtMs = Date.now();
+        }
+      } else {
+        const team = TEAMS.find((t) => t.id === entry.teamId) ?? TEAMS[0];
+        const drvSkill =
+          team.drivers.find((d) => `ai_${team.id}_${d.code}` === entry.id)?.skill ?? 0.94;
+        const car = createInitialCarState(
+          entry.id,
+          startPos,
+          heading,
+          entry.startingCompound,
+          sampleIdx
+        );
+        const pitWindowSpan = Math.max(1, this.state.settings.laps - 2);
+        const targetPitLap =
+          this.state.settings.laps >= 3
+            ? Math.min(Math.max(2, this.state.settings.laps - 1), 2 + (idx % pitWindowSpan))
+            : 999;
+
+        aiAgents.push({
+          id: entry.id,
+          name: entry.name,
+          code: entry.code,
+          number: entry.number,
+          team,
+          skill: drvSkill,
+          car,
+          lap: 1,
+          startedRaceLine: false,
+          totalProgress: initialProg,
+          lastT: sample.t,
+          currentLapStartTime: 0,
+          lastLapTime: null,
+          bestLapTime: null,
+          finished: false,
+          finishTime: null,
+          aiLaneOffset: sideOffset,
+          aiSteer: 0,
+          gridSlotOffset: sideOffset,
+          pitting: false,
+          pitStops: 0,
+          pitStage: 'none',
+          pitBoxTimer: 0,
+          aiPitTargetLap: targetPitLap,
+        });
+      }
+    });
+
+    this.aiAgents = aiAgents;
+    this.broadcast('race:start', {
+      room: this.buildRoomStateSnapshot(),
+      gridOrder,
+    });
+    this.broadcastRoomState();
+
+    this.lastTickMs = Date.now();
+    this.snapshotAccum = 0;
+    this.setSimulationInterval(() => this.stepSimulation(), 20);
+  }
+
+  private returnRoomToLobby(client: Client) {
+    const uid = this.sessionToUid.get(client.sessionId);
+    if (!uid || uid !== this.state.hostUid) return;
+
+    this.setSimulationInterval(undefined);
+    this.state.status = 'lobby';
+    this.aiAgents = [];
+    this.spline = null;
+    this.countdownTimer = 0;
+    this.state.countdownLights = 0;
+    this.state.raceElapsed = 0;
+    this.state.resultsJson = '[]';
+    this.results = [];
+    this.collisionCooldowns.clear();
+
+    for (const p of this.state.players.values()) {
+      p.ready = p.uid === this.state.hostUid;
+    }
+
+    this.broadcastRoomState();
+  }
+
+  private ingestTelemetry(client: Client, frame: ClientTelemetryFrame) {
+    if (this.state.status !== 'countdown' && this.state.status !== 'racing') return;
+    const uid = this.sessionToUid.get(client.sessionId);
+    if (!uid || !frame || typeof frame !== 'object') return;
+    const player = this.state.players.get(uid);
+    const runtime = this.runtimePlayers.get(uid);
+    if (!player || !runtime) return;
+
+    const nowMs = Date.now();
+    const prev = runtime.telemetry;
+    const dtSec = Math.max(0.016, Math.min(2.5, (nowMs - runtime.lastTelemetryAcceptedAtMs) / 1000));
+
+    const cleanNum = (v: unknown, min: number, max: number, fallback: number) => {
+      const n = Number(v);
+      return Number.isFinite(n) ? Math.max(min, Math.min(max, n)) : fallback;
+    };
+    const cleanDmg = (v: unknown, fallback = 100) => Math.round(cleanNum(v, 0, 100, fallback));
+
+    // Validate velocity envelope (F1 max speed ~105 m/s; reject impossible rockets)
+    let vx = cleanNum(frame.vx, -120, 120, prev.vx);
+    let vz = cleanNum(frame.vz, -120, 120, prev.vz);
+    const spd = Math.hypot(vx, vz);
+    if (spd > 115) {
+      const scale = 115 / spd;
+      vx *= scale;
+      vz *= scale;
+    }
+
+    // Validate displacement vs elapsed time (anti-teleportation guard)
+    let nextX = cleanNum(frame.x, -5000, 5000, prev.x);
+    let nextY = cleanNum(frame.y, -500, 500, prev.y);
+    let nextZ = cleanNum(frame.z, -5000, 5000, prev.z);
+    if (runtime.lastTelemetryAcceptedAtMs > 0) {
+      const dx = nextX - prev.x;
+      const dz = nextZ - prev.z;
+      const moved = Math.hypot(dx, dz);
+      const maxReachable = Math.max(28, 122 * dtSec + 20);
+      if (moved > maxReachable) {
+        const clampRatio = maxReachable / moved;
+        nextX = prev.x + dx * clampRatio;
+        nextZ = prev.z + dz * clampRatio;
+      }
+    }
+
+    // Validate monotonic lap progression and realistic minimum lap time (>12s)
+    const maxLaps = Math.max(1, this.state.settings.laps);
+    const rawLap = Math.round(cleanNum(frame.lap, 1, maxLaps, prev.lap));
+    const validatedLap =
+      rawLap >= prev.lap && rawLap <= prev.lap + 1 ? Math.min(maxLaps, rawLap) : prev.lap;
+
+    const rawProg = cleanNum(frame.totalProgress, -2, maxLaps + 2, prev.totalProgress);
+    const validatedProg =
+      rawProg <= prev.totalProgress + 0.45 ? rawProg : prev.totalProgress + 0.45;
+
+    const nextBestLap =
+      typeof frame.bestLapTime === 'number' &&
+      Number.isFinite(frame.bestLapTime) &&
+      frame.bestLapTime >= 12 &&
+      frame.bestLapTime <= 3600
+        ? prev.bestLapTime === null
+          ? frame.bestLapTime
+          : Math.min(prev.bestLapTime, frame.bestLapTime)
+        : prev.bestLapTime;
+    const nextLastLap =
+      typeof frame.lastLapTime === 'number' &&
+      Number.isFinite(frame.lastLapTime) &&
+      frame.lastLapTime >= 12 &&
+      frame.lastLapTime <= 3600
+        ? frame.lastLapTime
+        : prev.lastLapTime;
+
+    // Server-enforced finish validation (cannot finish before completing required laps)
+    const canFinish =
+      this.state.status === 'racing' &&
+      validatedLap >= maxLaps &&
+      validatedProg >= maxLaps + 0.95;
+    const isFinished = prev.finished || (Boolean(frame.finished) && canFinish);
+    const finishTime = isFinished
+      ? prev.finishTime ?? round3(this.state.raceElapsed)
+      : null;
+
+    runtime.telemetry = {
+      x: round2(nextX),
+      y: round2(nextY),
+      z: round2(nextZ),
+      vx: round2(vx),
+      vz: round2(vz),
+      heading: round3(cleanNum(frame.heading, -Math.PI * 4, Math.PI * 4, prev.heading)),
+      steerAngle: round3(cleanNum(frame.steerAngle, -1, 1, prev.steerAngle)),
+      rpm: Math.round(cleanNum(frame.rpm, 0, 16000, prev.rpm)),
+      gear: Math.round(cleanNum(frame.gear, -1, 8, prev.gear)),
+      drsActive: Boolean(frame.drsActive),
+      ersActive: Boolean(frame.ersActive),
+      compound: sanitizeCompound(frame.compound),
+      lap: validatedLap,
+      totalProgress: round3(validatedProg),
+      bestLapTime: nextBestLap,
+      lastLapTime: nextLastLap,
+      pitting: Boolean(frame.pitting),
+      pitStops: Math.max(
+        prev.pitStops,
+        Math.min(20, Math.round(cleanNum(frame.pitStops, 0, 20, prev.pitStops)))
+      ),
+      retired: prev.retired || Boolean(frame.retired),
+      dnfReason:
+        typeof frame.dnfReason === 'string' ? frame.dnfReason.slice(0, 60) : prev.dnfReason,
+      finished: isFinished,
+      finishTime,
+      damage: {
+        frontWingLeft: cleanDmg(frame.damage?.frontWingLeft, prev.damage.frontWingLeft),
+        frontWingRight: cleanDmg(frame.damage?.frontWingRight, prev.damage.frontWingRight),
+        rearWing: cleanDmg(frame.damage?.rearWing, prev.damage.rearWing),
+        floor: cleanDmg(frame.damage?.floor, prev.damage.floor),
+        suspension: cleanDmg(frame.damage?.suspension, prev.damage.suspension),
+        powerUnit: cleanDmg(frame.damage?.powerUnit, prev.damage.powerUnit),
+      },
+    };
+    runtime.lastTelemetryAtMs = nowMs;
+    runtime.lastTelemetryAcceptedAtMs = nowMs;
+
+    if (
+      nextBestLap !== null &&
+      (this.state.fastestLapTime === 0 || nextBestLap < this.state.fastestLapTime)
+    ) {
+      this.state.fastestLapTime = round3(nextBestLap);
+      this.state.fastestLapDriverId = player.uid;
+      this.state.fastestLapDriverCode = player.driverCode;
+    }
+  }
+
+  private stepSimulation() {
+    if (this.state.status !== 'countdown' && this.state.status !== 'racing') return;
+    const spline = this.spline;
+    if (!spline) return;
+
+    const now = Date.now();
+    const dt = Math.min(0.05, Math.max(0.005, (now - this.lastTickMs) / 1000));
+    this.lastTickMs = now;
+
+    if (this.state.status === 'countdown') {
+      this.countdownTimer += dt;
+      if (this.countdownTimer < 1.0) this.state.countdownLights = 1;
+      else if (this.countdownTimer < 1.9) this.state.countdownLights = 2;
+      else if (this.countdownTimer < 2.8) this.state.countdownLights = 3;
+      else if (this.countdownTimer < 3.7) this.state.countdownLights = 4;
+      else if (this.countdownTimer < 4.7) this.state.countdownLights = 5;
+      else {
+        this.state.countdownLights = -1;
+        this.state.status = 'racing';
+      }
+    } else if (this.state.status === 'racing') {
+      this.state.raceElapsed = round2(this.state.raceElapsed + dt);
+      this.updateRoomWeather(dt);
+
+      const subSteps = 2;
+      const subDt = dt / subSteps;
+      for (let s = 0; s < subSteps; s++) {
+        for (const agent of this.aiAgents) {
+          const pInputs = this.computeServerAiInputs(agent, subDt);
+          stepVehiclePhysics(
+            agent.car,
+            pInputs,
+            spline,
+            agent.team,
+            NEUTRAL_UPGRADES,
+            DEFAULT_ASSISTS,
+            this.trackWetness,
+            false,
+            agent.pitStage !== 'none',
+            subDt
+          );
+        }
+        this.resolveRoomCollisions(now);
+      }
+
+      for (const agent of this.aiAgents) {
+        this.updateAiLapProgress(agent);
+      }
+
+      const connectedPlayers = Array.from(this.state.players.values()).filter((p) => p.connected);
+      if (
+        connectedPlayers.length > 0 &&
+        connectedPlayers.every((p) => {
+          const rt = this.runtimePlayers.get(p.uid);
+          return Boolean(rt && (rt.telemetry.finished || rt.telemetry.retired));
+        })
+      ) {
+        this.state.status = 'finished';
+        const standings = this.computeRoomStandings();
+        this.results = standings;
+        this.state.resultsJson = JSON.stringify(standings);
+        this.broadcast('race:finished', {
+          results: standings,
+          fastestLapDriverId: this.state.fastestLapDriverId || null,
+          fastestLapDriverCode: this.state.fastestLapDriverCode || null,
+          fastestLapTime: this.state.fastestLapTime > 0 ? this.state.fastestLapTime : null,
+        });
+        this.broadcastRoomState();
+        this.setSimulationInterval(undefined);
+        return;
+      }
+    }
+
+    this.snapshotAccum += dt;
+    if (this.snapshotAccum >= 0.04) {
+      this.snapshotAccum = Math.min(this.snapshotAccum - 0.04, 0.04);
+      this.broadcastRaceSnapshot(now);
+    }
+  }
+
+  private updateRoomWeather(dt: number) {
+    if (this.state.settings.weatherPreset === 'dynamic') {
+      this.weatherCycleTimer += dt;
+      if (this.weatherCycleTimer > 38) {
+        this.weatherCycleTimer = 0;
+        this.weatherCycleIdx = (this.weatherCycleIdx + 1) % WEATHER_CYCLE.length;
+        this.state.weatherPhase = WEATHER_CYCLE[this.weatherCycleIdx];
+      }
+    } else {
+      this.state.weatherPhase = this.state.settings.weatherPreset;
+    }
+
+    const phase = this.state.weatherPhase as WeatherPhase;
+    const targetWet = phase === 'heavy_rain' ? 0.94 : phase === 'light_rain' ? 0.48 : 0;
+    const targetRain = phase === 'heavy_rain' ? 0.95 : phase === 'light_rain' ? 0.45 : 0;
+
+    this.trackWetness = THREE.MathUtils.damp(
+      this.trackWetness,
+      targetWet,
+      targetWet > this.trackWetness ? 0.14 : 0.07,
+      dt
+    );
+    this.rainIntensity = THREE.MathUtils.damp(this.rainIntensity, targetRain, 0.35, dt);
+  }
+
+  private updateAiLapProgress(agent: ServerAiAgent) {
+    const spline = this.spline;
+    if (!spline || agent.car.retired) return;
+
+    const sample = spline.samples[agent.car.lastSampleIdx];
+    const t = sample.t;
+    const prevT = agent.lastT;
+
+    if (!agent.startedRaceLine) {
+      if (prevT > 0.78 && t < 0.22) {
+        agent.startedRaceLine = true;
+        agent.lap = 1;
+        agent.currentLapStartTime = this.state.raceElapsed;
+        agent.totalProgress = 1 + t;
+      } else {
+        agent.totalProgress = t > 0.5 ? t - 1 : t;
+      }
+      agent.lastT = t;
+      return;
+    }
+
+    if (prevT > 0.78 && t < 0.22) {
+      const lapTime = this.state.raceElapsed - agent.currentLapStartTime;
+      if (lapTime > 12) {
+        agent.lastLapTime = lapTime;
+        if (agent.bestLapTime === null || lapTime < agent.bestLapTime) {
+          agent.bestLapTime = lapTime;
+          if (this.state.fastestLapTime === 0 || lapTime < this.state.fastestLapTime) {
+            this.state.fastestLapTime = round3(lapTime);
+            this.state.fastestLapDriverId = agent.id;
+            this.state.fastestLapDriverCode = agent.code;
+          }
+        }
+      }
+      agent.currentLapStartTime = this.state.raceElapsed;
+      agent.lap += 1;
+
+      if (!agent.finished && agent.lap > this.state.settings.laps) {
+        agent.finished = true;
+        agent.finishTime = round3(this.state.raceElapsed);
+        agent.lap = this.state.settings.laps;
+        agent.totalProgress = this.state.settings.laps + 1 + t;
+        agent.lastT = t;
+        return;
+      }
+    }
+
+    agent.lastT = t;
+    if (!agent.finished) {
+      agent.totalProgress = agent.lap + t;
+    }
+  }
+
+  private computeAiCornerLimitMs(
+    agent: ServerAiAgent,
+    sampleCurvature: number,
+    sampleDist: number,
+    bankAngle = 0
+  ): number {
+    const dmg = agent.car.damage;
+    const fwAvg = (dmg.frontWingLeft + dmg.frontWingRight) * 0.5;
+    const frontAeroDmg = 0.45 + 0.55 * (fwAvg / 100);
+    const rearAeroDmg = 0.42 + 0.58 * (dmg.rearWing / 100);
+    const floorAeroDmg = 0.65 + 0.35 * (dmg.floor / 100);
+    const suspDmg = 0.72 + 0.28 * (dmg.suspension / 100);
+    const puDmg = 0.68 + 0.32 * (dmg.powerUnit / 100);
+    const straightCapMs = 96 * puDmg * (0.85 + 0.15 * floorAeroDmg);
+
+    if (sampleCurvature < 0.022) return straightCapMs;
+
+    const tireMetrics = computeTireWeatherGripMetrics(
+      agent.car.tires.compound,
+      agent.car.tires.wear,
+      agent.car.tires.temp,
+      this.trackWetness,
+      agent.car.velocity.length() * 3.6
+    );
+    const aeroFactor =
+      agent.team.baseAero * agent.team.baseChassis * frontAeroDmg * rearAeroDmg * floorAeroDmg;
+    const wetCaution = 1 - this.trackWetness * 0.16;
+    const bankGripBoost = 1 + Math.abs(Math.sin(bankAngle)) * 0.62;
+
+    const turnRadius = (5 * sampleDist) / Math.max(0.022, sampleCurvature);
+    const baseLatAccel =
+      18.6 *
+      tireMetrics.effectiveCompoundGrip *
+      tireMetrics.wearPenalty *
+      tireMetrics.tempPenalty *
+      aeroFactor *
+      wetCaution *
+      bankGripBoost *
+      suspDmg *
+      (0.78 + 0.22 * frontAeroDmg);
+    const denom = Math.max(
+      0.00285,
+      1 / turnRadius - 0.0027 * aeroFactor * tireMetrics.effectiveCompoundGrip
+    );
+    const paceSkill = 0.91 + (agent.skill - 0.94) * 0.75;
+    const vCorner = Math.sqrt(baseLatAccel / denom) * paceSkill;
+    return THREE.MathUtils.clamp(vCorner, 13.2, straightCapMs);
+  }
+
+  private computeServerAiInputs(agent: ServerAiAgent, dt: number): PhysicsInputs {
+    const spline = this.spline!;
+    const car = agent.car;
+    if (car.retired || agent.finished) {
+      return {
+        throttle: agent.finished ? 0.28 : 0,
+        brake: 0,
+        steer: 0,
+        shiftUp: false,
+        shiftDown: false,
+        drsToggle: false,
+        ersHold: false,
+        slipstream: 0,
+      };
+    }
+
+    const samples = spline.samples;
+    const total = samples.length;
+    const curIdx = car.lastSampleIdx;
+    const curSample = samples[curIdx];
+    const speedMs = car.velocity.length();
+    const myTrackLat = _v1.subVectors(car.position, curSample.point).dot(curSample.right);
+
+    const fwAvg = (car.damage.frontWingLeft + car.damage.frontWingRight) * 0.5;
+    const frontAeroDmg = 0.45 + 0.55 * (fwAvg / 100);
+    const suspDmg = 0.72 + 0.28 * (car.damage.suspension / 100);
+    const puDmg = 0.68 + 0.32 * (car.damage.powerUnit / 100);
+    const isLimpMode =
+      car.severeImpactCount >= 1 ||
+      car.damage.powerUnit < 45 ||
+      car.damage.suspension < 45 ||
+      car.damage.floor < 45;
+
+    const rivals: Array<{
+      x: number;
+      z: number;
+      vx: number;
+      vz: number;
+      retired: boolean;
+    }> = [];
+    for (const p of this.state.players.values()) {
+      if (!p.connected) continue;
+      const rt = this.runtimePlayers.get(p.uid);
+      if (rt && !rt.telemetry.pitting) {
+        rivals.push({
+          x: rt.telemetry.x,
+          z: rt.telemetry.z,
+          vx: rt.telemetry.vx,
+          vz: rt.telemetry.vz,
+          retired: rt.telemetry.retired,
+        });
+      }
+    }
+    for (const other of this.aiAgents) {
+      if (other !== agent && !other.car.inPitLane) {
+        rivals.push({
+          x: other.car.position.x,
+          z: other.car.position.z,
+          vx: other.car.velocity.x,
+          vz: other.car.velocity.z,
+          retired: other.car.retired,
+        });
+      }
+    }
+
+    const sampleDist = spline.totalLength / total;
+    const lookDistMeters = THREE.MathUtils.lerp(
+      11.5,
+      34.0,
+      THREE.MathUtils.clamp(speedMs / 82, 0, 1)
+    );
+    const lookSamples = THREE.MathUtils.clamp(lookDistMeters / sampleDist, 2, 16);
+    const lookBase = Math.floor(lookSamples);
+    const lookFrac = lookSamples - lookBase;
+    const steerSampleA = samples[(curIdx + lookBase) % total];
+    const steerSampleB = samples[(curIdx + lookBase + 1) % total];
+    const blendedRacingLine = THREE.MathUtils.lerp(
+      steerSampleA.racingLineOffset,
+      steerSampleB.racingLineOffset,
+      lookFrac
+    );
+    const maxSafeEdge = Math.max(
+      2.6,
+      Math.min(curSample.halfWidth, steerSampleA.halfWidth) - 1.5
+    );
+    let desiredLane = THREE.MathUtils.clamp(blendedRacingLine, -maxSafeEdge, maxSafeEdge);
+
+    if (isLimpMode) {
+      const yieldSide = myTrackLat >= 0 ? 1 : -1;
+      desiredLane = THREE.MathUtils.clamp(
+        yieldSide * (maxSafeEdge - 0.6),
+        -maxSafeEdge,
+        maxSafeEdge
+      );
+    }
+
+    let sideBySide = false;
+    let closestAheadDist = 34;
+    let aheadRival: (typeof rivals)[number] | null = null;
+    let aheadLat = 0;
+    let closestBlockDist = 36;
+    let blockingRival: (typeof rivals)[number] | null = null;
+    let blockingLat = 0;
+
+    for (const r of rivals) {
+      const dx = r.x - car.position.x;
+      const dz = r.z - car.position.z;
+      const fwdDist = dx * curSample.tangent.x + dz * curSample.tangent.z;
+      const relLat = dx * curSample.right.x + dz * curSample.right.z;
+      const otherTrackLat = myTrackLat + relLat;
+
+      if (fwdDist > 0.4 && fwdDist < closestAheadDist && Math.abs(relLat) < 3.8) {
+        closestAheadDist = fwdDist;
+        aheadRival = r;
+        aheadLat = otherTrackLat;
+      }
+
+      const inCurrentPath = Math.abs(relLat) < 2.55;
+      const inTargetPath = Math.abs(otherTrackLat - agent.aiLaneOffset) < 2.35;
+      if (fwdDist > 0.2 && fwdDist < closestBlockDist && (inCurrentPath || inTargetPath)) {
+        closestBlockDist = fwdDist;
+        blockingRival = r;
+        blockingLat = otherTrackLat;
+      }
+
+      if (Math.abs(fwdDist) < 5.0 && Math.abs(relLat) < 3.2) {
+        const pushAway = relLat >= 0 ? -1 : 1;
+        desiredLane = THREE.MathUtils.clamp(
+          otherTrackLat + pushAway * 2.95,
+          -maxSafeEdge,
+          maxSafeEdge
+        );
+        sideBySide = true;
+      }
+    }
+
+    if (aheadRival && !sideBySide && !isLimpMode) {
+      const otherSpeed = Math.max(
+        0,
+        aheadRival.vx * curSample.tangent.x + aheadRival.vz * curSample.tangent.z
+      );
+      const closingSpeed = speedMs - otherSpeed;
+      if (
+        (aheadRival.retired ||
+          (curSample.curvature < 0.095 &&
+            curSample.halfWidth >= 5.6 &&
+            steerSampleA.halfWidth >= 5.6)) &&
+        (aheadRival.retired || (closestAheadDist < 22 && closingSpeed > -1.5))
+      ) {
+        const rightCand = THREE.MathUtils.clamp(aheadLat + 3.15, -maxSafeEdge, maxSafeEdge);
+        const leftCand = THREE.MathUtils.clamp(aheadLat - 3.15, -maxSafeEdge, maxSafeEdge);
+        desiredLane = maxSafeEdge - aheadLat >= aheadLat + maxSafeEdge ? rightCand : leftCand;
+      }
+    }
+
+    agent.aiLaneOffset = THREE.MathUtils.damp(agent.aiLaneOffset, desiredLane, 4.8, dt);
+
+    _v2.lerpVectors(steerSampleA.point, steerSampleB.point, lookFrac);
+    _v3.lerpVectors(steerSampleA.right, steerSampleB.right, lookFrac).normalize();
+    _v2.addScaledVector(_v3, agent.aiLaneOffset);
+    _v1.subVectors(_v2, car.position);
+    const targetHeading = Math.atan2(-_v1.x, -_v1.z);
+
+    let angleDiff = targetHeading - car.heading;
+    while (angleDiff > Math.PI) angleDiff -= Math.PI * 2;
+    while (angleDiff < -Math.PI) angleDiff += Math.PI * 2;
+
+    const rawSteer = THREE.MathUtils.clamp(-angleDiff * 1.9, -1, 1);
+    agent.aiSteer = THREE.MathUtils.damp(agent.aiSteer, rawSteer, 11, dt);
+
+    const spec = TIRE_COMPOUND_SPECS[car.tires.compound];
+    const compGrip = THREE.MathUtils.lerp(spec.dryGrip, spec.wetGrip, this.trackWetness);
+    const wearGrip = car.tires.wear < 72 ? 1 - (car.tires.wear / 100) * 0.14 : 0.74;
+    const brakeDecelCap =
+      21.8 *
+      compGrip *
+      wearGrip *
+      (1 - this.trackWetness * 0.18) *
+      Math.min(frontAeroDmg, suspDmg);
+
+    let targetSpeedMs = this.computeAiCornerLimitMs(
+      agent,
+      curSample.curvature,
+      sampleDist,
+      curSample.bankAngle
+    );
+    for (let k = 1; k <= 36; k++) {
+      const sAhead = samples[(curIdx + k) % total];
+      const vLimitK = this.computeAiCornerLimitMs(
+        agent,
+        sAhead.curvature,
+        sampleDist,
+        sAhead.bankAngle
+      );
+      const distAhead = k * sampleDist;
+      const vSafeEntry = Math.sqrt(vLimitK * vLimitK + 2 * brakeDecelCap * distAhead);
+      if (vSafeEntry < targetSpeedMs) targetSpeedMs = vSafeEntry;
+    }
+
+    let trafficBlocked = false;
+    if (blockingRival) {
+      const lateralClear = Math.abs(blockingLat - myTrackLat) >= 2.25;
+      if (!lateralClear || curSample.curvature >= 0.085) {
+        const otherSpeed = Math.max(
+          0,
+          blockingRival.vx * curSample.tangent.x + blockingRival.vz * curSample.tangent.z
+        );
+        const safeGap = 4.6 + THREE.MathUtils.clamp(speedMs / 75, 0, 1) * 4.2;
+        const effectiveDist = Math.max(0, closestBlockDist - safeGap);
+        const followBrakeDecel = Math.max(10.5, brakeDecelCap * 0.86);
+        const safeFollowSpeed =
+          closestBlockDist < safeGap
+            ? Math.max(0, otherSpeed - (safeGap - closestBlockDist) * 2.4)
+            : Math.sqrt(otherSpeed * otherSpeed + 2 * followBrakeDecel * effectiveDist);
+        if (safeFollowSpeed < targetSpeedMs) targetSpeedMs = safeFollowSpeed;
+        if (closestBlockDist < safeGap + 6.5 && speedMs > otherSpeed - 0.5) {
+          trafficBlocked = true;
+        }
+      }
+    }
+
+    if (isLimpMode) targetSpeedMs = Math.min(targetSpeedMs, 64 * puDmg);
+
+    let throttle = 0;
+    let brake = 0;
+    if (speedMs < targetSpeedMs - 0.8) {
+      throttle = THREE.MathUtils.clamp((targetSpeedMs - speedMs) * 0.22 + 0.72, 0.5, 1.0);
+    } else if (speedMs > targetSpeedMs + 1.4) {
+      brake = THREE.MathUtils.clamp(
+        (speedMs - targetSpeedMs) * (trafficBlocked ? 0.26 : 0.16),
+        0.15,
+        1.0
+      );
+    } else {
+      throttle = trafficBlocked ? 0.25 : 0.72;
+    }
+
+    if (isLimpMode) throttle = Math.min(throttle, 0.72);
+
+    const steerDemand = Math.abs(agent.aiSteer);
+    if (steerDemand > 0.35 && speedMs < 46) {
+      const tractionScale =
+        1 -
+        (steerDemand - 0.35) *
+          (0.28 + this.trackWetness * 0.25 + (1 - car.damage.rearWing / 100) * 0.2);
+      throttle *= THREE.MathUtils.clamp(tractionScale, 0.58, 1.0);
+    }
+
+    return {
+      throttle,
+      brake,
+      steer: agent.aiSteer,
+      shiftUp: false,
+      shiftDown: false,
+      drsToggle: !trafficBlocked && car.drsAvailable && !car.drsActive && throttle > 0.85,
+      ersHold: !trafficBlocked && !isLimpMode && throttle > 0.88 && speedMs > 30 && car.ersBattery > 40,
+      slipstream: 0,
+    };
+  }
+
+  private resolveRoomCollisions(nowMs: number) {
+    type SimBody = {
+      id: string;
+      humanSessionId?: string;
+      ai?: ServerAiAgent;
+      x: number;
+      z: number;
+      vx: number;
+      vz: number;
+      heading: number;
+      massKg: number;
+      inPit: boolean;
+      finished: boolean;
+    };
+
+    const bodies: SimBody[] = [];
+    for (const p of this.state.players.values()) {
+      if (!p.connected) continue;
+      const rt = this.runtimePlayers.get(p.uid);
+      if (!rt) continue;
+      bodies.push({
+        id: p.uid,
+        humanSessionId: rt.sessionId,
+        x: rt.telemetry.x,
+        z: rt.telemetry.z,
+        vx: rt.telemetry.vx,
+        vz: rt.telemetry.vz,
+        heading: rt.telemetry.heading,
+        massKg: 798,
+        inPit: rt.telemetry.pitting,
+        finished: rt.telemetry.finished,
+      });
+    }
+    for (const ai of this.aiAgents) {
+      bodies.push({
+        id: ai.id,
+        ai,
+        x: ai.car.position.x,
+        z: ai.car.position.z,
+        vx: ai.car.velocity.x,
+        vz: ai.car.velocity.z,
+        heading: ai.car.heading,
+        massKg: ai.car.massKg,
+        inPit: ai.car.inPitLane,
+        finished: ai.finished,
+      });
+    }
+
+    const minDist = 2.55;
+    for (let i = 0; i < bodies.length; i++) {
+      for (let j = i + 1; j < bodies.length; j++) {
+        const a = bodies[i];
+        const b = bodies[j];
+        if (a.inPit || b.inPit || a.finished || b.finished) continue;
+
+        const dx = b.x - a.x;
+        const dz = b.z - a.z;
+        const distSq = dx * dx + dz * dz;
+        if (distSq <= 0.0001 || distSq >= minDist * minDist) continue;
+
+        const dist = Math.sqrt(distSq);
+        const nx = dx / dist;
+        const nz = dz / dist;
+        const relVx = b.vx - a.vx;
+        const relVz = b.vz - a.vz;
+        const relVn = relVx * nx + relVz * nz;
+        if (relVn >= -0.4) continue;
+
+        const pairKey = a.id < b.id ? `${a.id}|${b.id}` : `${b.id}|${a.id}`;
+        const lastHit = this.collisionCooldowns.get(pairKey) ?? 0;
+        if (nowMs - lastHit < 260) continue;
+        this.collisionCooldowns.set(pairKey, nowMs);
+
+        const invMassSum = 1 / a.massKg + 1 / b.massKg;
+        const restitution = 0.32;
+        const jNormal = (-(1 + restitution) * relVn) / invMassSum;
+
+        const tx = -nz;
+        const tz = nx;
+        const relVt = relVx * tx + relVz * tz;
+        const jTang = THREE.MathUtils.clamp(-relVt / invMassSum, -jNormal * 0.24, jNormal * 0.24);
+
+        const jVecX = nx * jNormal + tx * jTang;
+        const jVecZ = nz * jNormal + tz * jTang;
+
+        const fwdAx = -Math.sin(a.heading);
+        const fwdAz = -Math.cos(a.heading);
+        const rightAx = Math.cos(a.heading);
+        const rightAz = -Math.sin(a.heading);
+        const localFrontA = -nx * fwdAx - nz * fwdAz;
+        const localSideA = -nx * rightAx - nz * rightAz;
+
+        const fwdBx = -Math.sin(b.heading);
+        const fwdBz = -Math.cos(b.heading);
+        const rightBx = Math.cos(b.heading);
+        const rightBz = -Math.sin(b.heading);
+        const localFrontB = nx * fwdBx + nz * fwdBz;
+        const localSideB = nx * rightBx + nz * rightBz;
+
+        const rAx = -localFrontA * 2.05 * fwdAx - localSideA * 0.9 * rightAx;
+        const rAz = -localFrontA * 2.05 * fwdAz - localSideA * 0.9 * rightAz;
+        const dAngA = THREE.MathUtils.clamp(
+          (rAz * -jVecX - rAx * -jVecZ) / (a.massKg * 1.45),
+          -1.8,
+          1.8
+        );
+        const dRollA = localSideA * (jNormal / a.massKg) * 0.004;
+
+        const rBx = -localFrontB * 2.05 * fwdBx - localSideB * 0.9 * rightBx;
+        const rBz = -localFrontB * 2.05 * fwdBz - localSideB * 0.9 * rightBz;
+        const dAngB = THREE.MathUtils.clamp(
+          (rBz * jVecX - rBx * jVecZ) / (b.massKg * 1.45),
+          -1.8,
+          1.8
+        );
+        const dRollB = localSideB * (jNormal / b.massKg) * 0.004;
+
+        const impactMag = Math.abs(relVn);
+        const midX = (a.x + b.x) * 0.5;
+        const midZ = (a.z + b.z) * 0.5;
+
+        if (a.ai) {
+          const overlap = minDist - dist;
+          a.ai.car.position.x -= nx * overlap * 0.5;
+          a.ai.car.position.z -= nz * overlap * 0.5;
+          a.ai.car.velocity.x -= jVecX / a.massKg;
+          a.ai.car.velocity.z -= jVecZ / a.massKg;
+          a.ai.car.angularVel = THREE.MathUtils.clamp(a.ai.car.angularVel + dAngA, -2.2, 2.2);
+          a.ai.car.suspensionRoll = THREE.MathUtils.clamp(
+            a.ai.car.suspensionRoll + dRollA,
+            -0.08,
+            0.08
+          );
+          if (impactMag > 5.4) {
+            applyCollisionDamage(a.ai.car, impactMag, localFrontA, localSideA);
+          }
+        } else if (a.humanSessionId) {
+          const client = this.clients.find((c) => c.sessionId === a.humanSessionId);
+          client?.send('race:collision', {
+            event: {
+              targetUid: a.id,
+              dvx: round2(-jVecX / a.massKg),
+              dvz: round2(-jVecZ / a.massKg),
+              dAngVel: round3(dAngA),
+              dRoll: round3(dRollA),
+              impactMag: round2(impactMag),
+              localFront: round2(localFrontA),
+              localSide: round2(localSideA),
+              posX: round2(midX),
+              posZ: round2(midZ),
+            },
+          });
+        }
+
+        if (b.ai) {
+          const overlap = minDist - dist;
+          b.ai.car.position.x += nx * overlap * 0.5;
+          b.ai.car.position.z += nz * overlap * 0.5;
+          b.ai.car.velocity.x += jVecX / b.massKg;
+          b.ai.car.velocity.z += jVecZ / b.massKg;
+          b.ai.car.angularVel = THREE.MathUtils.clamp(b.ai.car.angularVel + dAngB, -2.2, 2.2);
+          b.ai.car.suspensionRoll = THREE.MathUtils.clamp(
+            b.ai.car.suspensionRoll + dRollB,
+            -0.08,
+            0.08
+          );
+          if (impactMag > 5.4) {
+            applyCollisionDamage(b.ai.car, impactMag, localFrontB, localSideB);
+          }
+        } else if (b.humanSessionId) {
+          const client = this.clients.find((c) => c.sessionId === b.humanSessionId);
+          client?.send('race:collision', {
+            event: {
+              targetUid: b.id,
+              dvx: round2(jVecX / b.massKg),
+              dvz: round2(jVecZ / b.massKg),
+              dAngVel: round3(dAngB),
+              dRoll: round3(dRollB),
+              impactMag: round2(impactMag),
+              localFront: round2(localFrontB),
+              localSide: round2(localSideB),
+              posX: round2(midX),
+              posZ: round2(midZ),
+            },
+          });
+        }
+      }
+    }
+  }
+
+  private computeRoomStandings(): MultiplayerStandingEntry[] {
+    const entries: Omit<MultiplayerStandingEntry, 'position' | 'gapSec'>[] = [];
+
+    for (const p of this.state.players.values()) {
+      const rt = this.runtimePlayers.get(p.uid);
+      if (!rt) continue;
+      const team = TEAMS.find((t) => t.id === p.teamId) ?? TEAMS[0];
+      entries.push({
+        id: p.uid,
+        uid: p.uid,
+        name: p.driverName,
+        code: p.driverCode,
+        teamColor: team.primaryColor,
+        lap: rt.telemetry.lap,
+        progress: rt.telemetry.totalProgress,
+        bestLap: rt.telemetry.bestLapTime,
+        isHuman: true,
+        pitting: rt.telemetry.pitting,
+        pitStops: rt.telemetry.pitStops,
+        retired: rt.telemetry.retired,
+        dnfReason: rt.telemetry.dnfReason,
+        finished: rt.telemetry.finished,
+        finishTime: rt.telemetry.finishTime,
+      });
+    }
+
+    for (const ai of this.aiAgents) {
+      entries.push({
+        id: ai.id,
+        name: ai.name,
+        code: ai.code,
+        teamColor: ai.team.primaryColor,
+        lap: ai.lap,
+        progress: ai.totalProgress,
+        bestLap: ai.bestLapTime,
+        isHuman: false,
+        pitting: ai.pitting,
+        pitStops: ai.pitStops,
+        retired: ai.car.retired,
+        dnfReason: ai.car.dnfReason,
+        finished: ai.finished,
+        finishTime: ai.finishTime,
+      });
+    }
+
+    entries.sort((a, b) => {
+      if (a.finished && b.finished) return (a.finishTime ?? 9999) - (b.finishTime ?? 9999);
+      if (a.finished) return -1;
+      if (b.finished) return 1;
+      if (a.retired && !b.retired) return 1;
+      if (!a.retired && b.retired) return -1;
+      return b.progress - a.progress;
+    });
+
+    const leader = entries[0];
+    const lapRef = CIRCUITS[this.state.settings.circuitId as CircuitId].targetLapTimeSec;
+
+    return entries.map((e, idx) => {
+      let gapSec = 0;
+      if (idx > 0 && leader) {
+        if (e.finished && leader.finishTime !== null && e.finishTime !== null) {
+          gapSec = Math.max(0, e.finishTime - leader.finishTime);
+        } else {
+          gapSec = Math.max(0, (leader.progress - e.progress) * lapRef);
+        }
+      }
+      return {
+        ...e,
+        position: idx + 1,
+        gapSec: round2(gapSec),
+      };
+    });
+  }
+
+  private broadcastRaceSnapshot(serverTimeMs: number) {
+    const cars: MultiplayerCarNetState[] = [];
+
+    for (const p of this.state.players.values()) {
+      const rt = this.runtimePlayers.get(p.uid);
+      if (!rt) continue;
+      cars.push({
+        id: p.uid,
+        uid: p.uid,
+        name: p.driverName,
+        code: p.driverCode,
+        number: p.driverNumber,
+        teamId: p.teamId,
+        isHuman: true,
+        ...rt.telemetry,
+      });
+    }
+
+    for (const ai of this.aiAgents) {
+      cars.push({
+        id: ai.id,
+        name: ai.name,
+        code: ai.code,
+        number: ai.number,
+        teamId: ai.team.id,
+        isHuman: false,
+        x: round2(ai.car.position.x),
+        y: round2(ai.car.position.y),
+        z: round2(ai.car.position.z),
+        vx: round2(ai.car.velocity.x),
+        vz: round2(ai.car.velocity.z),
+        heading: round3(ai.car.heading),
+        steerAngle: round3(ai.car.steerAngle),
+        rpm: Math.round(ai.car.rpm),
+        gear: ai.car.gear,
+        drsActive: ai.car.drsActive,
+        ersActive: ai.car.ersActive,
+        compound: ai.car.tires.compound,
+        lap: ai.lap,
+        totalProgress: round3(ai.totalProgress),
+        bestLapTime: ai.bestLapTime !== null ? round3(ai.bestLapTime) : null,
+        lastLapTime: ai.lastLapTime !== null ? round3(ai.lastLapTime) : null,
+        pitting: ai.pitting,
+        pitStops: ai.pitStops,
+        retired: ai.car.retired,
+        dnfReason: ai.car.dnfReason,
+        finished: ai.finished,
+        finishTime: ai.finishTime !== null ? round3(ai.finishTime) : null,
+        damage: {
+          frontWingLeft: Math.round(ai.car.damage.frontWingLeft),
+          frontWingRight: Math.round(ai.car.damage.frontWingRight),
+          rearWing: Math.round(ai.car.damage.rearWing),
+          floor: Math.round(ai.car.damage.floor),
+          suspension: Math.round(ai.car.damage.suspension),
+          powerUnit: Math.round(ai.car.damage.powerUnit),
+        },
+      });
+    }
+
+    const standings = this.computeRoomStandings();
+    const nextPhase =
+      this.state.settings.weatherPreset === 'dynamic'
+        ? WEATHER_CYCLE[(this.weatherCycleIdx + 1) % WEATHER_CYCLE.length]
+        : null;
+    const weatherCountdownSec =
+      this.state.settings.weatherPreset === 'dynamic'
+        ? Math.max(0, 38 - this.weatherCycleTimer)
+        : 0;
+
+    this.broadcast('race:snapshot', {
+      type: 'race:snapshot',
+      serverTimeMs,
+      raceElapsed: this.state.raceElapsed,
+      countdownLights: this.state.countdownLights,
+      phase:
+        this.state.status === 'finished'
+          ? 'finished'
+          : this.state.status === 'countdown'
+            ? 'countdown'
+            : 'racing',
+      weatherPhase: this.state.weatherPhase as WeatherPhase,
+      nextWeatherPhase: nextPhase,
+      weatherCountdownSec: round2(weatherCountdownSec),
+      trackWetness: round3(this.trackWetness),
+      rainIntensity: round3(this.rainIntensity),
+      cars,
+      standings,
+      fastestLapDriverId: this.state.fastestLapDriverId || null,
+      fastestLapDriverCode: this.state.fastestLapDriverCode || null,
+      fastestLapTime: this.state.fastestLapTime > 0 ? this.state.fastestLapTime : null,
+    });
+  }
+}

@@ -269,6 +269,50 @@ export interface WeatherForecastWindow {
   recommendedCompound: TireCompound;
 }
 
+export interface StewardBanner {
+  id: number;
+  title: string;
+  detail: string;
+  penaltySec: number;
+  severity: 'warning' | 'penalty' | 'cleared';
+}
+
+export interface RaceIncidentEntry {
+  lap: number;
+  text: string;
+  penaltySec: number;
+}
+
+export interface QualifyingGridEntry {
+  id: string;
+  name: string;
+  code: string;
+  teamId: string;
+  teamName: string;
+  teamColor: string;
+  lapTimeSec: number | null;
+  position: number;
+  isPlayer: boolean;
+}
+
+export interface ReplayHighlightBookmark {
+  id: number;
+  label: string;
+  timeSec: number;
+  kind: 'overtake' | 'incident' | 'fastest';
+}
+
+export interface ReplayStatusSnapshot {
+  active: boolean;
+  playing: boolean;
+  speed: 0.25 | 0.5 | 1 | 2;
+  camMode: 'tv' | 'helicopter' | 'chase' | 'cockpit';
+  cursorSec: number; // 0..durationSec
+  durationSec: number; // up to 30s
+  replayRaceTimeSec: number;
+  highlights: ReplayHighlightBookmark[];
+}
+
 export interface TelemetrySnapshot {
   speedKmh: number;
   gear: number; // -1 = R, 0 = N, 1..8
@@ -291,6 +335,12 @@ export interface TelemetrySnapshot {
   pitMandatory: boolean;
   playerPitStops: number;
   pitPenaltySec: number;
+  stewardPenaltySec?: number;
+  stewardBanner?: StewardBanner | null;
+  incidentLog?: RaceIncidentEntry[];
+  qualifyingGrid?: QualifyingGridEntry[];
+  replayStatus?: ReplayStatusSnapshot;
+  rivalDriverCode?: string | null;
   lap: number;
   totalLaps: number;
   position: number;
@@ -337,12 +387,14 @@ export interface TelemetrySnapshot {
     gapSec: number;
     bestLap: number | null;
     isPlayer: boolean;
+    isRival?: boolean;
     pitting: boolean;
     pitStops: number;
     retired: boolean;
     dnfReason?: string | null;
     compound: TireCompound;
     drsActive: boolean;
+    penaltiesSec?: number;
     sectors: [SectorStatus, SectorStatus, SectorStatus];
   }>;
   minimapCars: Array<{
@@ -411,6 +463,8 @@ export interface CareerRaceRecord {
   creditsEarned: number;
   pointsEarned: number;
   weather: WeatherPhase;
+  gridStart?: number;
+  beatRival?: boolean;
 }
 
 export interface SeasonChampionSummary {
@@ -424,6 +478,60 @@ export interface SeasonChampionSummary {
   constructorChampionPoints: number;
   playerFinalRank: number;
   playerFinalPoints: number;
+}
+
+export interface ActiveContract {
+  teamId: string;
+  role: 'Lead Driver' | 'Second Driver';
+  targetPosition: number;
+  salaryPerRace: number;
+  winBonus: number;
+  seasonsRemaining: number;
+  pendingSeasonDecision?: boolean;
+}
+
+export interface ContractOffer {
+  teamId: string;
+  teamName: string;
+  shortName: string;
+  teamColor: string;
+  tier: 1 | 2 | 3;
+  role: 'Lead Driver' | 'Second Driver';
+  targetPosition: number;
+  salaryPerRace: number;
+  winBonus: number;
+  signingBonus: number;
+  durationSeasons: number;
+  requiredReputation: number;
+  unlocked: boolean;
+}
+
+export interface RivalState {
+  driverCode: string;
+  driverName: string;
+  teamId: string;
+  teamColor: string;
+  playerWins: number;
+  rivalWins: number;
+}
+
+export interface CareerTotals {
+  races: number;
+  wins: number;
+  podiums: number;
+  poles: number;
+  championships: number;
+  points: number;
+}
+
+export interface PendingQualiGrid {
+  mode: 'quick_race' | 'career_race';
+  circuitId: CircuitId;
+  roundIndex?: number;
+  season?: number;
+  gridPosition: number;
+  bestLapSec: number | null;
+  poleLapSec: number | null;
 }
 
 export interface CareerState {
@@ -443,6 +551,10 @@ export interface CareerState {
   lastSeasonSummary: SeasonChampionSummary | null;
   achievements: Record<string, number>; // achievementId -> epoch ms unlocked
   teamAdminConfig: TeamAdminConfig;
+  contract?: ActiveContract;
+  rival?: RivalState;
+  seasonHistory?: SeasonChampionSummary[];
+  careerTotals?: CareerTotals;
 }
 
 export interface RaceLaunchConfig {
@@ -456,6 +568,9 @@ export interface RaceLaunchConfig {
   driverName: string;
   driverCode: string;
   driverNumber: number;
+  rivalDriverCode?: string | null;
+  weekendTarget?: 'quick_race' | 'career_race';
+  weekendLaps?: number;
   multiplayer?: MultiplayerRaceLaunchPayload;
   teamAdminConfig?: TeamAdminConfig;
 }

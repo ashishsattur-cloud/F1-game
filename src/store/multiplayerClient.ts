@@ -1,9 +1,10 @@
+import { Client, type Room } from '@colyseus/sdk';
 import type { User } from 'firebase/auth';
-import type { TireCompound } from '../types/game';
+import type { ApexRoomSchemaType } from '../shared/raceSchema';
 import type {
   ClientTelemetryFrame,
-  MultiplayerClientMessage,
   MultiplayerImpulseEvent,
+  MultiplayerLobbyPlayer,
   MultiplayerRaceLaunchPayload,
   MultiplayerRoomSettings,
   MultiplayerRoomState,
@@ -11,16 +12,19 @@ import type {
   MultiplayerStandingEntry,
   VoiceSignalPayload,
 } from '../types/multiplayer';
-import { FirestoreMultiplayerTransport } from './firestoreMultiplayer';
+import type { CircuitId, TireCompound, WeatherPhase, WeatherPreset } from '../types/game';
+import { saveFinalMultiplayerResult } from './cloudCareer';
 
-type ConnectionStatus = 'disconnected' | 'connecting' | 'connected';
-export type MultiplayerTransportKind = 'ws' | 'firestore';
-
-export interface MultiplayerSessionCallbacks {
-  onConnectionChange?: (status: ConnectionStatus, pingMs: number) => void;
+export interface MultiplayerClientListener {
   onRoomState?: (room: MultiplayerRoomState | null) => void;
+  onConnectionChange?: (
+    status: 'disconnected' | 'connecting' | 'connected',
+    pingMs: number
+  ) => void;
   onRaceStart?: (payload: MultiplayerRaceLaunchPayload) => void;
-  onRaceSnapshot?: (snap: Extract<MultiplayerServerMessage, { type: 'race:snapshot' }>) => void;
+  onRaceSnapshot?: (
+    snap: Extract<MultiplayerServerMessage, { type: 'race:snapshot' }>
+  ) => void;
   onRaceCollision?: (event: MultiplayerImpulseEvent) => void;
   onRaceFinished?: (data: {
     results: MultiplayerStandingEntry[];
@@ -32,16 +36,91 @@ export interface MultiplayerSessionCallbacks {
   onError?: (message: string) => void;
 }
 
-class MultiplayerSocketService {
-  private ws: WebSocket | null = null;
-  private status: ConnectionStatus = 'disconnected';
-  private transport: MultiplayerTransportKind = 'ws';
-  private wsHasEverAuthed = false;
-  private authed = false;
+const RECONNECT_STORAGE_KEY = 'apex_colyseus_reconnect_v1';
+
+export function getMultiplayerServerHttpUrl(): string {
+  const envUrl = (import.meta.env.VITE_MULTIPLAYER_SERVER_URL || '')
+    .trim()
+    .replace(/\/+$/, '');
+  if (envUrl) {
+    if (envUrl.startsWith('ws://')) return `http://${envUrl.slice(5)}`;
+    if (envUrl.startsWith('wss://')) return `https://${envUrl.slice(6)}`;
+    return envUrl;
+  }
+  if (typeof window !== 'undefined') {
+    return window.location.origin;
+  }
+  return 'http://localhost:3000';
+}
+
+function getColyseusEndpoint(): string {
+  const httpBase = getMultiplayerServerHttpUrl();
+  if (httpBase.startsWith('https://')) return `wss://${httpBase.slice(8)}`;
+  if (httpBase.startsWith('http://')) return `ws://${httpBase.slice(7)}`;
+  return httpBase;
+}
+
+function mapSchemaToRoomState(state: ApexRoomSchemaType): MultiplayerRoomState {
+  const players: MultiplayerLobbyPlayer[] = [];
+  state.players?.forEach((p) => {
+    players.push({
+      uid: p.uid,
+      driverName: p.driverName,
+      driverCode: p.driverCode,
+      driverNumber: p.driverNumber,
+      friendCode: p.friendCode,
+      teamId: p.teamId,
+      startingCompound: (p.startingCompound as TireCompound) || 'medium',
+      ready: Boolean(p.ready),
+      connected: Boolean(p.connected),
+      gridSlot: Number(p.gridSlot) || 1,
+      isHost: p.uid === state.hostUid,
+    });
+  });
+  players.sort((a, b) => a.gridSlot - b.gridSlot);
+
+  let results: MultiplayerStandingEntry[] = [];
+  if (state.resultsJson && state.resultsJson !== '[]') {
+    try {
+      const parsed = JSON.parse(state.resultsJson);
+      if (Array.isArray(parsed)) results = parsed;
+    } catch {
+      results = [];
+    }
+  }
+
+  return {
+    roomCode: state.roomCode,
+    hostUid: state.hostUid,
+    status: (state.status as MultiplayerRoomState['status']) || 'lobby',
+    settings: {
+      circuitId: (state.settings?.circuitId as CircuitId) || 'spa',
+      laps: Number(state.settings?.laps) || 3,
+      weatherPreset: (state.settings?.weatherPreset as WeatherPreset) || 'dynamic',
+      fillWithAi: Boolean(state.settings?.fillWithAi ?? true),
+    },
+    players,
+    countdownLights: Number(state.countdownLights) || 0,
+    weatherPhase: (state.weatherPhase as WeatherPhase) || 'clear',
+    raceElapsed: Number(state.raceElapsed) || 0,
+    fastestLapDriverId: state.fastestLapDriverId || null,
+    fastestLapDriverCode: state.fastestLapDriverCode || null,
+    fastestLapTime: state.fastestLapTime > 0 ? state.fastestLapTime : null,
+    results,
+  };
+}
+
+class ColyseusMultiplayerClient {
+  private client: Client | null = null;
+  private room: Room<any, ApexRoomSchemaType> | null = null;
+  private status: 'disconnected' | 'connecting' | 'connected' = 'disconnected';
   private pingMs = 0;
   private pingTimer: number | null = null;
   private reconnectTimer: number | null = null;
-  private handshakeTimer: number | null = null;
+  private intentionalLeave = false;
+  private lastTelemetrySentMs = 0;
+  private archivedResultKeys = new Set<string>();
+
   private user: User | null = null;
   private profile: {
     driverName: string;
@@ -50,80 +129,31 @@ class MultiplayerSocketService {
     friendCode: string;
     teamId: string;
   } | null = null;
-  private activeRoom: MultiplayerRoomState | null = null;
-  private pendingJoinCode: string | null = null;
-  private listeners = new Set<MultiplayerSessionCallbacks>();
-  private queuedMessages: MultiplayerClientMessage[] = [];
+  private currentRoom: MultiplayerRoomState | null = null;
+  private listeners = new Set<MultiplayerClientListener>();
+  private healthChecking = false;
 
-  private firestoreTransport = new FirestoreMultiplayerTransport({
-    onRoomState: (room) => {
-      if (this.transport !== 'firestore') return;
-      this.activeRoom = room;
-      for (const l of this.listeners) {
-        l.onRoomState?.(room);
-      }
-    },
-    onRaceStart: (payload) => {
-      if (this.transport !== 'firestore') return;
-      this.activeRoom = payload.room;
-      for (const l of this.listeners) {
-        l.onRoomState?.(payload.room);
-        l.onRaceStart?.(payload);
-      }
-    },
-    onRaceSnapshot: (snap) => {
-      if (this.transport !== 'firestore') return;
-      for (const l of this.listeners) {
-        l.onRaceSnapshot?.(snap);
-      }
-    },
-    onRaceCollision: (event) => {
-      if (this.transport !== 'firestore') return;
-      for (const l of this.listeners) {
-        l.onRaceCollision?.(event);
-      }
-    },
-    onRaceFinished: (data) => {
-      if (this.transport !== 'firestore') return;
-      for (const l of this.listeners) {
-        l.onRaceFinished?.(data);
-      }
-    },
-    onVoiceSignal: (fromUid, payload) => {
-      if (this.transport !== 'firestore') return;
-      for (const l of this.listeners) {
-        l.onVoiceSignal?.(fromUid, payload);
-      }
-    },
-    onError: (msg) => {
-      if (this.transport !== 'firestore') return;
-      this.emitError(msg);
-    },
-  });
-
-  public subscribe(cb: MultiplayerSessionCallbacks): () => void {
-    this.listeners.add(cb);
-    cb.onConnectionChange?.(this.status, this.pingMs);
-    cb.onRoomState?.(this.activeRoom);
-    return () => {
-      this.listeners.delete(cb);
-    };
+  private getClient(): Client {
+    if (!this.client) {
+      this.client = new Client(getColyseusEndpoint());
+    }
+    return this.client;
   }
 
-  public getRoom(): MultiplayerRoomState | null {
-    return this.activeRoom;
-  }
-
-  public getPingMs(): number {
-    return this.pingMs;
-  }
-
-  public getStatus(): ConnectionStatus {
+  public getStatus() {
     return this.status;
   }
 
-  public getTransport(): MultiplayerTransportKind {
-    return this.transport;
+  public getTransport(): 'colyseus' {
+    return 'colyseus';
+  }
+
+  public getPingMs() {
+    return this.pingMs;
+  }
+
+  public getRoom() {
+    return this.currentRoom;
   }
 
   public getUid(): string | null {
@@ -139,6 +169,17 @@ class MultiplayerSocketService {
     }
   }
 
+  public subscribe(listener: MultiplayerClientListener): () => void {
+    this.listeners.add(listener);
+    listener.onConnectionChange?.(this.status, this.pingMs);
+    if (this.currentRoom) {
+      listener.onRoomState?.(this.currentRoom);
+    }
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+
   public updateIdentity(
     user: User | null,
     profile: {
@@ -149,408 +190,155 @@ class MultiplayerSocketService {
       teamId: string;
     } | null
   ) {
-    const userChanged = this.user?.uid !== user?.uid;
+    const uidChanged = this.user?.uid !== user?.uid;
     this.user = user;
     this.profile = profile;
-    this.firestoreTransport.setIdentity(user?.uid ?? null, profile);
 
-    if (!user) {
+    if (!user || !profile) {
       this.disconnect();
       return;
     }
 
-    if (this.transport === 'firestore') {
-      if (this.status !== 'connected') {
-        this.status = 'connected';
-        this.emitConnection();
-      }
-      return;
-    }
-
-    if (userChanged || !this.ws || this.ws.readyState === WebSocket.CLOSED) {
-      this.connect();
+    if (uidChanged) {
+      void this.probeHealthAndRestore();
     }
   }
 
-  private emitConnection() {
-    for (const l of this.listeners) {
-      l.onConnectionChange?.(this.status, this.pingMs);
-    }
-  }
+  private async probeHealthAndRestore() {
+    if (this.healthChecking || !this.user) return;
+    this.healthChecking = true;
+    this.setStatus('connecting', this.pingMs);
 
-  private emitError(message: string) {
-    for (const l of this.listeners) {
-      l.onError?.(message);
-    }
-  }
-
-  private clearTimers() {
-    if (this.reconnectTimer !== null) {
-      window.clearTimeout(this.reconnectTimer);
-      this.reconnectTimer = null;
-    }
-    if (this.handshakeTimer !== null) {
-      window.clearTimeout(this.handshakeTimer);
-      this.handshakeTimer = null;
-    }
-  }
-
-  private activateFirestoreFallback() {
-    if (this.transport === 'firestore') return;
-    this.clearTimers();
-    this.stopPing();
-    if (this.ws) {
-      const deadWs = this.ws;
-      this.ws = null;
-      try {
-        deadWs.close();
-      } catch {
-        // Ignore
-      }
-    }
-
-    this.transport = 'firestore';
-    this.authed = false;
-    this.pingMs = 0;
-    this.status = this.user ? 'connected' : 'disconnected';
-    this.emitConnection();
-
-    if (!this.user) return;
-
-    const pending = [...this.queuedMessages];
-    this.queuedMessages = [];
-    const pendingJoin = this.pendingJoinCode;
-    this.pendingJoinCode = null;
-
-    if (pendingJoin && pending.length === 0) {
-      void this.firestoreTransport.joinRoom(pendingJoin);
-    }
-    for (const msg of pending) {
-      this.dispatchToFirestore(msg);
-    }
-  }
-
-  private dispatchToFirestore(msg: MultiplayerClientMessage) {
-    switch (msg.type) {
-      case 'room:create':
-        void this.firestoreTransport.createRoom(msg.settings, msg.startingCompound);
-        return;
-      case 'room:join':
-        void this.firestoreTransport.joinRoom(msg.roomCode, msg.startingCompound);
-        return;
-      case 'room:leave':
-        void this.firestoreTransport.leaveRoom();
-        return;
-      case 'room:update_settings':
-        void this.firestoreTransport.updateSettings(msg.settings);
-        return;
-      case 'room:update_player':
-        void this.firestoreTransport.updatePlayer({
-          teamId: msg.teamId,
-          startingCompound: msg.startingCompound,
-          ready: msg.ready,
-          driverName: msg.driverName,
-          driverCode: msg.driverCode,
-          driverNumber: msg.driverNumber,
-        });
-        return;
-      case 'room:start':
-        void this.firestoreTransport.startRace();
-        return;
-      case 'room:return_lobby':
-        void this.firestoreTransport.returnToLobby();
-        return;
-      case 'race:telemetry':
-        this.firestoreTransport.sendTelemetry(msg.frame);
-        return;
-      case 'voice:signal':
-        void this.firestoreTransport.sendVoiceSignal(msg.targetUid, msg.payload);
-        return;
-    }
-  }
-
-  private async connect() {
-    if (!this.user || !this.profile) return;
-    if (this.transport === 'firestore') {
-      this.status = 'connected';
-      this.emitConnection();
-      return;
-    }
-    if (
-      this.ws &&
-      (this.ws.readyState === WebSocket.CONNECTING || this.ws.readyState === WebSocket.OPEN)
-    ) {
-      return;
-    }
-
-    this.clearTimers();
-
-    this.status = 'connecting';
-    this.authed = false;
-    this.emitConnection();
-
-    const customWsUrl = (import.meta.env.VITE_MULTIPLAYER_WS_URL as string | undefined)?.trim();
-    const wsProtocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const url = customWsUrl || `${wsProtocol}//${window.location.host}/ws`;
-
-    let ws: WebSocket;
     try {
-      ws = new WebSocket(url);
+      const resp = await fetch(`${getMultiplayerServerHttpUrl()}/api/health`);
+      if (!resp.ok) {
+        this.setStatus('disconnected', 0);
+        return;
+      }
+
+      // Attempt automatic Colyseus session recovery if user refreshed within 20s window
+      const rawSaved = sessionStorage.getItem(RECONNECT_STORAGE_KEY);
+      if (rawSaved && !this.room) {
+        try {
+          const saved = JSON.parse(rawSaved) as {
+            uid?: string;
+            token?: string;
+            savedAtMs?: number;
+          };
+          if (
+            saved.uid === this.user.uid &&
+            typeof saved.token === 'string' &&
+            typeof saved.savedAtMs === 'number' &&
+            Date.now() - saved.savedAtMs < 19_000
+          ) {
+            const reconnected = await this.getClient().reconnect<ApexRoomSchemaType>(saved.token);
+            this.bindRoom(reconnected);
+            return;
+          }
+        } catch {
+          sessionStorage.removeItem(RECONNECT_STORAGE_KEY);
+        }
+      }
+
+      this.setStatus('connected', this.pingMs);
     } catch {
-      this.activateFirestoreFallback();
+      this.setStatus('disconnected', 0);
+    } finally {
+      this.healthChecking = false;
+    }
+  }
+
+  public async createRoom(
+    settings?: Partial<MultiplayerRoomSettings>,
+    startingCompound: TireCompound = 'medium'
+  ) {
+    if (!this.user || !this.profile) {
+      this.emitError('Sign in required to create a multiplayer room.');
       return;
     }
-    this.ws = ws;
 
-    // On static/serverless hosts like Vercel, /ws has no WebSocket upgrade handler;
-    // fail over cleanly to Firestore Realtime Multiplayer if handshake does not complete.
-    if (!this.wsHasEverAuthed) {
-      this.handshakeTimer = window.setTimeout(() => {
-        if (this.ws === ws && !this.authed) {
-          this.activateFirestoreFallback();
-        }
-      }, 1800);
-    }
+    await this.cleanupCurrentRoom(true);
+    this.setStatus('connecting', 0);
+    this.intentionalLeave = false;
 
-    ws.onopen = async () => {
-      if (this.ws !== ws || !this.user || !this.profile) return;
-      try {
-        const token = await this.user.getIdToken();
-        if (ws.readyState !== WebSocket.OPEN || this.ws !== ws) return;
-        ws.send(
-          JSON.stringify({
-            type: 'auth',
-            token,
-            profile: this.profile,
-          })
-        );
-      } catch {
-        if (!this.wsHasEverAuthed) {
-          this.activateFirestoreFallback();
-        } else {
-          this.emitError('Failed to verify account session for multiplayer.');
-          ws.close();
-        }
-      }
-    };
-
-    ws.onmessage = (ev) => {
-      if (this.ws !== ws) return;
-      let msg: MultiplayerServerMessage;
-      try {
-        msg = JSON.parse(String(ev.data)) as MultiplayerServerMessage;
-      } catch {
-        return;
-      }
-      this.handleServerMessage(msg);
-    };
-
-    ws.onclose = () => {
-      if (this.ws !== ws) return;
-      this.ws = null;
-      this.authed = false;
-      this.stopPing();
-
-      if (!this.wsHasEverAuthed) {
-        this.activateFirestoreFallback();
-        return;
-      }
-
-      this.status = 'disconnected';
-      this.emitConnection();
-
-      if (this.user && this.reconnectTimer === null) {
-        this.reconnectTimer = window.setTimeout(() => {
-          this.reconnectTimer = null;
-          void this.connect();
-        }, 2000);
-      }
-    };
-
-    ws.onerror = () => {
-      // onclose / handshakeTimer handles fallback cleanly
-    };
-  }
-
-  public disconnect() {
-    this.clearTimers();
-    this.stopPing();
-    void this.firestoreTransport.leaveRoom(true);
-    this.firestoreTransport.cleanupSession();
-    this.queuedMessages = [];
-    this.pendingJoinCode = null;
-    this.activeRoom = null;
-    this.authed = false;
-    this.wsHasEverAuthed = false;
-    this.transport = 'ws';
-    this.status = 'disconnected';
-    if (this.ws) {
-      const deadWs = this.ws;
-      this.ws = null;
-      try {
-        deadWs.close();
-      } catch {
-        // Ignore
-      }
-    }
-    this.emitConnection();
-    for (const l of this.listeners) {
-      l.onRoomState?.(null);
+    try {
+      const token = await this.user.getIdToken();
+      const room = await this.getClient().create<ApexRoomSchemaType>('apex_race', {
+        token,
+        profile: this.profile,
+        settings,
+        startingCompound,
+      });
+      this.bindRoom(room);
+    } catch (err) {
+      this.setStatus('disconnected', 0);
+      this.emitError(
+        err instanceof Error
+          ? err.message
+          : 'Unable to reach Colyseus multiplayer server. Check server connection and retry.'
+      );
     }
   }
 
-  private startPing() {
-    this.stopPing();
-    const sendPing = () => {
-      this.sendRaw({ type: 'ping', ts: performance.now() });
-    };
-    sendPing();
-    this.pingTimer = window.setInterval(sendPing, 3000);
-  }
-
-  private stopPing() {
-    if (this.pingTimer !== null) {
-      window.clearInterval(this.pingTimer);
-      this.pingTimer = null;
-    }
-  }
-
-  private handleServerMessage(msg: MultiplayerServerMessage) {
-    switch (msg.type) {
-      case 'auth:ok': {
-        this.clearTimers();
-        this.wsHasEverAuthed = true;
-        this.transport = 'ws';
-        this.authed = true;
-        this.status = 'connected';
-        this.emitConnection();
-        this.startPing();
-
-        const rejoinCode = this.pendingJoinCode || this.activeRoom?.roomCode;
-        if (rejoinCode && this.queuedMessages.length === 0) {
-          this.sendRaw({ type: 'room:join', roomCode: rejoinCode });
-        }
-        this.pendingJoinCode = null;
-
-        while (this.queuedMessages.length > 0) {
-          const queued = this.queuedMessages.shift()!;
-          this.sendRaw(queued);
-        }
-        return;
-      }
-
-      case 'auth:error':
-        this.emitError(msg.message);
-        return;
-
-      case 'pong':
-        this.pingMs = Math.max(1, Math.round(performance.now() - msg.ts));
-        this.emitConnection();
-        return;
-
-      case 'room:state':
-        this.activeRoom = msg.room;
-        for (const l of this.listeners) {
-          l.onRoomState?.(msg.room);
-        }
-        return;
-
-      case 'room:left':
-        this.activeRoom = null;
-        for (const l of this.listeners) {
-          l.onRoomState?.(null);
-        }
-        return;
-
-      case 'room:error':
-        this.emitError(msg.message);
-        return;
-
-      case 'race:start':
-        this.activeRoom = msg.payload.room;
-        for (const l of this.listeners) {
-          l.onRoomState?.(msg.payload.room);
-          l.onRaceStart?.(msg.payload);
-        }
-        return;
-
-      case 'race:snapshot':
-        for (const l of this.listeners) {
-          l.onRaceSnapshot?.(msg);
-        }
-        return;
-
-      case 'race:collision':
-        for (const l of this.listeners) {
-          l.onRaceCollision?.(msg.event);
-        }
-        return;
-
-      case 'race:finished':
-        for (const l of this.listeners) {
-          l.onRaceFinished?.({
-            results: msg.results,
-            fastestLapDriverId: msg.fastestLapDriverId,
-            fastestLapDriverCode: msg.fastestLapDriverCode,
-            fastestLapTime: msg.fastestLapTime,
-          });
-        }
-        return;
-
-      case 'voice:signal':
-        for (const l of this.listeners) {
-          l.onVoiceSignal?.(msg.fromUid, msg.payload);
-        }
-        return;
-    }
-  }
-
-  private sendRaw(msg: MultiplayerClientMessage) {
-    if (this.transport === 'firestore') {
-      this.dispatchToFirestore(msg);
+  public async joinRoom(roomCode: string, startingCompound: TireCompound = 'medium') {
+    if (!this.user || !this.profile) {
+      this.emitError('Sign in required to join a multiplayer room.');
       return;
     }
-    if (this.ws && this.ws.readyState === WebSocket.OPEN && this.authed) {
-      this.ws.send(JSON.stringify(msg));
-    }
-  }
 
-  private sendOrQueue(msg: MultiplayerClientMessage) {
-    if (this.transport === 'firestore') {
-      this.dispatchToFirestore(msg);
+    const cleanCode = roomCode.trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+    if (cleanCode.length !== 6) {
+      this.emitError('Enter a valid 6-character Room Code.');
       return;
     }
-    if (this.ws && this.ws.readyState === WebSocket.OPEN && this.authed) {
-      this.ws.send(JSON.stringify(msg));
-    } else {
-      this.queuedMessages.push(msg);
-      void this.connect();
-    }
-  }
 
-  public createRoom(settings?: Partial<MultiplayerRoomSettings>, startingCompound?: TireCompound) {
-    this.sendOrQueue({ type: 'room:create', settings, startingCompound });
-  }
+    await this.cleanupCurrentRoom(true);
+    this.setStatus('connecting', 0);
+    this.intentionalLeave = false;
 
-  public joinRoom(roomCode: string, startingCompound?: TireCompound) {
-    const clean = roomCode.trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
-    if (this.transport === 'ws' && !this.authed) {
-      this.pendingJoinCode = clean;
+    try {
+      const resolveResp = await fetch(
+        `${getMultiplayerServerHttpUrl()}/api/rooms/resolve/${encodeURIComponent(cleanCode)}`
+      );
+      if (!resolveResp.ok) {
+        this.setStatus('connected', this.pingMs);
+        this.emitError(`Room ${cleanCode} was not found or has ended.`);
+        return;
+      }
+      const resolved = (await resolveResp.json()) as { roomId: string };
+      const token = await this.user.getIdToken();
+      const room = await this.getClient().joinById<ApexRoomSchemaType>(resolved.roomId, {
+        token,
+        profile: this.profile,
+        startingCompound,
+      });
+      this.bindRoom(room);
+    } catch (err) {
+      this.setStatus('disconnected', 0);
+      this.emitError(
+        err instanceof Error ? err.message : `Unable to join room ${cleanCode}.`
+      );
     }
-    this.sendOrQueue({ type: 'room:join', roomCode: clean, startingCompound });
   }
 
   public leaveRoom() {
-    this.activeRoom = null;
-    this.pendingJoinCode = null;
-    this.sendRaw({ type: 'room:leave' });
-    for (const l of this.listeners) {
-      l.onRoomState?.(null);
+    this.intentionalLeave = true;
+    sessionStorage.removeItem(RECONNECT_STORAGE_KEY);
+    if (this.room) {
+      try {
+        this.room.send('room:leave');
+      } catch {
+        // Ignore send errors on closing socket
+      }
+      void this.cleanupCurrentRoom(true);
+    } else {
+      this.currentRoom = null;
+      this.emitRoomState(null);
     }
   }
 
   public updateSettings(settings: Partial<MultiplayerRoomSettings>) {
-    this.sendRaw({ type: 'room:update_settings', settings });
+    this.room?.send('room:update_settings', { settings });
   }
 
   public updatePlayer(patch: {
@@ -561,24 +349,297 @@ class MultiplayerSocketService {
     driverCode?: string;
     driverNumber?: number;
   }) {
-    this.sendRaw({ type: 'room:update_player', ...patch });
+    this.room?.send('room:update_player', patch);
   }
 
   public startRace() {
-    this.sendRaw({ type: 'room:start' });
+    this.room?.send('room:start');
   }
 
   public returnToLobby() {
-    this.sendRaw({ type: 'room:return_lobby' });
+    this.room?.send('room:return_lobby');
   }
 
   public sendTelemetry(frame: ClientTelemetryFrame) {
-    this.sendRaw({ type: 'race:telemetry', frame });
+    if (!this.room) return;
+    const now = performance.now();
+    // 20 Hz telemetry stream over WebSockets unless finished/retired transition
+    if (!frame.finished && !frame.retired && now - this.lastTelemetrySentMs < 48) {
+      return;
+    }
+    this.lastTelemetrySentMs = now;
+    try {
+      this.room.send('race:telemetry', { frame });
+    } catch {
+      // Transient drop handled by reconnection loop
+    }
   }
 
   public sendVoiceSignal(targetUid: string, payload: VoiceSignalPayload) {
-    this.sendRaw({ type: 'voice:signal', targetUid, payload });
+    if (!this.room || !targetUid) return;
+    try {
+      this.room.send('voice:signal', { targetUid, payload });
+    } catch {
+      // Ignore closed socket
+    }
+  }
+
+  public disconnect() {
+    this.intentionalLeave = true;
+    sessionStorage.removeItem(RECONNECT_STORAGE_KEY);
+    if (this.reconnectTimer !== null) {
+      window.clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    void this.cleanupCurrentRoom(false);
+    this.setStatus('disconnected', 0);
+  }
+
+  private saveReconnectToken(room: Room<any, ApexRoomSchemaType>) {
+    if (!this.user || !room.reconnectionToken) return;
+    try {
+      sessionStorage.setItem(
+        RECONNECT_STORAGE_KEY,
+        JSON.stringify({
+          uid: this.user.uid,
+          token: room.reconnectionToken,
+          savedAtMs: Date.now(),
+        })
+      );
+    } catch {
+      // Ignore storage quota errors
+    }
+  }
+
+  private bindRoom(room: Room<any, ApexRoomSchemaType>) {
+    this.room = room;
+    this.intentionalLeave = false;
+    this.setStatus('connected', this.pingMs);
+    this.saveReconnectToken(room);
+
+    if (room.state?.roomCode) {
+      this.currentRoom = mapSchemaToRoomState(room.state);
+      this.emitRoomState(this.currentRoom);
+    }
+
+    room.onStateChange((state) => {
+      if (this.room !== room) return;
+      if (state?.roomCode) {
+        this.currentRoom = mapSchemaToRoomState(state);
+        this.emitRoomState(this.currentRoom);
+      }
+    });
+
+    room.onMessage('room:state', (msg: { room: MultiplayerRoomState }) => {
+      if (this.room !== room) return;
+      this.currentRoom = msg.room;
+      this.emitRoomState(msg.room);
+    });
+
+    room.onMessage('room:error', (msg: { message?: string }) => {
+      if (msg?.message) this.emitError(msg.message);
+    });
+
+    room.onMessage('room:left', () => {
+      sessionStorage.removeItem(RECONNECT_STORAGE_KEY);
+      this.currentRoom = null;
+      this.emitRoomState(null);
+    });
+
+    room.onMessage('race:start', (payload: MultiplayerRaceLaunchPayload) => {
+      this.currentRoom = payload.room;
+      this.emitRoomState(payload.room);
+      for (const l of this.listeners) {
+        l.onRaceStart?.(payload);
+      }
+    });
+
+    room.onMessage(
+      'race:snapshot',
+      (snap: Extract<MultiplayerServerMessage, { type: 'race:snapshot' }>) => {
+        for (const l of this.listeners) {
+          l.onRaceSnapshot?.(snap);
+        }
+      }
+    );
+
+    room.onMessage('race:collision', (msg: { event: MultiplayerImpulseEvent }) => {
+      if (!msg?.event) return;
+      for (const l of this.listeners) {
+        l.onRaceCollision?.(msg.event);
+      }
+    });
+
+    room.onMessage(
+      'race:finished',
+      (data: {
+        results: MultiplayerStandingEntry[];
+        fastestLapDriverId: string | null;
+        fastestLapDriverCode: string | null;
+        fastestLapTime: number | null;
+      }) => {
+        for (const l of this.listeners) {
+          l.onRaceFinished?.(data);
+        }
+        // Host persists final multiplayer standings ONCE to Firestore (zero live race writes)
+        const activeRoom = this.currentRoom;
+        const myUid = this.user?.uid;
+        if (activeRoom && myUid && activeRoom.hostUid === myUid) {
+          const archiveKey = `${activeRoom.roomCode}_${activeRoom.settings.circuitId}_${Math.round(activeRoom.raceElapsed)}`;
+          if (!this.archivedResultKeys.has(archiveKey)) {
+            this.archivedResultKeys.add(archiveKey);
+            void saveFinalMultiplayerResult({
+              roomCode: activeRoom.roomCode,
+              hostUid: myUid,
+              circuitId: activeRoom.settings.circuitId,
+              laps: activeRoom.settings.laps,
+              participantUids: activeRoom.players.map((p) => p.uid),
+              fastestLapDriverId: data.fastestLapDriverId,
+              fastestLapDriverCode: data.fastestLapDriverCode,
+              fastestLapTime: data.fastestLapTime,
+              standings: data.results,
+            });
+          }
+        }
+      }
+    );
+
+    room.onMessage(
+      'voice:signal',
+      (msg: { fromUid: string; payload: VoiceSignalPayload }) => {
+        if (!msg?.fromUid || !msg?.payload) return;
+        for (const l of this.listeners) {
+          l.onVoiceSignal?.(msg.fromUid, msg.payload);
+        }
+      }
+    );
+
+    room.onMessage('pong', (msg: { ts?: number }) => {
+      if (typeof msg?.ts === 'number') {
+        this.pingMs = Math.max(1, Math.round(performance.now() - msg.ts));
+        this.setStatus('connected', this.pingMs);
+      }
+    });
+
+    room.onError((code, message) => {
+      this.emitError(message || `Multiplayer connection error (${code}).`);
+    });
+
+    room.onLeave((code) => {
+      this.stopPingTimer();
+      const wasActive = this.room === room;
+      if (wasActive) {
+        this.room = null;
+      }
+
+      if (this.intentionalLeave || code === 4000 || !this.user) {
+        sessionStorage.removeItem(RECONNECT_STORAGE_KEY);
+        this.currentRoom = null;
+        this.emitRoomState(null);
+        this.setStatus(this.user ? 'connected' : 'disconnected', 0);
+        return;
+      }
+
+      // Unexpected drop: attempt exponential-backoff Colyseus reconnection inside the 20s server window
+      this.setStatus('connecting', this.pingMs);
+      void this.attemptReconnectWithBackoff(room.reconnectionToken);
+    });
+
+    this.startPingTimer();
+  }
+
+  private async attemptReconnectWithBackoff(token?: string) {
+    if (!token || this.intentionalLeave || !this.user) {
+      this.currentRoom = null;
+      this.emitRoomState(null);
+      this.setStatus('disconnected', 0);
+      return;
+    }
+
+    const delays = [350, 1000, 2200, 4000];
+    for (const delay of delays) {
+      await new Promise((r) => {
+        this.reconnectTimer = window.setTimeout(r, delay);
+      });
+      this.reconnectTimer = null;
+      if (this.intentionalLeave || !this.user) return;
+      try {
+        const reconnected = await this.getClient().reconnect<ApexRoomSchemaType>(token);
+        this.bindRoom(reconnected);
+        return;
+      } catch {
+        // Retry next backoff window
+      }
+    }
+
+    sessionStorage.removeItem(RECONNECT_STORAGE_KEY);
+    this.currentRoom = null;
+    this.emitRoomState(null);
+    this.setStatus('disconnected', 0);
+    this.emitError('Lost connection to the multiplayer room for over 20s.');
+  }
+
+  private startPingTimer() {
+    this.stopPingTimer();
+    this.pingTimer = window.setInterval(() => {
+      if (this.room) {
+        try {
+          this.room.send('ping', { ts: performance.now() });
+        } catch {
+          // Ignore closed socket
+        }
+      }
+    }, 3000);
+  }
+
+  private stopPingTimer() {
+    if (this.pingTimer !== null) {
+      window.clearInterval(this.pingTimer);
+      this.pingTimer = null;
+    }
+  }
+
+  private async cleanupCurrentRoom(keepServerConnected: boolean) {
+    this.stopPingTimer();
+    if (this.reconnectTimer !== null) {
+      window.clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    const existing = this.room;
+    this.room = null;
+    this.currentRoom = null;
+    if (existing) {
+      try {
+        await existing.leave(true);
+      } catch {
+        // Ignore already-closed room
+      }
+    }
+    this.emitRoomState(null);
+    if (keepServerConnected) {
+      this.setStatus('connected', this.pingMs);
+    }
+  }
+
+  private setStatus(status: 'disconnected' | 'connecting' | 'connected', pingMs: number) {
+    this.status = status;
+    this.pingMs = pingMs;
+    for (const l of this.listeners) {
+      l.onConnectionChange?.(status, pingMs);
+    }
+  }
+
+  private emitRoomState(room: MultiplayerRoomState | null) {
+    for (const l of this.listeners) {
+      l.onRoomState?.(room);
+    }
+  }
+
+  private emitError(message: string) {
+    for (const l of this.listeners) {
+      l.onError?.(message);
+    }
   }
 }
 
-export const multiplayerClient = new MultiplayerSocketService();
+export const multiplayerClient = new ColyseusMultiplayerClient();

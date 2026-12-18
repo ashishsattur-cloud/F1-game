@@ -237,6 +237,7 @@ export type MultiplayerServerMessage =
   | { type: 'race:start'; payload: MultiplayerRaceLaunchPayload }
   | {
       type: 'race:snapshot';
+      serverTimeMs?: number;
       raceElapsed: number;
       countdownLights: number;
       phase: 'countdown' | 'racing' | 'finished';
@@ -261,3 +262,29 @@ export type MultiplayerServerMessage =
     }
   | { type: 'voice:signal'; fromUid: string; payload: VoiceSignalPayload }
   | { type: 'pong'; ts: number; serverTime: number };
+
+export interface MultiplayerResultDoc {
+  resultId: string;
+  roomCode: string;
+  hostUid: string;
+  circuitId: CircuitId;
+  laps: number;
+  participantUids: string[];
+  fastestLapDriverId: string | null;
+  fastestLapDriverCode: string | null;
+  fastestLapTime: number | null;
+  standings: MultiplayerStandingEntry[];
+  finishedAtMs: number;
+}
+
+export interface CircuitLeaderboardEntry {
+  entryId: string;
+  circuitId: CircuitId;
+  uid: string;
+  driverName: string;
+  driverCode: string;
+  driverNumber: number;
+  teamId: string;
+  bestLapSec: number;
+  updatedAtMs?: number;
+}

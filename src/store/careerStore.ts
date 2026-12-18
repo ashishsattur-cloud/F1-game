@@ -1,10 +1,15 @@
 import {
+  ActiveContract,
   AssistSettings,
   CareerState,
+  CareerTotals,
   CircuitId,
   ConstructorStandingEntry,
+  ContractOffer,
   DriverStandingEntry,
   GamepadMapping,
+  PendingQualiGrid,
+  RivalState,
   SeasonChampionSummary,
   TelemetrySnapshot,
   WeatherPhase,
@@ -19,6 +24,7 @@ import { UpgradeMultipliers } from '../engine/physics';
 
 const CAREER_STORAGE_KEY = 'apex_grid_gp_career_v1';
 const ASSISTS_STORAGE_KEY = 'apex_grid_gp_assists_v1';
+const QUALI_GRID_STORAGE_KEY = 'apex_grid_gp_quali_grid_v1';
 
 export function sanitizeAchievements(raw: unknown): Record<string, number> {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
@@ -69,6 +75,227 @@ export function sanitizeDriverCode(raw: string): string {
 export function sanitizeDriverNumber(raw: number): number {
   if (!Number.isFinite(raw)) return 27;
   return Math.max(1, Math.min(99, Math.round(raw)));
+}
+
+export function createDefaultContract(teamId: string, reputation = 25): ActiveContract {
+  const team = TEAMS.find((t) => t.id === teamId) ?? TEAMS[4];
+  const isLead = reputation >= 65 || (team.tier === 3 && reputation >= 42);
+  const role: ActiveContract['role'] = isLead ? 'Lead Driver' : 'Second Driver';
+  const baseSalary = team.tier === 1 ? 950 : team.tier === 2 ? 750 : 550;
+  return {
+    teamId: team.id,
+    role,
+    targetPosition: isLead
+      ? Math.max(1, team.contractTargetPosition - 1)
+      : team.contractTargetPosition,
+    salaryPerRace: baseSalary + (isLead ? 150 : 0),
+    winBonus: team.tier === 1 ? 1600 : team.tier === 2 ? 1400 : 1200,
+    seasonsRemaining: 2,
+    pendingSeasonDecision: false,
+  };
+}
+
+export function pickSeasonRival(
+  playerTeamId: string,
+  standings?: DriverStandingEntry[]
+): RivalState {
+  if (standings && standings.length > 0) {
+    const topAi = standings.find((d) => !d.isPlayer);
+    if (topAi) {
+      return {
+        driverCode: topAi.driverCode,
+        driverName: topAi.driverName,
+        teamId: topAi.teamId,
+        teamColor: topAi.teamColor,
+        playerWins: 0,
+        rivalWins: 0,
+      };
+    }
+  }
+  const candidateTeam =
+    TEAMS.find((t) => t.id !== playerTeamId) ?? TEAMS[0];
+  const lead = candidateTeam.drivers[0];
+  return {
+    driverCode: lead.code,
+    driverName: lead.name,
+    teamId: candidateTeam.id,
+    teamColor: candidateTeam.primaryColor,
+    playerWins: 0,
+    rivalWins: 0,
+  };
+}
+
+export function sanitizeContract(
+  raw: Partial<ActiveContract> | undefined | null,
+  fallbackTeamId: string,
+  reputation: number
+): ActiveContract {
+  const def = createDefaultContract(fallbackTeamId, reputation);
+  if (!raw || typeof raw !== 'object') return def;
+  const teamId = TEAMS.some((t) => t.id === raw.teamId) ? (raw.teamId as string) : fallbackTeamId;
+  return {
+    teamId,
+    role: raw.role === 'Lead Driver' ? 'Lead Driver' : 'Second Driver',
+    targetPosition: Math.max(1, Math.min(10, Math.round(raw.targetPosition ?? def.targetPosition))),
+    salaryPerRace: Math.max(200, Math.min(5000, Math.round(raw.salaryPerRace ?? def.salaryPerRace))),
+    winBonus: Math.max(300, Math.min(8000, Math.round(raw.winBonus ?? def.winBonus))),
+    seasonsRemaining: Math.max(0, Math.min(5, Math.round(raw.seasonsRemaining ?? def.seasonsRemaining))),
+    pendingSeasonDecision: Boolean(raw.pendingSeasonDecision),
+  };
+}
+
+export function sanitizeRival(
+  raw: Partial<RivalState> | undefined | null,
+  playerTeamId: string,
+  standings?: DriverStandingEntry[]
+): RivalState {
+  const def = pickSeasonRival(playerTeamId, standings);
+  if (!raw || typeof raw !== 'object' || !raw.driverCode) return def;
+  return {
+    driverCode: sanitizeDriverCode(raw.driverCode),
+    driverName: (raw.driverName || def.driverName).slice(0, 32),
+    teamId: TEAMS.some((t) => t.id === raw.teamId) ? (raw.teamId as string) : def.teamId,
+    teamColor: typeof raw.teamColor === 'string' && raw.teamColor.length <= 16 ? raw.teamColor : def.teamColor,
+    playerWins: Math.max(0, Math.round(raw.playerWins ?? 0)),
+    rivalWins: Math.max(0, Math.round(raw.rivalWins ?? 0)),
+  };
+}
+
+export function sanitizeCareerTotals(
+  raw: Partial<CareerTotals> | undefined | null,
+  careerFallback?: Partial<CareerState>
+): CareerTotals {
+  const history = careerFallback?.raceHistory ?? [];
+  const fallbackWins = history.filter((r) => r.finishPosition === 1).length;
+  const fallbackPodiums = history.filter((r) => r.finishPosition <= 3).length;
+  const fallbackPoints = history.reduce((acc, r) => acc + (r.pointsEarned ?? 0), 0);
+  if (!raw || typeof raw !== 'object') {
+    return {
+      races: history.length,
+      wins: fallbackWins,
+      podiums: fallbackPodiums,
+      poles: 0,
+      championships: 0,
+      points: fallbackPoints,
+    };
+  }
+  return {
+    races: Math.max(0, Math.round(raw.races ?? history.length)),
+    wins: Math.max(0, Math.round(raw.wins ?? fallbackWins)),
+    podiums: Math.max(0, Math.round(raw.podiums ?? fallbackPodiums)),
+    poles: Math.max(0, Math.round(raw.poles ?? 0)),
+    championships: Math.max(0, Math.round(raw.championships ?? 0)),
+    points: Math.max(0, Math.round(raw.points ?? fallbackPoints)),
+  };
+}
+
+export function generateContractOffers(career: CareerState): ContractOffer[] {
+  const playerRank = Math.max(1, career.driverStandings.findIndex((d) => d.isPlayer) + 1);
+  return TEAMS.map((t) => {
+    const reqRep = t.tier === 1 ? 60 : t.tier === 2 ? 35 : 0;
+    const unlocked = career.reputation >= reqRep || t.id === career.teamId;
+    const isLead =
+      career.reputation >= reqRep + 22 ||
+      (career.season > 1 && playerRank <= 3 && t.tier >= 2) ||
+      (t.id === career.teamId && career.reputation >= reqRep + 12);
+    const role: ContractOffer['role'] = isLead ? 'Lead Driver' : 'Second Driver';
+    const baseSalary = t.tier === 1 ? 950 : t.tier === 2 ? 750 : 550;
+    return {
+      teamId: t.id,
+      teamName: t.name,
+      shortName: t.shortName,
+      teamColor: t.primaryColor,
+      tier: t.tier,
+      role,
+      targetPosition: isLead ? Math.max(1, t.contractTargetPosition - 1) : t.contractTargetPosition,
+      salaryPerRace: baseSalary + (isLead ? 150 : 0),
+      winBonus: t.tier === 1 ? 1600 : t.tier === 2 ? 1400 : 1200,
+      signingBonus: t.id === career.teamId ? Math.round(t.signingBonus * 0.4) : Math.round(t.signingBonus * 0.65),
+      durationSeasons: t.tier === 1 ? 1 : 2,
+      requiredReputation: reqRep,
+      unlocked,
+    };
+  });
+}
+
+export function signContractOffer(career: CareerState, offer: ContractOffer): CareerState {
+  if (!offer.unlocked) return career;
+  const target = TEAMS.find((t) => t.id === offer.teamId);
+  if (!target) return career;
+
+  const isTeamChange = offer.teamId !== career.teamId;
+  const isRenewalDecision = Boolean(career.contract?.pendingSeasonDecision);
+  const bonusCredits = isTeamChange || isRenewalDecision ? offer.signingBonus : 0;
+
+  let nextStandings = career.driverStandings.map((d) =>
+    d.isPlayer
+      ? {
+          ...d,
+          teamId: target.id,
+          teamName: target.name,
+          teamColor: target.primaryColor,
+        }
+      : d
+  );
+
+  // If changing teams mid-season, rebuild clean 2-driver constructor lineups preserving player's points
+  if (isTeamChange && career.roundIndex === 0) {
+    nextStandings = buildInitialStandings(career.driverName, career.driverCode, target.id);
+  }
+
+  return {
+    ...career,
+    teamId: target.id,
+    credits: career.credits + bonusCredits,
+    driverStandings: nextStandings,
+    constructorStandings: computeConstructorStandings(nextStandings),
+    contract: {
+      teamId: target.id,
+      role: offer.role,
+      targetPosition: offer.targetPosition,
+      salaryPerRace: offer.salaryPerRace,
+      winBonus: offer.winBonus,
+      seasonsRemaining: offer.durationSeasons,
+      pendingSeasonDecision: false,
+    },
+    rival:
+      career.rival?.teamId === target.id &&
+      career.rival?.driverCode === target.drivers[1].code
+        ? pickSeasonRival(target.id, nextStandings)
+        : career.rival,
+  };
+}
+
+export function loadPendingQualiGrid(): PendingQualiGrid | null {
+  try {
+    const raw = localStorage.getItem(QUALI_GRID_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<PendingQualiGrid>;
+    if (!parsed || !parsed.circuitId || typeof parsed.gridPosition !== 'number') return null;
+    return {
+      mode: parsed.mode === 'career_race' ? 'career_race' : 'quick_race',
+      circuitId: parsed.circuitId,
+      roundIndex: typeof parsed.roundIndex === 'number' ? parsed.roundIndex : undefined,
+      season: typeof parsed.season === 'number' ? parsed.season : undefined,
+      gridPosition: Math.max(1, Math.min(10, Math.round(parsed.gridPosition))),
+      bestLapSec: typeof parsed.bestLapSec === 'number' ? parsed.bestLapSec : null,
+      poleLapSec: typeof parsed.poleLapSec === 'number' ? parsed.poleLapSec : null,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function savePendingQualiGrid(grid: PendingQualiGrid | null) {
+  try {
+    if (!grid) {
+      localStorage.removeItem(QUALI_GRID_STORAGE_KEY);
+    } else {
+      localStorage.setItem(QUALI_GRID_STORAGE_KEY, JSON.stringify(grid));
+    }
+  } catch {
+    // Ignore storage quota issues
+  }
 }
 
 export function loadAssists(): AssistSettings {
@@ -194,6 +421,7 @@ export function createNewCareer(
   const cleanCode = sanitizeDriverCode(driverCode);
   const cleanNum = sanitizeDriverNumber(driverNumber);
   const driverStandings = buildInitialStandings(cleanName, cleanCode, team.id);
+  const reputation = 25;
   return {
     driverName: cleanName,
     driverCode: cleanCode,
@@ -202,7 +430,7 @@ export function createNewCareer(
     season: 1,
     roundIndex: 0,
     credits: team.signingBonus,
-    reputation: 25,
+    reputation,
     rnd: {
       aero: 1,
       powertrain: 1,
@@ -216,6 +444,17 @@ export function createNewCareer(
     lastSeasonSummary: null,
     achievements: {},
     teamAdminConfig: sanitizeTeamAdminConfig(DEFAULT_TEAM_ADMIN_CONFIG),
+    contract: createDefaultContract(team.id, reputation),
+    rival: pickSeasonRival(team.id, driverStandings),
+    seasonHistory: [],
+    careerTotals: {
+      races: 0,
+      wins: 0,
+      podiums: 0,
+      poles: 0,
+      championships: 0,
+      points: 0,
+    },
   };
 }
 
@@ -230,6 +469,8 @@ export function loadCareer(): CareerState {
     const cleanName = (parsed.driverName || 'Alex Mercer').trim() || 'Alex Mercer';
     const cleanCode = sanitizeDriverCode(parsed.driverCode || cleanName.slice(0, 3) || 'MER');
     const cleanNumber = sanitizeDriverNumber(parsed.driverNumber ?? 27);
+    const teamId = TEAMS.some((t) => t.id === parsed.teamId) ? (parsed.teamId as string) : 'emerald_aston';
+    const reputation = Math.max(0, Math.min(100, parsed.reputation ?? 25));
     const migratedStandings: DriverStandingEntry[] = parsed.driverStandings.map((d) => ({
       ...d,
       fastestLaps: d.fastestLaps ?? 0,
@@ -249,11 +490,11 @@ export function loadCareer(): CareerState {
       driverName: cleanName,
       driverCode: cleanCode,
       driverNumber: cleanNumber,
-      teamId: parsed.teamId || 'emerald_aston',
+      teamId,
       season: parsed.season ?? 1,
       roundIndex: Math.max(0, (parsed.roundIndex ?? 0) % CIRCUIT_ORDER.length),
       credits: parsed.credits ?? 4200,
-      reputation: parsed.reputation ?? 25,
+      reputation,
       rnd: parsed.rnd ?? { aero: 1, powertrain: 1, chassis: 1, tirePreservation: 1 },
       driverStandings: migratedStandings,
       constructorStandings,
@@ -262,6 +503,10 @@ export function loadCareer(): CareerState {
       lastSeasonSummary: parsed.lastSeasonSummary ?? null,
       achievements: sanitizeAchievements(parsed.achievements),
       teamAdminConfig: sanitizeTeamAdminConfig(parsed.teamAdminConfig),
+      contract: sanitizeContract(parsed.contract, teamId, reputation),
+      rival: sanitizeRival(parsed.rival, teamId, migratedStandings),
+      seasonHistory: Array.isArray(parsed.seasonHistory) ? parsed.seasonHistory.slice(0, 8) : [],
+      careerTotals: sanitizeCareerTotals(parsed.careerTotals, parsed),
     };
   } catch {
     return createNewCareer();
@@ -322,18 +567,30 @@ export function applyRaceResultToCareer(
   standings: TelemetrySnapshot['standings'],
   playerBestLap: number | null,
   weather: WeatherPhase,
-  fastestLapDriverId: string | null = null
+  fastestLapDriverId: string | null = null,
+  gridStartPosition?: number
 ): {
   updated: CareerState;
   creditsEarned: number;
   pointsEarned: number;
   targetMet: boolean;
   fastestLapBonus: boolean;
+  beatRival: boolean;
+  rivalCode: string | null;
+  seasonCompleted: boolean;
 } {
-  const team = TEAMS.find((t) => t.id === career.teamId) ?? TEAMS[0];
+  const activeContract = sanitizeContract(career.contract, career.teamId, career.reputation);
+  const activeRival = sanitizeRival(career.rival, career.teamId, career.driverStandings);
+  const totals = sanitizeCareerTotals(career.careerTotals, career);
+
   const playerEntry = standings.find((s) => s.isPlayer);
   const playerRetired = Boolean(playerEntry?.retired);
   const finishPos = playerEntry?.position ?? 10;
+
+  const rivalRaceEntry = standings.find((s) => !s.isPlayer && s.code === activeRival.driverCode);
+  const rivalPos = rivalRaceEntry?.retired ? 99 : (rivalRaceEntry?.position ?? 10);
+  const effectivePlayerPos = playerRetired ? 99 : finishPos;
+  const beatRival = Boolean(rivalRaceEntry) && effectivePlayerPos < rivalPos;
 
   const flRaceEntry = fastestLapDriverId
     ? standings.find((s) => s.id === fastestLapDriverId)
@@ -342,12 +599,15 @@ export function applyRaceResultToCareer(
   const playerFlBonus = Boolean(flEligible && flRaceEntry?.isPlayer);
 
   const pointsEarned = (playerRetired ? 0 : (F1_POINTS_TABLE[finishPos - 1] ?? 0)) + (playerFlBonus ? 1 : 0);
-  const targetMet = !playerRetired && finishPos <= team.contractTargetPosition;
+  const targetMet = !playerRetired && finishPos <= activeContract.targetPosition;
 
   const basePrize = playerRetired ? 250 : Math.max(600, (11 - finishPos) * 420);
-  const contractBonus = targetMet ? 1200 : 0;
+  const salaryPrize = activeContract.salaryPerRace;
+  const winPrize = !playerRetired && finishPos === 1 ? activeContract.winBonus : 0;
+  const contractBonus = targetMet ? 900 : 0;
   const flPrize = playerFlBonus ? 300 : 0;
-  const creditsEarned = basePrize + contractBonus + flPrize;
+  const rivalBonus = beatRival ? 450 : 0;
+  let creditsEarned = basePrize + salaryPrize + winPrize + contractBonus + flPrize + rivalBonus;
 
   const nextStandings = career.driverStandings.map((ds) => {
     const raceEntry = standings.find((s) =>
@@ -379,11 +639,35 @@ export function applyRaceResultToCareer(
   let finalStandings = nextStandings;
   let finalConstructors = nextConstructorStandings;
   let lastSeasonSummary: SeasonChampionSummary | null = career.lastSeasonSummary;
+  let nextSeasonHistory = Array.isArray(career.seasonHistory) ? [...career.seasonHistory] : [];
+  let nextRnd = { ...career.rnd };
+  let nextContract: ActiveContract = { ...activeContract };
+  let nextRival: RivalState = {
+    ...activeRival,
+    playerWins: activeRival.playerWins + (beatRival ? 1 : 0),
+    rivalWins: activeRival.rivalWins + (rivalRaceEntry && !beatRival ? 1 : 0),
+  };
+  let nextTotals: CareerTotals = {
+    races: totals.races + 1,
+    wins: totals.wins + (!playerRetired && finishPos === 1 ? 1 : 0),
+    podiums: totals.podiums + (!playerRetired && finishPos <= 3 ? 1 : 0),
+    poles: totals.poles + (gridStartPosition === 1 ? 1 : 0),
+    championships: totals.championships,
+    points: totals.points + pointsEarned,
+  };
+
+  let seasonCompleted = false;
 
   if (nextRound >= CIRCUIT_ORDER.length) {
+    seasonCompleted = true;
     const dChamp = nextStandings[0];
     const cChamp = nextConstructorStandings[0];
     const pIdx = nextStandings.findIndex((d) => d.isPlayer);
+    const playerFinalRank = pIdx >= 0 ? pIdx + 1 : 10;
+    const seasonPrize =
+      playerFinalRank === 1 ? 6000 : playerFinalRank === 2 ? 4200 : playerFinalRank === 3 ? 3000 : 1800;
+    creditsEarned += seasonPrize;
+
     lastSeasonSummary = {
       season: career.season,
       driverChampionName: dChamp.driverName,
@@ -393,17 +677,38 @@ export function applyRaceResultToCareer(
       constructorChampionName: cChamp.teamName,
       constructorChampionColor: cChamp.teamColor,
       constructorChampionPoints: cChamp.points,
-      playerFinalRank: pIdx >= 0 ? pIdx + 1 : 10,
+      playerFinalRank,
       playerFinalPoints: pIdx >= 0 ? nextStandings[pIdx].points : 0,
+    };
+    nextSeasonHistory = [lastSeasonSummary, ...nextSeasonHistory].slice(0, 6);
+    if (dChamp.isPlayer) {
+      nextTotals = { ...nextTotals, championships: nextTotals.championships + 1 };
+    }
+
+    // Regulation evolution between seasons: carry over 50% of R&D above Level 1
+    nextRnd = {
+      aero: Math.max(1, Math.ceil((career.rnd.aero + 1) / 2)),
+      powertrain: Math.max(1, Math.ceil((career.rnd.powertrain + 1) / 2)),
+      chassis: Math.max(1, Math.ceil((career.rnd.chassis + 1) / 2)),
+      tirePreservation: Math.max(1, Math.ceil((career.rnd.tirePreservation + 1) / 2)),
+    };
+
+    nextContract = {
+      ...activeContract,
+      seasonsRemaining: Math.max(0, activeContract.seasonsRemaining - 1),
+      pendingSeasonDecision: true,
     };
 
     nextRound = 0;
     nextSeason += 1;
     finalStandings = buildInitialStandings(career.driverName, career.driverCode, career.teamId);
     finalConstructors = computeConstructorStandings(finalStandings);
+    nextRival = pickSeasonRival(career.teamId, nextStandings);
   }
 
-  const repDelta = playerRetired ? -4 : targetMet ? 12 : finishPos <= 6 ? 4 : -3;
+  const repDelta =
+    (playerRetired ? -4 : targetMet ? 11 : finishPos <= 6 ? 4 : -3) +
+    (beatRival ? 4 : rivalRaceEntry ? -1 : 0);
 
   const updated: CareerState = {
     ...career,
@@ -411,10 +716,15 @@ export function applyRaceResultToCareer(
     roundIndex: nextRound,
     credits: career.credits + creditsEarned,
     reputation: Math.max(10, Math.min(100, career.reputation + repDelta)),
+    rnd: nextRnd,
     driverStandings: finalStandings,
     constructorStandings: finalConstructors,
     bestLapsByCircuit,
     lastSeasonSummary,
+    contract: nextContract,
+    rival: nextRival,
+    seasonHistory: nextSeasonHistory,
+    careerTotals: nextTotals,
     raceHistory: [
       {
         round: career.roundIndex + 1,
@@ -427,6 +737,8 @@ export function applyRaceResultToCareer(
         creditsEarned,
         pointsEarned,
         weather,
+        gridStart: gridStartPosition,
+        beatRival,
       },
       ...career.raceHistory,
     ].slice(0, 24),
@@ -439,5 +751,8 @@ export function applyRaceResultToCareer(
     pointsEarned,
     targetMet,
     fastestLapBonus: playerFlBonus,
+    beatRival,
+    rivalCode: rivalRaceEntry ? activeRival.driverCode : null,
+    seasonCompleted,
   };
 }

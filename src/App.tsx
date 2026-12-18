@@ -3,23 +3,29 @@ import { onAuthStateChanged, signOut, User } from 'firebase/auth';
 import { auth } from './firebase';
 import {
   AssistSettings,
+  CareerRaceRecord,
   CareerState,
+  CircuitId,
   CloudAccountMeta,
+  PendingQualiGrid,
   PublicDriverProfile,
   RaceLaunchConfig,
   TelemetrySnapshot,
   TireCompound,
 } from './types/game';
 import { FriendSnapshot, FriendshipDoc, RoomInviteDoc } from './types/multiplayer';
+import { CIRCUITS } from './data/teamsAndCircuits';
 import {
   applyRaceResultToCareer,
   createNewCareer,
   getUpgradeMultipliers,
   loadAssists,
   loadCareer,
+  loadPendingQualiGrid,
   sanitizeDriverCode,
   saveAssists,
   saveCareer,
+  savePendingQualiGrid,
 } from './store/careerStore';
 import {
   evaluateCareerStateAchievements,
@@ -70,11 +76,17 @@ export default function App() {
   const [friendProfiles, setFriendProfiles] = useState<Record<string, PublicDriverProfile>>({});
   const [paddockTab, setPaddockTab] = useState<HubTab | undefined>(undefined);
   const [currentHubTab, setCurrentHubTab] = useState<HubTab>('quick_gp');
+  const [pendingQualiGrid, setPendingQualiGrid] = useState<PendingQualiGrid | null>(() =>
+    loadPendingQualiGrid()
+  );
   const [lastCareerPayout, setLastCareerPayout] = useState<{
     creditsEarned: number;
     pointsEarned: number;
     targetMet: boolean;
     fastestLapBonus: boolean;
+    beatRival: boolean;
+    rivalCode: string | null;
+    seasonCompleted: boolean;
   } | null>(null);
 
   const pendingSignupNameRef = useRef<string | undefined>(undefined);
@@ -163,13 +175,24 @@ export default function App() {
     async (
       nextCareer: CareerState,
       nextAssists: AssistSettings,
-      onlineStatus: 'idle' | 'in_paddock' | 'in_race' = 'in_paddock'
+      onlineStatus: 'idle' | 'in_paddock' | 'in_race' = 'in_paddock',
+      options?: {
+        newRaceRecord?: CareerRaceRecord;
+        leaderboardBest?: { circuitId: CircuitId; bestLapSec: number };
+      }
     ) => {
       const meta = accountMetaRef.current;
       if (!meta) return;
       setCloudSyncStatus('saving');
       try {
-        await syncCareerToCloud(meta.uid, meta.friendCode, nextCareer, nextAssists, onlineStatus);
+        await syncCareerToCloud(
+          meta.uid,
+          meta.friendCode,
+          nextCareer,
+          nextAssists,
+          onlineStatus,
+          options
+        );
         setCloudSyncStatus('synced');
       } catch (err) {
         console.error('Cloud career sync failed:', err);
@@ -259,7 +282,7 @@ export default function App() {
     };
   }, [accountMeta?.uid]);
 
-  // Fetch friend profiles ONLY while viewing Multiplayer or Driver Profile tabs (with 60s cache TTL)
+  // Fetch accepted friend profiles ONLY while viewing Multiplayer or Driver Profile tabs (3-min cache TTL)
   useEffect(() => {
     const myUid = accountMeta?.uid;
     if (!myUid) return;
@@ -267,6 +290,7 @@ export default function App() {
     if (currentHubTab !== 'multiplayer' && currentHubTab !== 'profile') return;
 
     const friendUids = friendships
+      .filter((f) => f.status === 'accepted')
       .map((f) => f.memberUids.find((u) => u !== myUid) ?? '')
       .filter(Boolean)
       .sort();
@@ -284,7 +308,7 @@ export default function App() {
       if (document.hidden) return;
       const now = Date.now();
       const cached = lastFriendFetchRef.current;
-      if (!force && cached.uidKey === uidKey && now - cached.fetchedAtMs < 60_000) {
+      if (!force && cached.uidKey === uidKey && now - cached.fetchedAtMs < 180_000) {
         return;
       }
       lastFriendFetchRef.current = { uidKey, fetchedAtMs: now };
@@ -295,7 +319,7 @@ export default function App() {
     void loadProfiles(lastFriendFetchRef.current.uidKey !== uidKey);
     const timer = window.setInterval(() => {
       void loadProfiles(true);
-    }, 90_000);
+    }, 180_000);
 
     return () => {
       active = false;
@@ -452,15 +476,39 @@ export default function App() {
 
   const handleRaceFinished = (snap: TelemetrySnapshot) => {
     if (!activeRace) return;
+    if (activeRace.mode === 'qualifying') {
+      const targetMode = activeRace.weekendTarget ?? 'quick_race';
+      const playerGrid = snap.qualifyingGrid?.find((g) => g.isPlayer);
+      const gridPos = playerGrid?.position ?? snap.position ?? 10;
+      const poleLapSec = snap.qualifyingGrid?.[0]?.lapTimeSec ?? null;
+      const nextGrid: PendingQualiGrid = {
+        mode: targetMode,
+        circuitId: activeRace.circuitId,
+        roundIndex: targetMode === 'career_race' ? careerRef.current.roundIndex : undefined,
+        season: targetMode === 'career_race' ? careerRef.current.season : undefined,
+        gridPosition: Math.max(1, Math.min(10, gridPos)),
+        bestLapSec: snap.bestLapTime,
+        poleLapSec,
+      };
+      setPendingQualiGrid(nextGrid);
+      savePendingQualiGrid(nextGrid);
+    }
+
     if (activeRace.mode === 'career_race') {
+      const prevCircuitBest = careerRef.current.bestLapsByCircuit[activeRace.circuitId];
       const res = applyRaceResultToCareer(
         careerRef.current,
         activeRace.circuitId,
         snap.standings,
         snap.bestLapTime,
         snap.weatherPhase,
-        snap.fastestLapDriverId
+        snap.fastestLapDriverId,
+        activeRace.gridStartPosition
       );
+      if (pendingQualiGrid?.mode === 'career_race') {
+        setPendingQualiGrid(null);
+        savePendingQualiGrid(null);
+      }
       let finalCareer = res.updated;
       const postUnlocked = evaluatePostRaceAchievements(
         snap,
@@ -483,17 +531,38 @@ export default function App() {
         pointsEarned: res.pointsEarned,
         targetMet: res.targetMet,
         fastestLapBonus: res.fastestLapBonus,
+        beatRival: res.beatRival,
+        rivalCode: res.rivalCode,
+        seasonCompleted: res.seasonCompleted,
       });
       if (accountMetaRef.current) {
         if (careerDebounceRef.current !== null) {
           window.clearTimeout(careerDebounceRef.current);
           careerDebounceRef.current = null;
         }
-        void persistCloudSnapshot(finalCareer, assistsRef.current, 'in_paddock');
+        const nextCircuitBest = finalCareer.bestLapsByCircuit[activeRace.circuitId];
+        const pbImproved =
+          typeof nextCircuitBest === 'number' &&
+          (prevCircuitBest === undefined || nextCircuitBest < prevCircuitBest);
+        void persistCloudSnapshot(finalCareer, assistsRef.current, 'in_paddock', {
+          newRaceRecord: finalCareer.raceHistory[0],
+          leaderboardBest: pbImproved
+            ? { circuitId: activeRace.circuitId, bestLapSec: nextCircuitBest }
+            : undefined,
+        });
       }
     } else {
+      if (
+        activeRace.mode === 'quick_race' &&
+        pendingQualiGrid?.mode === 'quick_race' &&
+        pendingQualiGrid.circuitId === activeRace.circuitId
+      ) {
+        setPendingQualiGrid(null);
+        savePendingQualiGrid(null);
+      }
       let updated = careerRef.current;
       let changed = false;
+      let leaderboardBest: { circuitId: CircuitId; bestLapSec: number } | undefined;
       if (snap.bestLapTime !== null && activeRace.mode !== 'test_drive') {
         const prev = updated.bestLapsByCircuit[activeRace.circuitId];
         if (prev === undefined || snap.bestLapTime < prev) {
@@ -505,6 +574,7 @@ export default function App() {
             },
           };
           changed = true;
+          leaderboardBest = { circuitId: activeRace.circuitId, bestLapSec: snap.bestLapTime };
         }
       }
       const postUnlocked = evaluatePostRaceAchievements(
@@ -526,7 +596,9 @@ export default function App() {
         setCareer(updated);
         saveCareer(updated);
         if (accountMetaRef.current) {
-          void persistCloudSnapshot(updated, assistsRef.current, 'in_paddock');
+          void persistCloudSnapshot(updated, assistsRef.current, 'in_paddock', {
+            leaderboardBest,
+          });
         }
       }
     }
@@ -682,6 +754,26 @@ export default function App() {
     );
   }
 
+  const handleLaunchConfiguredRace = (cfg: RaceLaunchConfig) => {
+    const adminCfg = careerRef.current.teamAdminConfig;
+    const shouldApplyAdmin =
+      cfg.mode === 'test_drive' ||
+      (cfg.mode !== 'multiplayer_race' && Boolean(adminCfg?.useCustomCarInRaces));
+    const withRival: RaceLaunchConfig =
+      cfg.mode === 'career_race' && !cfg.rivalDriverCode
+        ? { ...cfg, rivalDriverCode: careerRef.current.rival?.driverCode ?? null }
+        : cfg;
+    const finalCfg: RaceLaunchConfig = shouldApplyAdmin
+      ? { ...withRival, teamAdminConfig: withRival.teamAdminConfig ?? adminCfg }
+      : withRival;
+    setLastCareerPayout(null);
+    setRaceSessionKey((k) => k + 1);
+    setActiveRace(finalCfg);
+    if (accountMetaRef.current) {
+      void updateDriverPresence(accountMetaRef.current.uid, 'in_race', true);
+    }
+  };
+
   if (activeRace) {
     const upgrades = getUpgradeMultipliers(career, activeRace.mode === 'career_race');
     return (
@@ -695,6 +787,24 @@ export default function App() {
         onUnlockAchievements={handleUnlockAchievements}
         onUpdateAssists={handleUpdateAssists}
         onRaceFinished={handleRaceFinished}
+        onProceedFromQualifying={(gridPosition) => {
+          const targetMode = activeRace.weekendTarget ?? 'quick_race';
+          const gpLaps = activeRace.weekendLaps ?? CIRCUITS[activeRace.circuitId].defaultLaps;
+          handleLaunchConfiguredRace({
+            mode: targetMode,
+            circuitId: activeRace.circuitId,
+            teamId: targetMode === 'career_race' ? careerRef.current.teamId : activeRace.teamId,
+            laps: gpLaps,
+            weatherPreset: activeRace.weatherPreset,
+            startingCompound: activeRace.startingCompound,
+            gridStartPosition: Math.max(1, Math.min(10, gridPosition)),
+            driverName: activeRace.driverName,
+            driverCode: activeRace.driverCode,
+            driverNumber: activeRace.driverNumber,
+            rivalDriverCode:
+              targetMode === 'career_race' ? careerRef.current.rival?.driverCode ?? null : null,
+          });
+        }}
         onRestartRace={() => setRaceSessionKey((k) => k + 1)}
         onExitToPaddock={handleExitRace}
         onReturnToMultiplayerRoom={handleReturnToMultiplayerRoom}
@@ -711,6 +821,7 @@ export default function App() {
         isGuest={!firebaseUser && isGuestMode}
         cloudSyncStatus={cloudSyncStatus}
         initialTab={paddockTab}
+        pendingQualiGrid={pendingQualiGrid}
         pendingInvites={pendingInvites}
         friendships={friendships}
         friendProfiles={friendProfiles}
@@ -732,33 +843,26 @@ export default function App() {
           }
           void persistCloudSnapshot(career, assists, 'in_paddock');
         }}
-        onLaunchRace={(cfg) => {
-          const adminCfg = careerRef.current.teamAdminConfig;
-          const shouldApplyAdmin =
-            cfg.mode === 'test_drive' ||
-            (cfg.mode !== 'multiplayer_race' && Boolean(adminCfg?.useCustomCarInRaces));
-          const finalCfg: RaceLaunchConfig = shouldApplyAdmin
-            ? { ...cfg, teamAdminConfig: cfg.teamAdminConfig ?? adminCfg }
-            : cfg;
-          setLastCareerPayout(null);
-          setRaceSessionKey((k) => k + 1);
-          setActiveRace(finalCfg);
-          if (accountMetaRef.current) {
-            void updateDriverPresence(accountMetaRef.current.uid, 'in_race', true);
-          }
-        }}
+        onLaunchRace={handleLaunchConfiguredRace}
       />
 
       {lastCareerPayout && (
         <div className="fixed bottom-6 right-6 z-40 bg-[#131720] border border-emerald-500/40 rounded-lg px-4 py-3 shadow-xl flex items-center gap-4 text-xs">
           <div>
             <div className="font-display font-bold text-white">
-              Championship Payout · +{lastCareerPayout.pointsEarned} PTS{lastCareerPayout.fastestLapBonus ? ' (incl. +1 FL)' : ''} · +{lastCareerPayout.creditsEarned.toLocaleString()} CR
+              {lastCareerPayout.seasonCompleted ? 'Season Finale · ' : 'Championship Payout · '}
+              +{lastCareerPayout.pointsEarned} PTS
+              {lastCareerPayout.fastestLapBonus ? ' (incl. +1 FL)' : ''} · +
+              {lastCareerPayout.creditsEarned.toLocaleString()} CR
             </div>
             <div className="text-slate-400">
-              {lastCareerPayout.targetMet
-                ? 'Contract target met (+1,200 CR bonus)'
-                : 'Race completed · Championship standings updated'}
+              {lastCareerPayout.targetMet ? 'Contract target met' : 'Championship standings updated'}
+              {lastCareerPayout.rivalCode
+                ? lastCareerPayout.beatRival
+                  ? ` · Beat rival ${lastCareerPayout.rivalCode} (+450 CR)`
+                  : ` · Behind rival ${lastCareerPayout.rivalCode}`
+                : ''}
+              {lastCareerPayout.seasonCompleted ? ' · New Season & Contracts Ready' : ''}
             </div>
           </div>
           <button

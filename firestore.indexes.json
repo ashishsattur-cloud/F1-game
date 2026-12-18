@@ -1,0 +1,55 @@
+{
+  "indexes": [
+    {
+      "collectionGroup": "friendships",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "memberUids", "arrayConfig": "CONTAINS" },
+        { "fieldPath": "updatedAt", "order": "DESCENDING" }
+      ]
+    },
+    {
+      "collectionGroup": "invites",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "toUid", "order": "ASCENDING" },
+        { "fieldPath": "status", "order": "ASCENDING" },
+        { "fieldPath": "createdAt", "order": "DESCENDING" }
+      ]
+    },
+    {
+      "collectionGroup": "raceHistory",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "recordedAtMs", "order": "DESCENDING" },
+        { "fieldPath": "__name__", "order": "DESCENDING" }
+      ]
+    },
+    {
+      "collectionGroup": "raceHistory",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "season", "order": "DESCENDING" },
+        { "fieldPath": "recordedAtMs", "order": "DESCENDING" }
+      ]
+    },
+    {
+      "collectionGroup": "circuitLeaderboards",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "circuitId", "order": "ASCENDING" },
+        { "fieldPath": "bestLapSec", "order": "ASCENDING" },
+        { "fieldPath": "__name__", "order": "ASCENDING" }
+      ]
+    },
+    {
+      "collectionGroup": "multiplayerResults",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "participantUids", "arrayConfig": "CONTAINS" },
+        { "fieldPath": "finishedAtMs", "order": "DESCENDING" }
+      ]
+    }
+  ],
+  "fieldOverrides": []
+}
