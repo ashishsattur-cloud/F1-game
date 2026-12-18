@@ -129,6 +129,12 @@ export default function MultiplayerLobbyPanel({
   const [inviteFeedback, setInviteFeedback] = useState<{ ok: boolean; text: string } | null>(null);
   const [friendBusyPairId, setFriendBusyPairId] = useState<string | null>(null);
   const [voice, setVoice] = useState<VoiceMeshSnapshot>(() => voiceMesh.getSnapshot());
+  const [presenceNowMs, setPresenceNowMs] = useState<number>(() => Date.now());
+
+  useEffect(() => {
+    const timer = window.setInterval(() => setPresenceNowMs(Date.now()), 15_000);
+    return () => window.clearInterval(timer);
+  }, []);
 
   useEffect(() => {
     return voiceMesh.subscribe(setVoice);
@@ -231,12 +237,12 @@ export default function MultiplayerLobbyPanel({
           driverNumber: live?.driverNumber ?? snap?.driverNumber ?? 27,
           friendCode: live?.friendCode ?? snap?.friendCode ?? '',
           teamId: live?.teamId ?? snap?.teamId ?? 'emerald_aston',
-          onlineStatus: getEffectiveOnlineStatus(live),
+          onlineStatus: getEffectiveOnlineStatus(live, presenceNowMs),
         };
       })
       .filter((item) => Boolean(item.uid))
       .sort((a, b) => a.driverName.localeCompare(b.driverName));
-  }, [friendships, friendProfiles, accountMeta.uid]);
+  }, [friendships, friendProfiles, accountMeta.uid, presenceNowMs]);
 
   const incomingFriendRequests = useMemo(() => {
     return friendships

@@ -151,7 +151,11 @@ export default function App() {
         saveCareer(hydrated.career);
         saveAssists(hydrated.assists);
         setCloudSyncStatus('synced');
-        void updateDriverPresence(hydrated.accountMeta.uid, 'in_paddock', true);
+        void updateDriverPresence(
+          hydrated.accountMeta.uid,
+          document.hidden ? 'idle' : 'in_paddock',
+          true
+        );
       } catch (err) {
         if (!active) return;
         setHydrationError(
@@ -188,12 +192,13 @@ export default function App() {
       if (!meta) return;
       setCloudSyncStatus('saving');
       try {
+        const effectiveStatus = document.hidden ? 'idle' : onlineStatus;
         await syncCareerToCloud(
           meta.uid,
           meta.friendCode,
           nextCareer,
           nextAssists,
-          onlineStatus,
+          effectiveStatus,
           options
         );
         setCloudSyncStatus('synced');
@@ -246,46 +251,84 @@ export default function App() {
     return subscribeToFriendships(accountMeta.uid, setFriendships);
   }, [accountMeta?.uid]);
 
-  // Accurate Online / Offline Presence: mark idle on tab hide/close & refresh periodically while active
+  // Accurate Online / Offline Presence: mark idle on tab hide, close, or paddock AFK; heartbeat every 60s while active
   useEffect(() => {
     const uid = accountMeta?.uid;
     if (!uid || deletingAccount) return;
 
+    const AFK_IDLE_MS = 3 * 60 * 1000;
+    let lastActivityMs = Date.now();
+    let lastSentStatus: 'idle' | 'in_paddock' | 'in_race' | null = null;
+
     const getActiveStatus = (): 'in_race' | 'in_paddock' =>
       activeRaceRef.current ? 'in_race' : 'in_paddock';
 
+    const computeDesiredStatus = (): 'idle' | 'in_paddock' | 'in_race' => {
+      if (document.hidden) return 'idle';
+      if (activeRaceRef.current) return 'in_race';
+      if (Date.now() - lastActivityMs >= AFK_IDLE_MS) return 'idle';
+      return 'in_paddock';
+    };
+
+    const sendStatus = (status: 'idle' | 'in_paddock' | 'in_race', force = false) => {
+      if (!force && lastSentStatus === status) return;
+      lastSentStatus = status;
+      void updateDriverPresence(uid, status, true);
+    };
+
+    const handleUserActivity = () => {
+      const now = Date.now();
+      const wasIdle = !document.hidden && !activeRaceRef.current && now - lastActivityMs >= AFK_IDLE_MS;
+      lastActivityMs = now;
+      if (!document.hidden && (wasIdle || lastSentStatus === 'idle')) {
+        sendStatus(getActiveStatus());
+      }
+    };
+
     const handleVisibilityChange = () => {
       if (document.hidden) {
-        void updateDriverPresence(uid, 'idle', true);
+        sendStatus('idle', true);
       } else {
-        void updateDriverPresence(uid, getActiveStatus(), true);
+        lastActivityMs = Date.now();
+        sendStatus(getActiveStatus(), true);
       }
     };
 
     const handlePageHide = () => {
-      void updateDriverPresence(uid, 'idle', true);
+      sendStatus('idle', true);
     };
 
     document.addEventListener('visibilitychange', handleVisibilityChange);
     window.addEventListener('pagehide', handlePageHide);
     window.addEventListener('beforeunload', handlePageHide);
+    window.addEventListener('pointerdown', handleUserActivity, { passive: true });
+    window.addEventListener('keydown', handleUserActivity, { passive: true });
+    window.addEventListener('touchstart', handleUserActivity, { passive: true });
+    window.addEventListener('wheel', handleUserActivity, { passive: true });
 
-    // Gentle 3-minute heartbeat ONLY while tab is visible so updatedAt stays within 5-min freshness window
+    // Gentle 60-second heartbeat ONLY while tab is visible and driver is actively playing
     const heartbeat = window.setInterval(() => {
-      if (!document.hidden) {
-        void updateDriverPresence(uid, getActiveStatus(), true);
+      const desired = computeDesiredStatus();
+      if (desired === 'idle') {
+        sendStatus('idle', false);
+      } else {
+        sendStatus(desired, true);
       }
-    }, 180_000);
+    }, 60_000);
 
     return () => {
       document.removeEventListener('visibilitychange', handleVisibilityChange);
       window.removeEventListener('pagehide', handlePageHide);
       window.removeEventListener('beforeunload', handlePageHide);
+      window.removeEventListener('pointerdown', handleUserActivity);
+      window.removeEventListener('keydown', handleUserActivity);
+      window.removeEventListener('touchstart', handleUserActivity);
+      window.removeEventListener('wheel', handleUserActivity);
       window.clearInterval(heartbeat);
     };
   }, [accountMeta?.uid, deletingAccount]);
 
-  // Fetch accepted friend profiles ONLY while viewing Multiplayer or Driver Profile tabs (3-min cache TTL)
+  // Fetch accepted friend profiles ONLY while viewing Multiplayer or Driver Profile tabs (60s cache TTL)
   useEffect(() => {
     const myUid = accountMeta?.uid;
     if (!myUid) return;
@@ -311,7 +354,7 @@ export default function App() {
       if (document.hidden) return;
       const now = Date.now();
       const cached = lastFriendFetchRef.current;
-      if (!force && cached.uidKey === uidKey && now - cached.fetchedAtMs < 180_000) {
+      if (!force && cached.uidKey === uidKey && now - cached.fetchedAtMs < 60_000) {
         return;
       }
       lastFriendFetchRef.current = { uidKey, fetchedAtMs: now };
@@ -319,14 +362,22 @@ export default function App() {
       if (active) setFriendProfiles(map);
     };
 
+    const handleVisibilityRefresh = () => {
+      if (!document.hidden && Date.now() - lastFriendFetchRef.current.fetchedAtMs > 20_000) {
+        void loadProfiles(true);
+      }
+    };
+
     void loadProfiles(lastFriendFetchRef.current.uidKey !== uidKey);
     const timer = window.setInterval(() => {
       void loadProfiles(true);
-    }, 180_000);
+    }, 60_000);
+    document.addEventListener('visibilitychange', handleVisibilityRefresh);
 
     return () => {
       active = false;
       window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', handleVisibilityRefresh);
     };
   }, [accountMeta?.uid, friendships, currentHubTab, activeRace]);
 

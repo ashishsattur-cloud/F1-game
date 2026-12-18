@@ -217,6 +217,14 @@ export default function PaddockHub({
     });
   }, []);
 
+  const [presenceNowMs, setPresenceNowMs] = useState<number>(() => Date.now());
+  useEffect(() => {
+    if (activeTab !== 'multiplayer' && activeTab !== 'profile') return;
+    setPresenceNowMs(Date.now());
+    const timer = window.setInterval(() => setPresenceNowMs(Date.now()), 15_000);
+    return () => window.clearInterval(timer);
+  }, [activeTab]);
+
   // Friend ID Copy, Lookup & Mutual Friends List
   const [copiedFriendCode, setCopiedFriendCode] = useState(false);
   const [friendSearchInput, setFriendSearchInput] = useState('');
@@ -284,13 +292,13 @@ export default function PaddockHub({
                 driverNumber: live?.driverNumber ?? snap?.driverNumber ?? 27,
                 friendCode: live?.friendCode ?? snap?.friendCode ?? '',
                 teamId: live?.teamId ?? snap?.teamId ?? 'emerald_aston',
-                onlineStatus: getEffectiveOnlineStatus(live),
+                onlineStatus: getEffectiveOnlineStatus(live, presenceNowMs),
               };
             })
             .filter((item) => Boolean(item.uid))
             .sort((a, b) => a.driverName.localeCompare(b.driverName))
         : [],
-    [friendships, friendProfiles, myUid]
+    [friendships, friendProfiles, myUid, presenceNowMs]
   );
 
   // Quick GP state

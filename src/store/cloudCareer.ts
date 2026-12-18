@@ -87,16 +87,21 @@ function clampString(val: string, maxLen: number, fallback: string): string {
   return trimmed.slice(0, maxLen);
 }
 
-export const PROFILE_STALENESS_MS = 5 * 60 * 1000;
+export const PROFILE_STALENESS_MS = 105_000;
 
 export function getEffectiveOnlineStatus(
-  profile?: PublicDriverProfile | null
+  profile?: PublicDriverProfile | null,
+  nowMs: number = Date.now()
 ): 'idle' | 'in_paddock' | 'in_race' {
   if (!profile || profile.onlineStatus === 'idle') return 'idle';
   if (
-    typeof profile.updatedAtMs === 'number' &&
-    Date.now() - profile.updatedAtMs > PROFILE_STALENESS_MS
+    typeof profile.updatedAtMs !== 'number' ||
+    !Number.isFinite(profile.updatedAtMs)
   ) {
+    return 'idle';
+  }
+  const ageMs = nowMs - profile.updatedAtMs;
+  if (ageMs > PROFILE_STALENESS_MS || ageMs < -5 * 60 * 1000) {
     return 'idle';
   }
   return profile.onlineStatus;
@@ -500,7 +505,7 @@ export async function updateDriverPresence(
     !force &&
     prev &&
     prev.status === onlineStatus &&
-    (onlineStatus === 'idle' || now - prev.atMs < 120_000)
+    (onlineStatus === 'idle' || now - prev.atMs < 50_000)
   ) {
     return;
   }
