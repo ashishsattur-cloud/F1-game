@@ -22,6 +22,15 @@ export interface PolledInputState {
   usingGamepadSteer: boolean;
 }
 
+export interface TouchInputState {
+  steer: number; // -1..1
+  throttle: number; // 0..1
+  brake: number; // 0..1
+  ersHold: boolean;
+  /** True when steering comes from an analog joystick rather than digital L/R pads. */
+  analogSteer?: boolean;
+}
+
 export interface DetectedGamepadInfo {
   index: number;
   id: string;
@@ -76,12 +85,25 @@ export class InputManager {
   private smoothKeySteer = 0;
   private smoothKeyThrottle = 0;
   private smoothKeyBrake = 0;
+  private smoothTouchSteer = 0;
+  private smoothTouchThrottle = 0;
+  private smoothTouchBrake = 0;
+  private touchState: TouchInputState = {
+    steer: 0,
+    throttle: 0,
+    brake: 0,
+    ersHold: false,
+    analogSteer: false,
+  };
+  private touchDrsLatched = false;
+  private touchPitLatched = false;
   private lastRumbleMs = 0;
   private active = false;
 
   constructor() {
     this.onKeyDown = this.onKeyDown.bind(this);
     this.onKeyUp = this.onKeyUp.bind(this);
+    this.onWindowBlur = this.onWindowBlur.bind(this);
   }
 
   public attach() {
@@ -89,6 +111,7 @@ export class InputManager {
     this.active = true;
     window.addEventListener('keydown', this.onKeyDown);
     window.addEventListener('keyup', this.onKeyUp);
+    window.addEventListener('blur', this.onWindowBlur);
     window.addEventListener('gamepadconnected', this.onGamepadEvent);
     window.addEventListener('gamepaddisconnected', this.onGamepadEvent);
   }
@@ -98,10 +121,44 @@ export class InputManager {
     this.active = false;
     window.removeEventListener('keydown', this.onKeyDown);
     window.removeEventListener('keyup', this.onKeyUp);
+    window.removeEventListener('blur', this.onWindowBlur);
     window.removeEventListener('gamepadconnected', this.onGamepadEvent);
     window.removeEventListener('gamepaddisconnected', this.onGamepadEvent);
     this.keys.clear();
     this.prevKeys.clear();
+    this.clearTouchInput();
+  }
+
+  private onWindowBlur() {
+    this.keys.clear();
+    this.clearTouchInput();
+  }
+
+  public setTouchInput(partial: Partial<TouchInputState>) {
+    this.touchState = { ...this.touchState, ...partial };
+  }
+
+  public triggerTouchDrs() {
+    this.touchDrsLatched = true;
+  }
+
+  public triggerTouchPit() {
+    this.touchPitLatched = true;
+  }
+
+  public clearTouchInput() {
+    this.touchState = {
+      steer: 0,
+      throttle: 0,
+      brake: 0,
+      ersHold: false,
+      analogSteer: false,
+    };
+    this.smoothTouchSteer = 0;
+    this.smoothTouchThrottle = 0;
+    this.smoothTouchBrake = 0;
+    this.touchDrsLatched = false;
+    this.touchPitLatched = false;
   }
 
   private onGamepadEvent = () => {
@@ -208,6 +265,55 @@ export class InputManager {
     let usingGamepadSteer = false;
     const map = assists.gamepadMapping;
     const pad = selectActiveGamepad(map);
+
+    // Merge mobile multi-touch input when active (smooth turn-in for digital pads, crisp direct response for joystick)
+    if (!pad) {
+      const ts = this.touchState;
+      if (ts.analogSteer) {
+        this.smoothTouchSteer = THREE.MathUtils.damp(this.smoothTouchSteer, ts.steer, 24, dt);
+      } else {
+        const tRate =
+          Math.abs(ts.steer) < 0.02
+            ? 18.0
+            : Math.sign(ts.steer) !== Math.sign(this.smoothTouchSteer) &&
+                Math.abs(this.smoothTouchSteer) > 0.06
+              ? 18.0
+              : THREE.MathUtils.lerp(11.0, 7.2, speed01);
+        this.smoothTouchSteer = THREE.MathUtils.damp(this.smoothTouchSteer, ts.steer, tRate, dt);
+      }
+      this.smoothTouchThrottle = THREE.MathUtils.damp(
+        this.smoothTouchThrottle,
+        ts.throttle,
+        ts.throttle > this.smoothTouchThrottle ? 18 : 26,
+        dt
+      );
+      this.smoothTouchBrake = THREE.MathUtils.damp(
+        this.smoothTouchBrake,
+        ts.brake,
+        ts.brake > this.smoothTouchBrake ? 22 : 28,
+        dt
+      );
+
+      if (Math.abs(this.smoothTouchSteer) > Math.abs(steer)) {
+        steer = this.smoothTouchSteer;
+        if (ts.analogSteer) usingGamepadSteer = true;
+      }
+      if (this.smoothTouchThrottle > throttle) throttle = this.smoothTouchThrottle;
+      if (this.smoothTouchBrake > brake) brake = this.smoothTouchBrake;
+      if (ts.ersHold) ersHold = true;
+      if (this.touchDrsLatched) {
+        drsToggle = true;
+        this.touchDrsLatched = false;
+      }
+      if (this.touchPitLatched) {
+        pitToggle = true;
+        this.touchPitLatched = false;
+      }
+    } else {
+      // Controller connected: drop any stale latched touch taps
+      this.touchDrsLatched = false;
+      this.touchPitLatched = false;
+    }
 
     if (pad) {
       gamepadConnected = true;

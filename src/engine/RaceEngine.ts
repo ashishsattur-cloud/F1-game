@@ -45,7 +45,7 @@ import {
   stepVehiclePhysics,
   UpgradeMultipliers,
 } from './physics';
-import { InputManager } from './input';
+import { InputManager, type TouchInputState } from './input';
 import { ProceduralF1Audio } from './audio';
 import { voiceMesh } from '../store/voiceMesh';
 
@@ -213,6 +213,7 @@ export class RaceEngine {
   private racers: RacerAgent[] = [];
   private playerAgent!: RacerAgent;
   private inputManager = new InputManager();
+  private forceTouchAutoGear = false;
   private audio = new ProceduralF1Audio();
 
   private cameraMode: CameraMode = 'chase';
@@ -1714,6 +1715,29 @@ export class RaceEngine {
 
   public setPaused(paused: boolean) {
     this.paused = paused;
+    if (paused) {
+      this.inputManager.clearTouchInput();
+    }
+  }
+
+  public setTouchInput(partial: Partial<TouchInputState>) {
+    this.inputManager.setTouchInput(partial);
+  }
+
+  public triggerTouchDrs() {
+    this.inputManager.triggerTouchDrs();
+  }
+
+  public triggerTouchPit() {
+    this.inputManager.triggerTouchPit();
+  }
+
+  public clearTouchInput() {
+    this.inputManager.clearTouchInput();
+  }
+
+  public setTouchAutoGear(enabled: boolean) {
+    this.forceTouchAutoGear = enabled;
   }
 
   public updateAssists(next: AssistSettings) {
@@ -4883,7 +4907,9 @@ export class RaceEngine {
               agent.team,
               upgrades,
               agent.isPlayer && !isPostFinishCoolDown
-                ? this.assists
+                ? this.forceTouchAutoGear
+                  ? { ...this.assists, autoGearbox: true }
+                  : this.assists
                 : {
                     ...this.assists,
                     abs: true,

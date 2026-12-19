@@ -51,6 +51,13 @@ import { sampleSmoothCircuit2D } from '../engine/trackSpline';
 import { multiplayerClient } from '../store/multiplayerClient';
 import { voiceMesh, type VoiceMeshSnapshot } from '../store/voiceMesh';
 import { useFullscreen } from '../utils/fullscreen';
+import {
+  getSavedMobileSteerMode,
+  saveMobileSteerMode,
+  useDeviceMode,
+  type MobileSteerMode,
+} from '../utils/deviceMode';
+import MobileRaceOverlay from './MobileRaceOverlay';
 import PostRaceAnalytics from './PostRaceAnalytics';
 import { AchievementMedallionSvg } from './TrophyCabinetPanel';
 
@@ -132,7 +139,13 @@ export default function RaceHUD({
   const [showDnfClassification, setShowDnfClassification] = useState(false);
   const [showPodiumStandings, setShowPodiumStandings] = useState(false);
   const [showPostRaceAnalytics, setShowPostRaceAnalytics] = useState(false);
-  const [showLeaderboard, setShowLeaderboard] = useState(() => config.mode !== 'test_drive');
+  const deviceMode = useDeviceMode();
+  const [mobileSteerMode, setMobileSteerMode] = useState<MobileSteerMode>(() =>
+    getSavedMobileSteerMode()
+  );
+  const [showLeaderboard, setShowLeaderboard] = useState(
+    () => config.mode !== 'test_drive' && !deviceMode.isTouchDevice
+  );
   const [towerGapMode, setTowerGapMode] = useState<'interval' | 'leader'>('interval');
   const [lightsOutBanner, setLightsOutBanner] = useState(false);
   const [coolDownCamMode, setCoolDownCamMode] = useState<CoolDownShotMode>('auto');
@@ -414,6 +427,20 @@ export default function RaceHUD({
     engineRef.current?.setPitStrategy(telemetry.nextPitCompound, !telemetry.repairInPit);
   };
 
+  const hasTelemetry = telemetry !== null;
+  useEffect(() => {
+    engineRef.current?.setTouchAutoGear(deviceMode.touchControlsActive);
+    if (!deviceMode.touchControlsActive) {
+      engineRef.current?.clearTouchInput();
+    }
+  }, [deviceMode.touchControlsActive, hasTelemetry]);
+
+  const handleSetMobileSteerMode = (mode: MobileSteerMode) => {
+    setMobileSteerMode(mode);
+    saveMobileSteerMode(mode);
+    engineRef.current?.clearTouchInput();
+  };
+
   const pitHudStage = telemetry?.pitStopHud?.stage ?? 'none';
   useEffect(() => {
     if (pitHudStage !== 'box' && pitHudStage !== 'ready_release') return;
@@ -465,8 +492,8 @@ export default function RaceHUD({
       {/* Isolated WebGL Viewport Container */}
       <div ref={mountRef} className="w-full h-full" />
 
-      {/* Top-Left: Compact Position/Lap/Sectors, Weather, Mandatory Pit & Left-Side F1 Broadcast Timing Tower */}
-      {telemetry && telemetry.podiumCeremonyMode === 'none' && !replayActive && (
+      {/* Top-Left (Desktop Only): Compact Position/Lap/Sectors, Weather, Mandatory Pit & Left-Side F1 Broadcast Timing Tower */}
+      {!deviceMode.isTouchDevice && telemetry && telemetry.podiumCeremonyMode === 'none' && !replayActive && (
         <div className="pointer-events-none absolute top-3 left-3 z-10 flex flex-col gap-1.5">
           <div className="bg-[#0B0D11]/92 border border-white/12 rounded-md px-3.5 py-2 flex items-center gap-4">
             <div>
@@ -879,7 +906,11 @@ export default function RaceHUD({
 
       {/* Top-Center: FIA Stewards Banner, Lights-Out Gantry, In-Pit Tire Picker, DRS, Pit Limiter & Warnings */}
       {telemetry && !replayActive && (
-        <div className="pointer-events-none absolute top-4 left-1/2 -translate-x-1/2 z-10 flex flex-col items-center gap-2">
+        <div
+          className={`pointer-events-none absolute left-1/2 -translate-x-1/2 z-10 flex flex-col items-center gap-2 ${
+            deviceMode.isTouchDevice ? 'top-13' : 'top-4'
+          }`}
+        >
           {telemetry.stewardBanner && (
             <div
               className={`rounded-lg px-4 py-2 border shadow-2xl flex items-center gap-3 min-w-[300px] max-w-md ${
@@ -1214,8 +1245,39 @@ export default function RaceHUD({
           );
         })()}
 
-      {/* Top-Right: Camera Mode Switcher, Replay, Pit Toggle, Mute & Pause */}
-      {telemetry?.podiumCeremonyMode === 'none' && !replayActive && (
+      {/* Isolated Mobile Landscape HUD & Multi-Touch Driving Controls */}
+      {deviceMode.isTouchDevice && (
+        <MobileRaceOverlay
+          engineRef={engineRef}
+          telemetry={telemetry}
+          isPortrait={deviceMode.isPortrait}
+          touchControlsActive={deviceMode.touchControlsActive}
+          steerMode={mobileSteerMode}
+          isTestDrive={isTestDrive}
+          isFullscreen={isFullscreen}
+          fullscreenSupported={fullscreenSupported}
+          showLeaderboard={showLeaderboard}
+          paused={paused}
+          inActivePlay={
+            !replayActive &&
+            !finishSummary &&
+            !dnfSummary &&
+            !showPostRaceAnalytics &&
+            (!telemetry ||
+              (telemetry.podiumCeremonyMode === 'none' &&
+                telemetry.racePhase !== 'finished' &&
+                telemetry.racePhase !== 'dnf'))
+          }
+          onToggleFullscreen={toggleFullscreen}
+          onToggleLeaderboard={() => setShowLeaderboard((v) => !v)}
+          onTogglePitPanel={() => setShowPitPanel((v) => !v)}
+          onTogglePause={togglePause}
+          onCycleCamera={handleSelectCamera}
+        />
+      )}
+
+      {/* Top-Right (Desktop Only): Camera Mode Switcher, Replay, Pit Toggle, Mute & Pause */}
+      {!deviceMode.isTouchDevice && telemetry?.podiumCeremonyMode === 'none' && !replayActive && (
         <div className="absolute top-4 right-4 z-10 flex items-center gap-2">
           <div className="bg-[#0B0D11]/88 border border-white/12 rounded-lg p-1 flex items-center gap-1">
             <Camera className="w-3.5 h-3.5 text-slate-400 mx-1.5" />
@@ -1523,8 +1585,9 @@ export default function RaceHUD({
         </div>
       )}
 
-      {/* Bottom-Left: Minimap + Live 5-Zone Damage Schematic + Tires */}
-      {telemetry &&
+      {/* Bottom-Left (Desktop Only): Minimap + Live 5-Zone Damage Schematic + Tires */}
+      {!deviceMode.isTouchDevice &&
+        telemetry &&
         telemetry.podiumCeremonyMode === 'none' &&
         telemetry.racePhase !== 'dnf' &&
         !replayActive && (
@@ -1756,8 +1819,9 @@ export default function RaceHUD({
         </div>
       )}
 
-      {/* Bottom-Right: RPM LED Shift Bar, Gear, Speedometer, ERS & Input Bars */}
-      {telemetry &&
+      {/* Bottom-Right (Desktop Only): RPM LED Shift Bar, Gear, Speedometer, ERS & Input Bars */}
+      {!deviceMode.isTouchDevice &&
+        telemetry &&
         telemetry.podiumCeremonyMode === 'none' &&
         telemetry.racePhase !== 'dnf' &&
         !replayActive && (
@@ -2039,6 +2103,30 @@ export default function RaceHUD({
                 ))}
               </div>
             </div>
+
+            {deviceMode.isTouchDevice && (
+              <div className="space-y-1.5">
+                <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+                  Touch Steering Style
+                </div>
+                <div className="grid grid-cols-2 gap-2 text-xs">
+                  {(['buttons', 'joystick'] as const).map((mode) => (
+                    <button
+                      key={mode}
+                      type="button"
+                      onClick={() => handleSetMobileSteerMode(mode)}
+                      className={`py-2 px-3 rounded border capitalize cursor-pointer font-semibold ${
+                        mobileSteerMode === mode
+                          ? 'bg-[#1B202C] border-[#E10600] text-white'
+                          : 'bg-[#0B0D11] border-white/10 text-slate-400 hover:text-white'
+                      }`}
+                    >
+                      {mode === 'buttons' ? 'Left / Right Buttons' : 'Thumb Joystick'}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
 
             {!isMultiplayer && replayStatus && replayStatus.durationSec >= 0.5 && (
               <button

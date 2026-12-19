@@ -23,7 +23,16 @@
     background-color: #0B0D11;
     font-family: var(--font-sans);
     color: #f1f5f9;
+    overscroll-behavior: none;
+    -webkit-tap-highlight-color: transparent;
   }
+}
+
+.mobile-touch-surface {
+  touch-action: none;
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-touch-callout: none;
 }
 
 .tabular-nums {
