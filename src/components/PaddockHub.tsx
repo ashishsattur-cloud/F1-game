@@ -4,6 +4,7 @@ import {
   Check,
   Cloud,
   Copy,
+  Eye,
   Flag,
   Gamepad2,
   Gauge,
@@ -83,6 +84,7 @@ import GarageViewport from './GarageViewport';
 import MultiplayerLobbyPanel from './MultiplayerLobbyPanel';
 import TrophyCabinetPanel from './TrophyCabinetPanel';
 import { useFullscreen } from '../utils/fullscreen';
+import { useDeviceMode } from '../utils/deviceMode';
 
 export type HubTab =
   | 'quick_gp'
@@ -189,6 +191,8 @@ export default function PaddockHub({
   const [deletingAccount, setDeletingAccount] = useState(false);
   const [deleteAccountError, setDeleteAccountError] = useState<string | null>(null);
   const [inspectCarOnly, setInspectCarOnly] = useState(false);
+  const deviceMode = useDeviceMode();
+  const isMobileHome = deviceMode.isTouchDevice;
   const [mpRoom, setMpRoom] = useState<MultiplayerRoomState | null>(() => multiplayerClient.getRoom());
   const { isFullscreen, supported: fullscreenSupported, toggleFullscreen } = useFullscreen(false);
   const [mpPreview, setMpPreview] = useState<{ teamId: string; compound: TireCompound }>({
@@ -722,120 +726,201 @@ export default function PaddockHub({
         <div className="pointer-events-none absolute inset-x-0 bottom-0 h-2/3 bg-gradient-to-t from-[#0B0D11] via-[#0B0D11]/70 to-transparent z-[1]" />
       )}
 
-      {/* Top Navigation Bar (Strict 3-Zone Contract · 4 concise links) */}
-      <header className="relative z-20 flex items-center justify-between gap-6 px-6 py-4 bg-[#0B0D11]/90 border-b border-white/10">
-        {/* Zone 1: Single text brand wordmark */}
-        <div className="font-display text-xl font-bold tracking-wider uppercase text-white whitespace-nowrap shrink-0">
-          Apex Grid GP
-        </div>
+      {/* Top Navigation Bar: Dedicated compact bar on mobile, exact existing 3-zone bar on PC */}
+      {isMobileHome ? (
+        <header
+          className="relative z-20 flex items-center justify-between gap-2 px-3 py-2.5 bg-[#0B0D11]/95 border-b border-white/10"
+          style={{
+            paddingLeft: 'max(0.75rem, env(safe-area-inset-left))',
+            paddingRight: 'max(0.75rem, env(safe-area-inset-right))',
+            paddingTop: 'max(0.6rem, env(safe-area-inset-top))',
+          }}
+        >
+          <div className="font-display text-base font-bold tracking-wider uppercase text-white whitespace-nowrap shrink-0">
+            Apex Grid GP
+          </div>
 
-        {/* Zone 2: Clean single-line navigation links */}
-        <nav className="flex items-center gap-6 text-sm font-medium">
-          {[
-            { id: 'quick_gp', label: 'Quick GP', isActive: activeTab === 'quick_gp' },
-            {
-              id: 'career',
-              label: 'Championship',
-              isActive: activeTab === 'career' || activeTab === 'standings',
-            },
-            {
-              id: 'multiplayer',
-              label:
-                pendingInvites.length > 0
-                  ? `Multiplayer (${pendingInvites.length})`
-                  : mpRoom
-                    ? `Multiplayer · ${mpRoom.roomCode}`
-                    : 'Multiplayer',
-              isActive: activeTab === 'multiplayer',
-            },
-            {
-              id: 'profile',
-              label:
-                incomingFriendRequests.length > 0
-                  ? `Trophies & Profile (${incomingFriendRequests.length})`
-                  : 'Trophies & Profile',
-              isActive: activeTab === 'profile',
-            },
-          ].map((tab) => (
+          <div className="flex items-center gap-1.5 shrink-0">
             <button
-              key={tab.id}
+              type="button"
               onClick={() => {
                 setInspectCarOnly(false);
-                setActiveTab(tab.id as HubTab);
+                setActiveTab('profile');
+                setProfileSubTab('controls');
               }}
-              className={`py-1 transition-colors whitespace-nowrap shrink-0 border-b-2 cursor-pointer ${
-                tab.isActive && !inspectCarOnly
-                  ? 'text-white border-[#E10600]'
-                  : 'text-slate-400 border-transparent hover:text-white'
+              aria-label="Controls and Assists"
+              className="w-9 h-9 rounded-md bg-[#131720] border border-white/15 text-cyan-300 flex items-center justify-center"
+            >
+              <Gamepad2 className="w-4 h-4" />
+            </button>
+            <button
+              type="button"
+              onClick={() => setInspectCarOnly((v) => !v)}
+              aria-label={inspectCarOnly ? 'Show Paddock Menu' : 'Inspect Car'}
+              className={`w-9 h-9 rounded-md border flex items-center justify-center ${
+                inspectCarOnly
+                  ? 'bg-[#E10600] border-[#E10600] text-white'
+                  : 'bg-[#131720] border-white/15 text-slate-200'
               }`}
             >
-              {tab.label}
+              <Eye className="w-4 h-4" />
             </button>
-          ))}
-        </nav>
-
-        {/* Zone 3: Fullscreen & Primary Action */}
-        <div className="flex items-center gap-2.5 shrink-0">
-          {fullscreenSupported && (
+            {fullscreenSupported && (
+              <button
+                type="button"
+                onClick={toggleFullscreen}
+                aria-label={isFullscreen ? 'Exit Fullscreen' : 'Enter Fullscreen'}
+                className="w-9 h-9 rounded-md bg-[#131720] border border-white/15 text-slate-200 flex items-center justify-center"
+              >
+                {isFullscreen ? (
+                  <Minimize2 className="w-4 h-4 text-cyan-400" />
+                ) : (
+                  <Maximize2 className="w-4 h-4" />
+                )}
+              </button>
+            )}
             <button
-              onClick={toggleFullscreen}
-              className="px-3 py-2 text-xs font-medium bg-[#131720] hover:bg-[#1B202C] border border-white/15 text-slate-200 hover:text-white rounded-md transition-colors flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
-              title={isFullscreen ? 'Restore Window Size (F)' : 'Enter Fullscreen (F)'}
+              type="button"
+              onClick={handlePrimaryLaunch}
+              className="h-9 px-3 text-[11px] font-semibold tracking-wide uppercase bg-[#E10600] text-white rounded-md whitespace-nowrap shrink-0"
             >
-              {isFullscreen ? (
-                <Minimize2 className="w-3.5 h-3.5 text-cyan-400" />
-              ) : (
-                <Maximize2 className="w-3.5 h-3.5 text-slate-300" />
-              )}
-              <span>{isFullscreen ? 'Restore' : 'Fullscreen'}</span>
-              <span className="font-mono text-[10px] text-slate-400">F</span>
+              {activeTab === 'multiplayer'
+                ? isGuest || !accountMeta
+                  ? 'Sign In'
+                  : mpRoom
+                    ? mpIsHost
+                      ? 'Start'
+                      : mpMe?.ready
+                        ? 'Unready'
+                        : 'Ready'
+                    : 'Host'
+                : activeTab === 'career' || activeTab === 'standings'
+                  ? `R${career.roundIndex + 1}`
+                  : 'Race'}
             </button>
-          )}
+          </div>
+        </header>
+      ) : (
+        <header className="relative z-20 flex items-center justify-between gap-6 px-6 py-4 bg-[#0B0D11]/90 border-b border-white/10">
+          {/* Zone 1: Single text brand wordmark */}
+          <div className="font-display text-xl font-bold tracking-wider uppercase text-white whitespace-nowrap shrink-0">
+            Apex Grid GP
+          </div>
+
+          {/* Zone 2: Clean single-line navigation links */}
+          <nav className="flex items-center gap-6 text-sm font-medium">
+            {[
+              { id: 'quick_gp', label: 'Quick GP', isActive: activeTab === 'quick_gp' },
+              {
+                id: 'career',
+                label: 'Championship',
+                isActive: activeTab === 'career' || activeTab === 'standings',
+              },
+              {
+                id: 'multiplayer',
+                label:
+                  pendingInvites.length > 0
+                    ? `Multiplayer (${pendingInvites.length})`
+                    : mpRoom
+                      ? `Multiplayer · ${mpRoom.roomCode}`
+                      : 'Multiplayer',
+                isActive: activeTab === 'multiplayer',
+              },
+              {
+                id: 'profile',
+                label:
+                  incomingFriendRequests.length > 0
+                    ? `Trophies & Profile (${incomingFriendRequests.length})`
+                    : 'Trophies & Profile',
+                isActive: activeTab === 'profile',
+              },
+            ].map((tab) => (
+              <button
+                key={tab.id}
+                onClick={() => {
+                  setInspectCarOnly(false);
+                  setActiveTab(tab.id as HubTab);
+                }}
+                className={`py-1 transition-colors whitespace-nowrap shrink-0 border-b-2 cursor-pointer ${
+                  tab.isActive && !inspectCarOnly
+                    ? 'text-white border-[#E10600]'
+                    : 'text-slate-400 border-transparent hover:text-white'
+                }`}
+              >
+                {tab.label}
+              </button>
+            ))}
+          </nav>
+
+          {/* Zone 3: Fullscreen & Primary Action */}
+          <div className="flex items-center gap-2.5 shrink-0">
+            {fullscreenSupported && (
+              <button
+                onClick={toggleFullscreen}
+                className="px-3 py-2 text-xs font-medium bg-[#131720] hover:bg-[#1B202C] border border-white/15 text-slate-200 hover:text-white rounded-md transition-colors flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+                title={isFullscreen ? 'Restore Window Size (F)' : 'Enter Fullscreen (F)'}
+              >
+                {isFullscreen ? (
+                  <Minimize2 className="w-3.5 h-3.5 text-cyan-400" />
+                ) : (
+                  <Maximize2 className="w-3.5 h-3.5 text-slate-300" />
+                )}
+                <span>{isFullscreen ? 'Restore' : 'Fullscreen'}</span>
+                <span className="font-mono text-[10px] text-slate-400">F</span>
+              </button>
+            )}
+            <button
+              onClick={handlePrimaryLaunch}
+              className="px-5 py-2 text-xs font-semibold tracking-wide uppercase bg-[#E10600] hover:bg-[#c50500] text-white rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              {activeTab === 'multiplayer'
+                ? isGuest || !accountMeta
+                  ? 'Sign In to Race Online'
+                  : mpRoom
+                    ? mpIsHost
+                      ? 'Start Online Race'
+                      : mpMe?.ready
+                        ? 'Cancel Ready'
+                        : 'Mark Ready'
+                    : 'Host Private Room'
+                : activeTab === 'career' || activeTab === 'standings'
+                  ? `Start Round ${career.roundIndex + 1}`
+                  : 'Launch Grand Prix'}
+            </button>
+          </div>
+        </header>
+      )}
+
+      {/* Showroom Toggle & Controls Shortcut (Desktop Only — integrated into mobile header above) */}
+      {!isMobileHome && (
+        <div className="absolute top-20 right-6 z-20 flex items-center gap-2">
           <button
-            onClick={handlePrimaryLaunch}
-            className="px-5 py-2 text-xs font-semibold tracking-wide uppercase bg-[#E10600] hover:bg-[#c50500] text-white rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            onClick={() => {
+              setInspectCarOnly(false);
+              setActiveTab('profile');
+              setProfileSubTab('controls');
+            }}
+            className="px-3 py-1.5 text-xs font-medium bg-[#131720]/95 border border-white/15 rounded-md text-slate-200 hover:text-white hover:border-white/30 transition-colors cursor-pointer whitespace-nowrap flex items-center gap-1.5"
           >
-            {activeTab === 'multiplayer'
-              ? isGuest || !accountMeta
-                ? 'Sign In to Race Online'
-                : mpRoom
-                  ? mpIsHost
-                    ? 'Start Online Race'
-                    : mpMe?.ready
-                      ? 'Cancel Ready'
-                      : 'Mark Ready'
-                  : 'Host Private Room'
-              : activeTab === 'career' || activeTab === 'standings'
-                ? `Start Round ${career.roundIndex + 1}`
-                : 'Launch Grand Prix'}
+            <Gamepad2 className="w-3.5 h-3.5 text-cyan-400" />
+            Controls &amp; Assists
+          </button>
+          <button
+            onClick={() => setInspectCarOnly((v) => !v)}
+            className="px-3 py-1.5 text-xs font-medium bg-[#131720]/95 border border-white/15 rounded-md text-slate-200 hover:text-white hover:border-white/30 transition-colors cursor-pointer whitespace-nowrap"
+          >
+            {inspectCarOnly ? 'Show Paddock Menu' : 'Hide Menu · Inspect Car'}
           </button>
         </div>
-      </header>
-
-      {/* Showroom Toggle & Controls Shortcut (Top-right corner below header) */}
-      <div className="absolute top-20 right-6 z-20 flex items-center gap-2">
-        <button
-          onClick={() => {
-            setInspectCarOnly(false);
-            setActiveTab('profile');
-            setProfileSubTab('controls');
-          }}
-          className="px-3 py-1.5 text-xs font-medium bg-[#131720]/95 border border-white/15 rounded-md text-slate-200 hover:text-white hover:border-white/30 transition-colors cursor-pointer whitespace-nowrap flex items-center gap-1.5"
-        >
-          <Gamepad2 className="w-3.5 h-3.5 text-cyan-400" />
-          Controls &amp; Assists
-        </button>
-        <button
-          onClick={() => setInspectCarOnly((v) => !v)}
-          className="px-3 py-1.5 text-xs font-medium bg-[#131720]/95 border border-white/15 rounded-md text-slate-200 hover:text-white hover:border-white/30 transition-colors cursor-pointer whitespace-nowrap"
-        >
-          {inspectCarOnly ? 'Show Paddock Menu' : 'Hide Menu · Inspect Car'}
-        </button>
-      </div>
+      )}
 
       {/* Live Incoming Friend Invite Toast when browsing other tabs */}
       {!inspectCarOnly && pendingInvites.length > 0 && activeTab !== 'multiplayer' && (
-        <div className="absolute top-20 left-6 z-20 max-w-md bg-[#131720]/95 border border-cyan-500/45 rounded-lg px-4 py-2.5 shadow-xl flex items-center justify-between gap-4 text-xs">
+        <div
+          className={`absolute z-20 bg-[#131720]/95 border border-cyan-500/45 rounded-lg px-4 py-2.5 shadow-xl flex items-center justify-between gap-4 text-xs ${
+            isMobileHome ? 'top-15 left-3 right-3' : 'top-20 left-6 max-w-md'
+          }`}
+        >
           <div className="min-w-0">
             <div className="font-semibold text-white truncate flex items-center gap-1.5">
               <Users className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
@@ -867,25 +952,45 @@ export default function PaddockHub({
         </div>
       )}
 
-      {/* Main Content Dock (Anchored bottom so upper/center 3D car stays framed) */}
+      {/* Main Content Dock (Top-anchored scroll on mobile so nothing clips; bottom-anchored on PC) */}
       {!inspectCarOnly && (
-        <main className="relative z-10 h-[calc(100%-65px)] flex flex-col justify-end p-6 overflow-y-auto">
-          <div className="w-full max-w-6xl mx-auto bg-[#131720]/95 border border-white/10 rounded-xl p-6 shadow-2xl">
+        <main
+          className={
+            isMobileHome
+              ? 'relative z-10 h-[calc(100%-56px)] flex flex-col justify-start px-3 pt-28 pb-24 overflow-y-auto'
+              : 'relative z-10 h-[calc(100%-65px)] flex flex-col justify-end p-6 overflow-y-auto'
+          }
+        >
+          <div
+            className={
+              isMobileHome
+                ? 'w-full max-w-6xl mx-auto bg-[#131720]/95 border border-white/10 rounded-xl p-3.5 shadow-2xl'
+                : 'w-full max-w-6xl mx-auto bg-[#131720]/95 border border-white/10 rounded-xl p-6 shadow-2xl'
+            }
+          >
             {/* TAB 1: QUICK GRAND PRIX */}
             {activeTab === 'quick_gp' && (
               <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
                 {/* Circuit Selection */}
                 <div className="lg:col-span-7 space-y-3">
-                  <div className="flex items-center justify-between">
+                  <div className="flex flex-wrap items-center justify-between gap-1">
                     <h2 className="font-display text-lg font-bold text-white tracking-wide">
                       Select Circuit ({CIRCUIT_ORDER.length} Maps)
                     </h2>
                     <span className="text-xs text-slate-400">
-                      Independent Quick Race · Does Not Affect Championship Points
+                      {isMobileHome
+                        ? 'Independent Quick Race'
+                        : 'Independent Quick Race · Does Not Affect Championship Points'}
                     </span>
                   </div>
 
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 max-h-[268px] overflow-y-auto pr-1">
+                  <div
+                    className={
+                      isMobileHome
+                        ? 'grid grid-cols-1 sm:grid-cols-2 gap-2'
+                        : 'grid grid-cols-1 sm:grid-cols-2 gap-2.5 max-h-[268px] overflow-y-auto pr-1'
+                    }
+                  >
                     {CIRCUIT_ORDER.map((cid) => {
                       const c = CIRCUITS[cid];
                       const active = quickCircuit === cid;
@@ -3130,6 +3235,78 @@ export default function PaddockHub({
             </div>
           </div>
         </div>
+      )}
+
+      {/* Fixed Bottom Navigation Tab Bar (Mobile Touch Devices Only) */}
+      {isMobileHome && (
+        <nav
+          className="fixed bottom-0 left-0 right-0 z-30 bg-[#0B0D11]/98 border-t border-white/12 grid grid-cols-4 items-center"
+          style={{
+            paddingBottom: 'env(safe-area-inset-bottom)',
+            paddingLeft: 'env(safe-area-inset-left)',
+            paddingRight: 'env(safe-area-inset-right)',
+          }}
+        >
+          {(
+            [
+              {
+                id: 'quick_gp',
+                label: 'Quick GP',
+                icon: Flag,
+                isActive: activeTab === 'quick_gp' && !inspectCarOnly,
+                badge: 0,
+              },
+              {
+                id: 'career',
+                label: 'Career',
+                icon: Trophy,
+                isActive:
+                  (activeTab === 'career' || activeTab === 'standings') && !inspectCarOnly,
+                badge: 0,
+              },
+              {
+                id: 'multiplayer',
+                label: 'Online',
+                icon: Users,
+                isActive: activeTab === 'multiplayer' && !inspectCarOnly,
+                badge: pendingInvites.length,
+              },
+              {
+                id: 'profile',
+                label: 'Profile',
+                icon: UserCheck,
+                isActive: activeTab === 'profile' && !inspectCarOnly,
+                badge: incomingFriendRequests.length,
+              },
+            ] as const
+          ).map((tab) => {
+            const Icon = tab.icon;
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                onClick={() => {
+                  setInspectCarOnly(false);
+                  setActiveTab(tab.id as HubTab);
+                }}
+                className={`relative min-h-[56px] flex flex-col items-center justify-center gap-0.5 text-[10px] font-semibold tracking-wide transition-colors ${
+                  tab.isActive ? 'text-white' : 'text-slate-400'
+                }`}
+              >
+                {tab.isActive && (
+                  <span className="absolute top-0 inset-x-4 h-0.5 bg-[#E10600]" />
+                )}
+                <Icon className={`w-4 h-4 ${tab.isActive ? 'text-[#E10600]' : ''}`} />
+                <span>{tab.label}</span>
+                {tab.badge > 0 && (
+                  <span className="absolute top-1.5 right-[22%] min-w-[16px] h-4 px-1 rounded-full bg-[#E10600] text-white font-mono text-[9px] font-bold flex items-center justify-center">
+                    {tab.badge}
+                  </span>
+                )}
+              </button>
+            );
+          })}
+        </nav>
       )}
     </div>
   );

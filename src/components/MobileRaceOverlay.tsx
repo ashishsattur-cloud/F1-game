@@ -131,6 +131,22 @@ export default function MobileRaceOverlay({
     };
   }, [engineRef]);
 
+  // Block native mobile browser long-press popups (Download / Share / Reload / Copy) while racing
+  useEffect(() => {
+    if (!touchControlsActive || !inActivePlay || paused) return;
+    const blockLongPressMenu = (e: Event) => {
+      const target = e.target as HTMLElement | null;
+      if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA')) return;
+      e.preventDefault();
+    };
+    window.addEventListener('contextmenu', blockLongPressMenu, { passive: false });
+    document.addEventListener('selectstart', blockLongPressMenu, { passive: false });
+    return () => {
+      window.removeEventListener('contextmenu', blockLongPressMenu);
+      document.removeEventListener('selectstart', blockLongPressMenu);
+    };
+  }, [touchControlsActive, inActivePlay, paused]);
+
   // Auto-reset portrait dismissal when rotated back to landscape
   useEffect(() => {
     if (!isPortrait && dismissedPortrait) {
@@ -458,6 +474,7 @@ export default function MobileRaceOverlay({
       {/* Multi-Touch Driving Controls (Hidden when gamepad connected, paused, or inside pit box) */}
       {touchControlsActive && telemetry && inActivePlay && !paused && !inPitBox && (
         <div
+          onContextMenu={(e) => e.preventDefault()}
           className="fixed inset-x-0 bottom-0 z-20 flex items-end justify-between px-4 pb-3 pointer-events-none mobile-touch-surface"
           style={{
             paddingLeft: 'max(1rem, env(safe-area-inset-left))',
@@ -465,10 +482,33 @@ export default function MobileRaceOverlay({
             paddingBottom: 'max(0.75rem, env(safe-area-inset-bottom))',
           }}
         >
-          {/* LEFT THUMB ZONE: DRS + Steering (Buttons or Floating Joystick) */}
-          <div className="flex flex-col items-start gap-2.5 pointer-events-auto">
+          {/* LEFT THUMB ZONE: ERS (above DRS) + DRS + Steering (Buttons or Floating Joystick) */}
+          <div className="flex flex-col items-start gap-2 pointer-events-auto">
             <button
               type="button"
+              draggable={false}
+              onContextMenu={(e) => e.preventDefault()}
+              onPointerDown={handleErsDown}
+              onPointerUp={handleErsUp}
+              onPointerCancel={handleErsUp}
+              onLostPointerCapture={handleErsUp}
+              className={`h-11 px-4 rounded-lg border font-mono text-xs font-bold uppercase tracking-wider flex items-center gap-2 mobile-touch-surface transition-transform active:scale-95 ${
+                ersPressed || telemetry.ersActive
+                  ? 'bg-cyan-400 border-cyan-100 text-black'
+                  : 'bg-[#0B0D11]/82 border-cyan-500/45 text-cyan-200'
+              }`}
+            >
+              <Zap className="w-3.5 h-3.5 pointer-events-none" />
+              <span className="pointer-events-none">ERS</span>
+              <span className="tabular-nums text-[10px] pointer-events-none">
+                {telemetry.ersBattery}%
+              </span>
+            </button>
+
+            <button
+              type="button"
+              draggable={false}
+              onContextMenu={(e) => e.preventDefault()}
               onPointerDown={(e) => {
                 e.preventDefault();
                 vibrateTap(12);
@@ -482,17 +522,19 @@ export default function MobileRaceOverlay({
                     : 'bg-[#0B0D11]/82 border-white/15 text-slate-400'
               }`}
             >
-              <span>DRS</span>
-              <span className="text-[9px]">
+              <span className="pointer-events-none">DRS</span>
+              <span className="text-[9px] pointer-events-none">
                 {telemetry.drsActive ? 'OPEN' : telemetry.drsAvailable ? 'RDY' : 'OFF'}
               </span>
             </button>
 
             {steerMode === 'buttons' ? (
-              <div className="flex items-center gap-2.5">
+              <div className="flex items-center gap-2.5 pt-0.5">
                 <button
                   type="button"
+                  draggable={false}
                   aria-label="Steer Left"
+                  onContextMenu={(e) => e.preventDefault()}
                   onPointerDown={handleLeftDown}
                   onPointerUp={handleLeftUp}
                   onPointerCancel={handleLeftUp}
@@ -503,11 +545,13 @@ export default function MobileRaceOverlay({
                       : 'bg-[#0B0D11]/82 border-white/20 text-slate-100'
                   }`}
                 >
-                  <ChevronLeft className="w-9 h-9" />
+                  <ChevronLeft className="w-9 h-9 pointer-events-none" />
                 </button>
                 <button
                   type="button"
+                  draggable={false}
                   aria-label="Steer Right"
+                  onContextMenu={(e) => e.preventDefault()}
                   onPointerDown={handleRightDown}
                   onPointerUp={handleRightUp}
                   onPointerCancel={handleRightUp}
@@ -518,12 +562,13 @@ export default function MobileRaceOverlay({
                       : 'bg-[#0B0D11]/82 border-white/20 text-slate-100'
                   }`}
                 >
-                  <ChevronRight className="w-9 h-9" />
+                  <ChevronRight className="w-9 h-9 pointer-events-none" />
                 </button>
               </div>
             ) : (
               <div
                 aria-label="Steering Joystick"
+                onContextMenu={(e) => e.preventDefault()}
                 onPointerDown={handleJoyDown}
                 onPointerMove={handleJoyMove}
                 onPointerUp={handleJoyUp}
@@ -531,7 +576,7 @@ export default function MobileRaceOverlay({
                 onLostPointerCapture={handleJoyUp}
                 className="relative w-[136px] h-[84px] rounded-full bg-[#0B0D11]/82 border border-white/20 flex items-center justify-center mobile-touch-surface"
               >
-                <div className="w-20 h-1 bg-white/15 rounded-full" />
+                <div className="w-20 h-1 bg-white/15 rounded-full pointer-events-none" />
                 <div
                   ref={joyKnobRef}
                   className="absolute w-14 h-14 rounded-full bg-[#1B202C] border-2 border-white/70 flex items-center justify-center shadow-lg pointer-events-none"
@@ -542,59 +587,44 @@ export default function MobileRaceOverlay({
             )}
           </div>
 
-          {/* RIGHT THUMB ZONE: ERS + Brake & Gas Pedals */}
-          <div className="flex flex-col items-end gap-2.5 pointer-events-auto">
+          {/* RIGHT THUMB ZONE: Dedicated Brake & Gas Pedals */}
+          <div className="flex items-end gap-2.5 pointer-events-auto">
             <button
               type="button"
-              onPointerDown={handleErsDown}
-              onPointerUp={handleErsUp}
-              onPointerCancel={handleErsUp}
-              onLostPointerCapture={handleErsUp}
-              className={`h-11 px-4 rounded-lg border font-mono text-xs font-bold uppercase tracking-wider flex items-center gap-2 mobile-touch-surface transition-transform active:scale-95 ${
-                ersPressed || telemetry.ersActive
-                  ? 'bg-cyan-400 border-cyan-100 text-black'
-                  : 'bg-[#0B0D11]/82 border-cyan-500/45 text-cyan-200'
+              draggable={false}
+              aria-label="Brake Pedal"
+              onContextMenu={(e) => e.preventDefault()}
+              onPointerDown={handleBrakeDown}
+              onPointerUp={handleBrakeUp}
+              onPointerCancel={handleBrakeUp}
+              onLostPointerCapture={handleBrakeUp}
+              className={`w-[68px] h-[90px] rounded-2xl border flex flex-col items-center justify-center gap-1 font-mono text-[11px] font-bold uppercase tracking-wider mobile-touch-surface transition-transform ${
+                brakePressed
+                  ? 'bg-[#E10600] border-red-200 text-white scale-95'
+                  : 'bg-[#0B0D11]/82 border-[#E10600]/65 text-red-300'
               }`}
             >
-              <Zap className="w-3.5 h-3.5" />
-              <span>ERS</span>
-              <span className="tabular-nums text-[10px]">{telemetry.ersBattery}%</span>
+              <span className="pointer-events-none">BRK</span>
+              <span className="text-[9px] opacity-80 pointer-events-none">STOP</span>
             </button>
-
-            <div className="flex items-end gap-2.5">
-              <button
-                type="button"
-                aria-label="Brake Pedal"
-                onPointerDown={handleBrakeDown}
-                onPointerUp={handleBrakeUp}
-                onPointerCancel={handleBrakeUp}
-                onLostPointerCapture={handleBrakeUp}
-                className={`w-[68px] h-[90px] rounded-2xl border flex flex-col items-center justify-center gap-1 font-mono text-[11px] font-bold uppercase tracking-wider mobile-touch-surface transition-transform ${
-                  brakePressed
-                    ? 'bg-[#E10600] border-red-200 text-white scale-95'
-                    : 'bg-[#0B0D11]/82 border-[#E10600]/65 text-red-300'
-                }`}
-              >
-                <span>BRK</span>
-                <span className="text-[9px] opacity-80">STOP</span>
-              </button>
-              <button
-                type="button"
-                aria-label="Gas Pedal"
-                onPointerDown={handleGasDown}
-                onPointerUp={handleGasUp}
-                onPointerCancel={handleGasUp}
-                onLostPointerCapture={handleGasUp}
-                className={`w-[74px] h-[112px] rounded-2xl border flex flex-col items-center justify-center gap-1 font-mono text-xs font-bold uppercase tracking-wider mobile-touch-surface transition-transform ${
-                  gasPressed
-                    ? 'bg-emerald-500 border-emerald-100 text-black scale-95'
-                    : 'bg-[#0B0D11]/82 border-emerald-500/65 text-emerald-300'
-                }`}
-              >
-                <span>GAS</span>
-                <span className="text-[9px] opacity-80">GO</span>
-              </button>
-            </div>
+            <button
+              type="button"
+              draggable={false}
+              aria-label="Gas Pedal"
+              onContextMenu={(e) => e.preventDefault()}
+              onPointerDown={handleGasDown}
+              onPointerUp={handleGasUp}
+              onPointerCancel={handleGasUp}
+              onLostPointerCapture={handleGasUp}
+              className={`w-[74px] h-[112px] rounded-2xl border flex flex-col items-center justify-center gap-1 font-mono text-xs font-bold uppercase tracking-wider mobile-touch-surface transition-transform ${
+                gasPressed
+                  ? 'bg-emerald-500 border-emerald-100 text-black scale-95'
+                  : 'bg-[#0B0D11]/82 border-emerald-500/65 text-emerald-300'
+              }`}
+            >
+              <span className="pointer-events-none">GAS</span>
+              <span className="text-[9px] opacity-80 pointer-events-none">GO</span>
+            </button>
           </div>
         </div>
       )}

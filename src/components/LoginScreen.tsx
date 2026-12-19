@@ -155,11 +155,11 @@ export default function LoginScreen({ onPreferredNameOnSignup, onPlayAsGuest }: 
       {/* Measured Contrast Scrim */}
       <div className="pointer-events-none absolute inset-0 z-[1] bg-gradient-to-t from-[#0B0D11] via-[#0B0D11]/82 to-[#0B0D11]/58" />
 
-      {/* Centered Split Auth Console */}
-      <div className="relative z-10 w-full h-full flex items-center justify-center p-6 overflow-y-auto">
-        <div className="w-full max-w-4xl grid grid-cols-1 lg:grid-cols-12 items-stretch bg-[#131720]/95 border border-white/10 rounded-xl overflow-hidden shadow-2xl">
+      {/* Centered Split Auth Console (top-anchored scroll on mobile) */}
+      <div className="relative z-10 w-full h-full flex items-start lg:items-center justify-center p-3 sm:p-6 overflow-y-auto">
+        <div className="w-full max-w-4xl grid grid-cols-1 lg:grid-cols-12 items-stretch bg-[#131720]/95 border border-white/10 rounded-xl overflow-hidden shadow-2xl my-auto">
           {/* Left Identity & Feature Context */}
-          <div className="lg:col-span-5 bg-[#0F131B] p-8 flex flex-col justify-between border-b lg:border-b-0 lg:border-r border-white/10">
+          <div className="lg:col-span-5 bg-[#0F131B] p-5 sm:p-8 flex flex-col justify-between border-b lg:border-b-0 lg:border-r border-white/10">
             <div className="space-y-4">
               <div className="font-display text-2xl font-bold tracking-wider uppercase text-white">
                 Apex Grid GP
@@ -194,7 +194,7 @@ export default function LoginScreen({ onPreferredNameOnSignup, onPlayAsGuest }: 
           </div>
 
           {/* Right Authentication Form */}
-          <div className="lg:col-span-7 p-8 flex flex-col justify-center">
+          <div className="lg:col-span-7 p-5 sm:p-8 flex flex-col justify-center">
             <div className="flex items-center justify-between mb-6">
               <div className="inline-flex p-1 bg-[#0B0D11] border border-white/10 rounded-lg">
                 <button
