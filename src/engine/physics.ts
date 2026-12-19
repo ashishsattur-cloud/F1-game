@@ -8,7 +8,7 @@ import type {
 } from '../types/game.ts';
 import { TIRE_COMPOUND_SPECS } from '../data/teamsAndCircuits.ts';
 import type { DerivedSetupPhysics } from '../data/teamAdminPresets.ts';
-import type { TrackSplineData } from './trackSpline.ts';
+import { PIT_BARRIER_EXTRA, PIT_BAY_OFFSET, type TrackSplineData } from './trackSpline.ts';
 
 export const GEAR_RATIOS = [3.25, 2.48, 1.96, 1.59, 1.32, 1.12, 0.97, 0.85]; // Gears 1..8
 export const MAX_RPM = 12600;
@@ -352,14 +352,17 @@ export function stepVehiclePhysics(
   );
   car.lastSampleIdx = sample.index;
 
-  // Check pit lane vs main track bounds (strictly require being laterally off main asphalt onto separated pit apron)
+  // Check pit lane vs main track bounds (covers fast lane AND offset team stop bays on the garage side)
   const localHalfWidth = sample.halfWidth;
+  const pitSideSign = Math.sign(sample.pitOffset);
+  const relPitLat = (lateralOffset - sample.pitOffset) * pitSideSign;
   const inPitBypass =
     pitModeActive &&
     sample.inPitZone &&
     Math.abs(sample.pitOffset) >= 2.2 &&
-    Math.sign(lateralOffset) === Math.sign(sample.pitOffset) &&
-    Math.abs(lateralOffset - sample.pitOffset) < 5.8 &&
+    Math.sign(lateralOffset) === pitSideSign &&
+    relPitLat > -5.2 &&
+    relPitLat < PIT_BAY_OFFSET + 3.6 &&
     Math.abs(lateralOffset) > localHalfWidth - 0.6;
 
   car.inPitLane = inPitBypass;
@@ -980,7 +983,7 @@ export function stepVehiclePhysics(
     postSample.sample.inPitZone &&
     absPitOffset > 0.08 &&
     Math.sign(postSample.sample.pitOffset) === sign
-      ? absPitOffset + 5.6 * Math.min(1, absPitOffset / 3.5)
+      ? absPitOffset + PIT_BARRIER_EXTRA * Math.min(1, absPitOffset / 3.5)
       : 0;
   const maxAllowedLat = postSample.sample.wallDist + pitExtra - 0.92;
 

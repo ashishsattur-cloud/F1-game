@@ -33,6 +33,14 @@ export interface CornerZone {
   isHeavyBraking: boolean;
 }
 
+// Shared Real F1 two-zone pit-lane layout constants (relative to fast lane centerline = sample.pitOffset)
+export const PIT_FAST_LANE_HALF_WIDTH = 3.0;
+export const PIT_DIVIDER_OFFSET = 3.0;
+export const PIT_BAY_OFFSET = 6.2;
+export const PIT_APRON_OUTER = 9.4;
+export const PIT_GARAGE_OFFSET = 13.6;
+export const PIT_BARRIER_EXTRA = 10.2;
+
 export interface TrackSplineData {
   curve: THREE.CatmullRomCurve3;
   samples: TrackSample[];
@@ -55,6 +63,11 @@ export interface TrackSplineData {
     tangentY: number;
   };
   getPitLaneCenter: (sample: TrackSample, target: THREE.Vector3) => THREE.Vector3;
+  getPitLanePoint: (
+    sample: TrackSample,
+    lateralFromFastLane: number,
+    target: THREE.Vector3
+  ) => THREE.Vector3;
 }
 
 export function isTInWrappedRange(t: number, startT: number, endT: number): boolean {
@@ -343,7 +356,7 @@ export function buildTrackSpline(circuit: CircuitDefinition): TrackSplineData {
       const enterEase = THREE.MathUtils.smoothstep(pProg, 0, 0.28);
       const exitEase = 1 - THREE.MathUtils.smoothstep(pProg, 0.72, 1.0);
       const ramp = enterEase * exitEase;
-      pitOffset = circuit.pitLaneRange.side * (localHalfWidth + 11.2) * ramp;
+      pitOffset = circuit.pitLaneRange.side * (localHalfWidth + 10.6) * ramp;
     }
 
     if (p.x < minX) minX = p.x;
@@ -540,6 +553,16 @@ export function buildTrackSpline(circuit: CircuitDefinition): TrackSplineData {
     return target.copy(sample.point).addScaledVector(sample.right, sample.pitOffset);
   };
 
+  const getPitLanePoint = (
+    sample: TrackSample,
+    lateralFromFastLane: number,
+    target: THREE.Vector3
+  ) => {
+    return target
+      .copy(sample.point)
+      .addScaledVector(sample.right, sample.pitOffset + lateralFromFastLane);
+  };
+
   return {
     curve,
     samples,
@@ -550,5 +573,6 @@ export function buildTrackSpline(circuit: CircuitDefinition): TrackSplineData {
     bounds: { minX, maxX, minZ, maxZ },
     findClosestSample,
     getPitLaneCenter,
+    getPitLanePoint,
   };
 }

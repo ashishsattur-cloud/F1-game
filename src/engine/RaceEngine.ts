@@ -45,6 +45,7 @@ import {
   stepVehiclePhysics,
   UpgradeMultipliers,
 } from './physics';
+import { PIT_BAY_OFFSET } from './trackSpline';
 import { InputManager, type TouchInputState } from './input';
 import { ProceduralF1Audio } from './audio';
 import { voiceMesh } from '../store/voiceMesh';
@@ -1238,6 +1239,53 @@ export class RaceEngine {
     return Math.min(diff, total - diff);
   }
 
+  private signedSampleDelta(fromIdx: number, toIdx: number): number {
+    const total = this.track.samples.length;
+    let d = (toIdx - fromIdx + total) % total;
+    if (d > total / 2) d -= total;
+    return d;
+  }
+
+  private isSameTeamBayBusy(agent: RacerAgent): boolean {
+    const teamId = agent.team.id;
+    for (const other of this.racers) {
+      if (other === agent || other.car.retired || other.finished) continue;
+      if (other.team.id !== teamId) continue;
+      if (other.isPlayer) {
+        if (this.pitGuidedStage === 'box' || this.pitGuidedStage === 'ready_release') {
+          return true;
+        }
+      } else if (other.pitStage === 'box') {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private computePitTargetLateralOffset(
+    lookSampleIdx: number,
+    myBoxIdx: number,
+    stage: 'entry' | 'exit',
+    pitSide: number,
+    sameTeamBusy: boolean
+  ): number {
+    const signedLookToBox = this.signedSampleDelta(lookSampleIdx, myBoxIdx);
+    if (stage === 'entry') {
+      if (sameTeamBusy && signedLookToBox > 0) {
+        return 0;
+      }
+      const pullInBlend =
+        signedLookToBox <= 0.5
+          ? 1
+          : 1 - THREE.MathUtils.smoothstep(signedLookToBox, 0.5, 7.2);
+      return pitSide * PIT_BAY_OFFSET * pullInBlend;
+    }
+    const distPast = -signedLookToBox;
+    const stayInBayBlend =
+      distPast <= 0.4 ? 1 : 1 - THREE.MathUtils.smoothstep(distPast, 0.4, 5.8);
+    return pitSide * PIT_BAY_OFFSET * stayInBayBlend;
+  }
+
   private getPitZoneProgress(t: number): number {
     const { entryT, exitT } = CIRCUITS[this.config.circuitId].pitLaneRange;
     const span = entryT <= exitT ? exitT - entryT : 1 - entryT + exitT;
@@ -1899,7 +1947,7 @@ export class RaceEngine {
       const dz = other.car.position.z - agent.car.position.z;
       const fwd = dx * fwdX + dz * fwdZ;
       const lat = Math.abs(dx * rightX + dz * rightZ);
-      if (fwd > 0.6 && fwd < 22 && lat < 3.6) {
+      if (fwd > 0.6 && fwd < 22 && lat < 2.2) {
         const otherKmh = other.car.velocity.length() * 3.6;
         if (fwd < 6.8) {
           capKmh = Math.min(capKmh, 0);
@@ -2755,6 +2803,15 @@ export class RaceEngine {
     if (agent.pitStage === 'box') {
       car.velocity.multiplyScalar(0.8);
       car.rpm = IDLE_RPM_HOVER(this.raceElapsed);
+      const aiTeamBox = this.track.pitBoxes[agent.team.id];
+      if (aiTeamBox) {
+        car.position.x = THREE.MathUtils.damp(car.position.x, aiTeamBox.pos.x, 8.5, dt);
+        car.position.z = THREE.MathUtils.damp(car.position.z, aiTeamBox.pos.z, 8.5, dt);
+        let hDiff = aiTeamBox.heading - car.heading;
+        while (hDiff > Math.PI) hDiff -= Math.PI * 2;
+        while (hDiff < -Math.PI) hDiff += Math.PI * 2;
+        car.heading += hDiff * Math.min(1, dt * 8.5);
+      }
       agent.pitBoxTimer -= dt;
       const aiProg = 1 - agent.pitBoxTimer / Math.max(0.1, agent.pitTotalBoxDuration);
       if (aiProg >= 0.6 && !agent.pitMountedInBox) {
@@ -2792,19 +2849,31 @@ export class RaceEngine {
         agent.pitStage = 'none';
         agent.pitting = false;
       } else {
-        const lookSample = samples[(curIdx + 6) % total];
-        this.track.getPitLaneCenter(lookSample, _v2);
+        const myBoxIdx = this.getTeamBoxIndex(agent.team.id);
+        const distToBox = this.wrappedSampleDist(curIdx, myBoxIdx);
+        const signedToBox = this.signedSampleDelta(curIdx, myBoxIdx);
+        const sameTeamBusy = agent.pitStage === 'entry' && this.isSameTeamBayBusy(agent);
+        const pitSide = Math.sign(curSample.pitOffset) || CIRCUITS[this.config.circuitId].pitLaneRange.side;
+        const lookAhead = distToBox <= 8 ? 3 : 5;
+        const lookIdx = (curIdx + lookAhead) % total;
+        const lookSample = samples[lookIdx];
+        const targetLat = this.computePitTargetLateralOffset(
+          lookIdx,
+          myBoxIdx,
+          agent.pitStage,
+          pitSide,
+          sameTeamBusy
+        );
+        this.track.getPitLanePoint(lookSample, targetLat, _v2);
         _v1.subVectors(_v2, car.position);
         const targetHeading = Math.atan2(-_v1.x, -_v1.z);
         let angleDiff = targetHeading - car.heading;
         while (angleDiff > Math.PI) angleDiff -= Math.PI * 2;
         while (angleDiff < -Math.PI) angleDiff += Math.PI * 2;
-        const steer = THREE.MathUtils.clamp(-angleDiff * 2.4, -1, 1);
-        agent.aiSteer = THREE.MathUtils.damp(agent.aiSteer, steer, 11, dt);
+        const steer = THREE.MathUtils.clamp(-angleDiff * 2.5, -1, 1);
+        agent.aiSteer = THREE.MathUtils.damp(agent.aiSteer, steer, 12, dt);
 
-        const myBoxIdx = this.getTeamBoxIndex(agent.team.id);
-        const distToBox = this.wrappedSampleDist(curIdx, myBoxIdx);
-        if (agent.pitStage === 'entry' && distToBox <= 2.4) {
+        if (agent.pitStage === 'entry' && distToBox <= 2.4 && !sameTeamBusy) {
           const needsRepair =
             car.damage.frontWingLeft < 95 ||
             car.damage.frontWingRight < 95 ||
@@ -2821,18 +2890,29 @@ export class RaceEngine {
           // Match pit repair timing with the player (4.4s with repairs, 2.35s tire stop)
           agent.pitTotalBoxDuration = needsRepair ? 4.4 : 2.35;
           agent.pitBoxTimer = agent.pitTotalBoxDuration;
-        } else if (agent.pitStage === 'entry' && pitProg > 0.74) {
+        } else if (
+          agent.pitStage === 'entry' &&
+          !sameTeamBusy &&
+          (signedToBox < -3 || pitProg > 0.78)
+        ) {
           agent.pitStage = 'exit';
         }
 
         const inSepPit = car.inPitLane || Math.abs(curSample.pitOffset) >= 3.2;
         let targetKmh = !inSepPit ? 112 : 78;
-        if (agent.pitStage === 'entry' && inSepPit && distToBox <= 18) {
-          targetKmh = THREE.MathUtils.lerp(
-            18,
-            78,
-            THREE.MathUtils.clamp((distToBox - 2.4) / 15.6, 0, 1)
-          );
+        if (agent.pitStage === 'entry' && inSepPit) {
+          if (sameTeamBusy && signedToBox > 0 && signedToBox <= 11.5) {
+            targetKmh =
+              signedToBox <= 5.5
+                ? 0
+                : THREE.MathUtils.lerp(0, 78, THREE.MathUtils.clamp((signedToBox - 5.5) / 6.0, 0, 1));
+          } else if (distToBox <= 18) {
+            targetKmh = THREE.MathUtils.lerp(
+              18,
+              78,
+              THREE.MathUtils.clamp((distToBox - 2.4) / 15.6, 0, 1)
+            );
+          }
         } else if (agent.pitStage === 'exit' && pitProg > 0.8) {
           targetKmh = 132;
         }
@@ -3454,6 +3534,15 @@ export class RaceEngine {
     if (this.pitGuidedStage === 'box') {
       pCar.velocity.multiplyScalar(0.8);
       pCar.rpm = IDLE_RPM_HOVER(this.raceElapsed);
+      const pTeamBox = this.track.pitBoxes[this.playerAgent.team.id];
+      if (pTeamBox) {
+        pCar.position.x = THREE.MathUtils.damp(pCar.position.x, pTeamBox.pos.x, 8.5, dt);
+        pCar.position.z = THREE.MathUtils.damp(pCar.position.z, pTeamBox.pos.z, 8.5, dt);
+        let hDiff = pTeamBox.heading - pCar.heading;
+        while (hDiff > Math.PI) hDiff -= Math.PI * 2;
+        while (hDiff < -Math.PI) hDiff += Math.PI * 2;
+        pCar.heading += hDiff * Math.min(1, dt * 8.5);
+      }
       this.racePhase = 'pitting';
       this.pitElapsedTimer += dt;
       this.pitServingTimer = Math.max(0, this.pitServingTimer - dt);
@@ -3533,9 +3622,23 @@ export class RaceEngine {
       return null;
     }
 
-    // Steer cleanly down the separated pit lane fast lane center
-    const lookSample = samples[(pCar.lastSampleIdx + 6) % total];
-    this.track.getPitLaneCenter(lookSample, _v2);
+    // Steer down the fast lane, smoothly turn into own offset team bay, and rejoin on exit
+    const playerBoxIdx = this.getTeamBoxIndex(this.playerAgent.team.id);
+    const distToBox = this.wrappedSampleDist(pCar.lastSampleIdx, playerBoxIdx);
+    const signedToBox = this.signedSampleDelta(pCar.lastSampleIdx, playerBoxIdx);
+    const sameTeamBusy = this.pitGuidedStage === 'entry' && this.isSameTeamBayBusy(this.playerAgent);
+    const pitSide = Math.sign(curSample.pitOffset) || CIRCUITS[this.config.circuitId].pitLaneRange.side;
+    const lookAhead = distToBox <= 8 ? 3 : 5;
+    const lookIdx = (pCar.lastSampleIdx + lookAhead) % total;
+    const lookSample = samples[lookIdx];
+    const targetLat = this.computePitTargetLateralOffset(
+      lookIdx,
+      playerBoxIdx,
+      this.pitGuidedStage,
+      pitSide,
+      sameTeamBusy
+    );
+    this.track.getPitLanePoint(lookSample, targetLat, _v2);
     _v1.subVectors(_v2, pCar.position);
     const targetHeading = Math.atan2(-_v1.x, -_v1.z);
     let angleDiff = targetHeading - pCar.heading;
@@ -3543,9 +3646,7 @@ export class RaceEngine {
     while (angleDiff < -Math.PI) angleDiff += Math.PI * 2;
     const steer = THREE.MathUtils.clamp(-angleDiff * 2.8, -1, 1);
 
-    const playerBoxIdx = this.getTeamBoxIndex(this.playerAgent.team.id);
-    const distToBox = this.wrappedSampleDist(pCar.lastSampleIdx, playerBoxIdx);
-    if (this.pitGuidedStage === 'entry' && distToBox <= 2.4) {
+    if (this.pitGuidedStage === 'entry' && distToBox <= 2.4 && !sameTeamBusy) {
       this.pitGuidedStage = 'box';
       this.pitBoxHasDamage =
         pCar.damage.frontWingLeft < 95 ||
@@ -3585,18 +3686,25 @@ export class RaceEngine {
       };
     }
 
-    if (this.pitGuidedStage === 'entry' && pitProg > 0.75) {
+    if (this.pitGuidedStage === 'entry' && !sameTeamBusy && (signedToBox < -3 || pitProg > 0.78)) {
       this.pitGuidedStage = 'exit';
     }
 
     const inSepPit = pCar.inPitLane || Math.abs(curSample.pitOffset) >= 3.2;
     let targetKmh = !inSepPit ? 115 : 78;
-    if (this.pitGuidedStage === 'entry' && inSepPit && distToBox <= 18) {
-      targetKmh = THREE.MathUtils.lerp(
-        16,
-        78,
-        THREE.MathUtils.clamp((distToBox - 2.4) / 15.6, 0, 1)
-      );
+    if (this.pitGuidedStage === 'entry' && inSepPit) {
+      if (sameTeamBusy && signedToBox > 0 && signedToBox <= 11.5) {
+        targetKmh =
+          signedToBox <= 5.5
+            ? 0
+            : THREE.MathUtils.lerp(0, 78, THREE.MathUtils.clamp((signedToBox - 5.5) / 6.0, 0, 1));
+      } else if (distToBox <= 18) {
+        targetKmh = THREE.MathUtils.lerp(
+          16,
+          78,
+          THREE.MathUtils.clamp((distToBox - 2.4) / 15.6, 0, 1)
+        );
+      }
     } else if (this.pitGuidedStage === 'exit' && pitProg > 0.8) {
       targetKmh = 135;
     }

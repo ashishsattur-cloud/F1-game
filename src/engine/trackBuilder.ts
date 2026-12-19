@@ -8,6 +8,11 @@ import {
   buildTrackSpline,
   CornerZone,
   isTInWrappedRange,
+  PIT_APRON_OUTER,
+  PIT_BARRIER_EXTRA,
+  PIT_BAY_OFFSET,
+  PIT_DIVIDER_OFFSET,
+  PIT_GARAGE_OFFSET,
   TrackSample,
   wrappedProgress,
 } from './trackSpline';
@@ -60,6 +65,11 @@ export interface BuiltTrack {
     tangentY: number;
   };
   getPitLaneCenter: (sample: TrackSample, target: THREE.Vector3) => THREE.Vector3;
+  getPitLanePoint: (
+    sample: TrackSample,
+    lateralFromFastLane: number,
+    target: THREE.Vector3
+  ) => THREE.Vector3;
   updateSpectators: (timeSec: number, excitement: number) => void;
   updateScenery: (
     timeSec: number,
@@ -95,6 +105,7 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
     bounds,
     findClosestSample,
     getPitLaneCenter,
+    getPitLanePoint,
   } = spline;
   const sampleCount = samples.length;
   const { minX, maxX, minZ, maxZ } = bounds;
@@ -104,7 +115,7 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
     if (!s.inPitZone || Math.sign(s.pitOffset) !== side) return 0;
     const absOff = Math.abs(s.pitOffset);
     if (absOff < 0.08) return 0;
-    return absOff + 5.6 * Math.min(1, absOff / 3.5);
+    return absOff + PIT_BARRIER_EXTRA * Math.min(1, absOff / 3.5);
   };
 
   // Build Continuous Ribbon Helper with UPWARD (+Y) Winding and Hairpin Anti-Bowtie Clamping
@@ -411,14 +422,22 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
     );
   }
 
-  // 5. Pit Lane Bypass Asphalt + Solid Deck
+  // 5. Pit Lane Fast Lane + Offset Team Working Apron + Solid Deck
+  const pitApronSide = circuit.pitLaneRange.side;
   const pitAsphaltMat = trackMat(asphaltMaterial.clone());
   pitAsphaltMat.polygonOffset = true;
   pitAsphaltMat.polygonOffsetFactor = -1;
   pitAsphaltMat.polygonOffsetUnits = -1;
+  const pitSepFilter = (s: TrackSample) =>
+    s.inPitZone && Math.abs(s.pitOffset) >= s.halfWidth + 5.4;
+  // Blend outer asphalt edge smoothly into the wide working apron along the separated pit straight
+  const pitOuterWidth = (s: TrackSample) => {
+    const t = THREE.MathUtils.smoothstep(Math.abs(s.pitOffset), s.halfWidth + 2.0, s.halfWidth + 7.2);
+    return THREE.MathUtils.lerp(5.2, PIT_APRON_OUTER, t);
+  };
   const pitGeo = buildRibbon(
-    (s) => s.pitOffset - 5.2,
-    (s) => s.pitOffset + 5.2,
+    (s) => (pitApronSide > 0 ? s.pitOffset - 5.2 : s.pitOffset - pitOuterWidth(s)),
+    (s) => (pitApronSide > 0 ? s.pitOffset + pitOuterWidth(s) : s.pitOffset + 5.2),
     0.022,
     0.08,
     (s) => s.inPitZone && Math.abs(s.pitOffset) > 0.55
@@ -429,8 +448,8 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
 
   const pitDeckMesh = new THREE.Mesh(
     buildRibbon(
-      (s) => s.pitOffset - 5.5,
-      (s) => s.pitOffset + 5.5,
+      (s) => (pitApronSide > 0 ? s.pitOffset - 5.5 : s.pitOffset - (pitOuterWidth(s) + 0.4)),
+      (s) => (pitApronSide > 0 ? s.pitOffset + (pitOuterWidth(s) + 0.4) : s.pitOffset + 5.5),
       -0.44,
       0.05,
       (s) => s.inPitZone && Math.abs(s.pitOffset) > 0.55
@@ -439,8 +458,7 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
   );
   group.add(pitDeckMesh);
 
-  // Subtle concrete working apron in front of garages (distinct from dark fast lane)
-  const pitApronSide = circuit.pitLaneRange.side;
+  // Distinct concrete working apron hosting offset team stop bays (clear of the fast lane!)
   const pitApronMat = trackMat(
     new THREE.MeshStandardMaterial({
       color: 0x262c36,
@@ -451,13 +469,17 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
       polygonOffsetUnits: -1,
     })
   );
-  const pitSepFilter = (s: TrackSample) =>
-    s.inPitZone && Math.abs(s.pitOffset) >= s.halfWidth + 6.4;
   group.add(
     new THREE.Mesh(
       buildRibbon(
-        (s) => (pitApronSide > 0 ? s.pitOffset + 0.9 : s.pitOffset - 5.2),
-        (s) => (pitApronSide > 0 ? s.pitOffset + 5.2 : s.pitOffset - 0.9),
+        (s) =>
+          pitApronSide > 0
+            ? s.pitOffset + PIT_DIVIDER_OFFSET + 0.14
+            : s.pitOffset - PIT_APRON_OUTER,
+        (s) =>
+          pitApronSide > 0
+            ? s.pitOffset + PIT_APRON_OUTER
+            : s.pitOffset - (PIT_DIVIDER_OFFSET + 0.14),
         0.029,
         0.1,
         pitSepFilter
@@ -466,7 +488,7 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
     )
   );
 
-  // Painted white fast-lane divider line between working pit boxes and fast lane
+  // Painted white fast-lane divider line separating through-traffic from offset team bays
   const pitDividerLineMat = trackMat(
     new THREE.MeshBasicMaterial({
       color: 0xf1f5f9,
@@ -479,8 +501,8 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
   group.add(
     new THREE.Mesh(
       buildRibbon(
-        (s) => s.pitOffset + pitApronSide * 0.72,
-        (s) => s.pitOffset + pitApronSide * 0.96,
+        (s) => s.pitOffset + pitApronSide * (PIT_DIVIDER_OFFSET - 0.12),
+        (s) => s.pitOffset + pitApronSide * (PIT_DIVIDER_OFFSET + 0.14),
         0.038,
         0.12,
         pitSepFilter
@@ -751,8 +773,10 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
     const gs = samples[gIdx];
     const yaw = Math.atan2(-gs.tangent.x, -gs.tangent.z);
 
-    // 1. Constructor Garage Building (shifted further outward for generous working apron)
-    const gPos = gs.point.clone().addScaledVector(gs.right, gs.pitOffset + garageSide * 9.0);
+    // 1. Constructor Garage Building (positioned behind the offset team stop bay apron)
+    const gPos = gs.point
+      .clone()
+      .addScaledVector(gs.right, gs.pitOffset + garageSide * PIT_GARAGE_OFFSET);
     const gGroup = new THREE.Group();
     gGroup.position.set(gPos.x, gPos.y, gPos.z);
     gGroup.rotation.y = yaw;
@@ -790,8 +814,10 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
 
     group.add(gGroup);
 
-    // 2. Team-Colored Painted Pit Box directly on the Garage Working Apron
-    const boxPos = gs.point.clone().addScaledVector(gs.right, gs.pitOffset);
+    // 2. Team-Colored Painted Pit Box offset cleanly onto the Garage Working Apron (beside the fast lane)
+    const boxPos = gs.point
+      .clone()
+      .addScaledVector(gs.right, gs.pitOffset + garageSide * PIT_BAY_OFFSET);
     const pitBoxMesh = new THREE.Mesh(
       trackGeo(new THREE.PlaneGeometry(4.8, 11.2)),
       trackMat(
@@ -830,10 +856,10 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
     boomGroup.position.copy(boxPos);
     boomGroup.rotation.y = yaw;
     const boomPost = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(0.14, 0.16, 4.6, 8)), archSteelMat);
-    boomPost.position.set(garageSide * 5.05, 2.3, 0);
+    boomPost.position.set(garageSide * 3.7, 2.3, 0);
     boomGroup.add(boomPost);
-    const boomArm = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(5.2, 0.18, 0.18)), archSteelMat);
-    boomArm.position.set(garageSide * 2.55, 4.5, 0);
+    const boomArm = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(3.9, 0.18, 0.18)), archSteelMat);
+    boomArm.position.set(garageSide * 1.9, 4.5, 0);
     boomGroup.add(boomArm);
     const boomBoard = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(2.6, 0.9, 0.14)), signMat);
     boomBoard.position.set(garageSide * 0.6, 4.05, 0);
@@ -1337,6 +1363,12 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
         const pdx = px - x;
         const pdz = pz - z;
         if (pdx * pdx + pdz * pdz < minPitSq) return true;
+        const pSign = Math.sign(s.pitOffset);
+        const bx = p.x + s.right.x * (s.pitOffset + pSign * PIT_BAY_OFFSET);
+        const bz = p.z + s.right.z * (s.pitOffset + pSign * PIT_BAY_OFFSET);
+        const bdx = bx - x;
+        const bdz = bz - z;
+        if (bdx * bdx + bdz * bdz < minPitSq) return true;
       }
     }
     return false;
@@ -2032,6 +2064,11 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
           const pdz = sj.point.z + sj.right.z * sj.pitOffset - pz;
           const pClr = 5.2 + clearanceExtra;
           if (pdx * pdx + pdz * pdz < pClr * pClr) return false;
+          const pSign = Math.sign(sj.pitOffset);
+          const bdx = sj.point.x + sj.right.x * (sj.pitOffset + pSign * PIT_BAY_OFFSET) - px;
+          const bdz = sj.point.z + sj.right.z * (sj.pitOffset + pSign * PIT_BAY_OFFSET) - pz;
+          const bClr = 7.4 + clearanceExtra;
+          if (bdx * bdx + bdz * bdz < bClr * bClr) return false;
         }
       }
       return true;
@@ -3398,6 +3435,7 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
     bounds: { minX, maxX, minZ, maxZ },
     findClosestSample,
     getPitLaneCenter,
+    getPitLanePoint,
     updateSpectators,
     updateScenery,
     dispose: () => {
