@@ -27,6 +27,7 @@ export interface MultiplayerLobbyPlayer {
   gridSlot: number;
   isHost: boolean;
   micActive?: boolean;
+  inRace?: boolean;
 }
 
 export interface MultiplayerStandingEntry {

@@ -26,6 +26,7 @@ export const PlayerSchema = schema(
     gridSlot: t.uint8().default(1),
     isHost: t.boolean().default(false),
     micActive: t.boolean().default(false),
+    inRace: t.boolean().default(false),
   },
   'PlayerSchema'
 );

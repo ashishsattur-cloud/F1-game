@@ -592,6 +592,7 @@ export interface RaceLaunchConfig {
   weekendTarget?: 'quick_race' | 'career_race';
   weekendLaps?: number;
   multiplayer?: MultiplayerRaceLaunchPayload;
+  spectateOnly?: boolean;
   teamAdminConfig?: TeamAdminConfig;
 }
 

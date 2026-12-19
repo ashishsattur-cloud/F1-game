@@ -403,6 +403,8 @@ export class RaceEngine {
 
   // Online Multiplayer Sync State
   private isMultiplayer = false;
+  private spectateOnly = false;
+  private spectateAutoPicked = false;
   private playerDnfDisabled = false;
   private mpHooks?: RaceEngineMultiplayerHooks;
   private mpServerCountdownLights = 0;
@@ -440,6 +442,7 @@ export class RaceEngine {
     this.onLeaderboardToggle = onLeaderboardToggle;
     this.mpHooks = mpHooks;
     this.isMultiplayer = config.mode === 'multiplayer_race' && Boolean(config.multiplayer);
+    this.spectateOnly = this.isMultiplayer && Boolean(config.spectateOnly);
     this.playerDnfDisabled =
       this.isMultiplayer && Boolean(config.multiplayer?.room.settings.disablePlayerDnf);
 
@@ -527,6 +530,13 @@ export class RaceEngine {
 
     // Spawn 10-Car Grid
     this.spawnGrid();
+
+    if (this.spectateOnly) {
+      this.racePhase =
+        config.multiplayer?.room.status === 'racing' ? 'racing' : 'countdown';
+      this.spectateTargetId = this.pickDefaultPostFinishSpectateTarget();
+      this.camInitialized = false;
+    }
 
     if (!this.isSoftwareGl) {
       this.renderer.compile(this.scene, this.camera);
@@ -1360,7 +1370,11 @@ export class RaceEngine {
   }
 
   private isSpectatingMode(): boolean {
-    return this.racePhase === 'dnf' || (this.isMultiplayer && this.racePhase === 'finished');
+    return (
+      this.spectateOnly ||
+      this.racePhase === 'dnf' ||
+      (this.isMultiplayer && this.racePhase === 'finished')
+    );
   }
 
   private pickDefaultPostFinishSpectateTarget(): string {
@@ -2088,7 +2102,7 @@ export class RaceEngine {
 
     for (const remote of snap.cars) {
       const agent = this.racers.find((r) => r.id === remote.id);
-      if (!agent || agent.isPlayer) continue;
+      if (!agent || (agent.isPlayer && !this.spectateOnly)) continue;
 
       const wasRetired = agent.car.retired;
 
@@ -2205,10 +2219,16 @@ export class RaceEngine {
         this.handleAiRetirement(agent);
       }
     }
+
+    if (this.spectateOnly && !this.spectateAutoPicked) {
+      this.spectateAutoPicked = true;
+      this.spectateTargetId = this.pickDefaultPostFinishSpectateTarget();
+      this.camInitialized = false;
+    }
   }
 
   public applyMultiplayerCollision(event: MultiplayerImpulseEvent) {
-    if (!this.isMultiplayer || !this.playerAgent || this.disposed) return;
+    if (!this.isMultiplayer || this.spectateOnly || !this.playerAgent || this.disposed) return;
     if (this.mpHooks?.localUid && event.targetUid !== this.mpHooks.localUid) return;
     const pCar = this.playerAgent.car;
     if (pCar.retired || this.playerAgent.finished || this.racePhase === 'finished') return;
@@ -2284,7 +2304,7 @@ export class RaceEngine {
   }
 
   private sendMultiplayerTelemetryNow() {
-    if (!this.isMultiplayer || !this.mpHooks || !this.playerAgent) return;
+    if (!this.isMultiplayer || this.spectateOnly || !this.mpHooks || !this.playerAgent) return;
     const p = this.playerAgent;
     const c = p.car;
     this.mpHooks.onSendTelemetry({
@@ -5004,8 +5024,8 @@ export class RaceEngine {
 
         for (let s = 0; s < subSteps; s++) {
           for (const agent of this.racers) {
-            // Remote cars in multiplayer are dead-reckoned/interpolated smoothly from server snapshots
-            if (this.isMultiplayer && !agent.isPlayer) {
+            // Remote cars (and local car during Watch Live spectateOnly) are driven by server snapshots
+            if (this.isMultiplayer && (!agent.isPlayer || this.spectateOnly)) {
               continue;
             }
 

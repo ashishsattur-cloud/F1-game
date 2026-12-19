@@ -400,6 +400,10 @@ export class ApexRaceRoom extends Room<{
       this.returnRoomToLobby(client);
     });
 
+    this.onMessage('watch:request', (client) => {
+      this.handleWatchRequest(client);
+    });
+
     this.onMessage('race:telemetry', (client, msg: { frame?: ClientTelemetryFrame }) => {
       if (msg?.frame) {
         this.ingestTelemetry(client, msg.frame);
@@ -519,6 +523,7 @@ export class ApexRaceRoom extends Room<{
     if (p) {
       p.connected = false;
       p.micActive = false;
+      p.inRace = false;
       this.broadcastRoomState();
     }
 
@@ -539,11 +544,17 @@ export class ApexRaceRoom extends Room<{
     }
     if (p) {
       p.connected = true;
+      this.syncPlayersInRaceFlags();
       this.broadcastRoomState();
       if (this.chatHistory.length > 0) {
         client.send('chat:history', { messages: this.chatHistory });
       }
-      if (this.state.status === 'countdown' || this.state.status === 'racing') {
+      const stillActiveInRace =
+        Boolean(runtime) && !runtime!.telemetry.finished && !runtime!.telemetry.retired;
+      if (
+        stillActiveInRace &&
+        (this.state.status === 'countdown' || this.state.status === 'racing')
+      ) {
         client.send('race:start', {
           room: this.buildRoomStateSnapshot(),
           gridOrder: this.buildGridOrder(),
@@ -811,6 +822,7 @@ export class ApexRaceRoom extends Room<{
         gridSlot: p.gridSlot,
         isHost: p.uid === this.state.hostUid,
         micActive: p.micActive,
+        inRace: Boolean(p.inRace),
       }));
 
     return {
@@ -833,6 +845,37 @@ export class ApexRaceRoom extends Room<{
       fastestLapTime: this.state.fastestLapTime > 0 ? this.state.fastestLapTime : null,
       results: this.results,
     };
+  }
+
+  private syncPlayersInRaceFlags(): boolean {
+    const activePhase = this.state.status === 'countdown' || this.state.status === 'racing';
+    let changed = false;
+    for (const p of this.state.players.values()) {
+      const rt = this.runtimePlayers.get(p.uid);
+      const nextInRace = Boolean(
+        activePhase &&
+          p.connected &&
+          rt &&
+          !rt.telemetry.finished &&
+          !rt.telemetry.retired
+      );
+      if (p.inRace !== nextInRace) {
+        p.inRace = nextInRace;
+        changed = true;
+      }
+    }
+    return changed;
+  }
+
+  private handleWatchRequest(client: Client) {
+    if (this.state.status !== 'countdown' && this.state.status !== 'racing') {
+      client.send('room:error', { message: 'No active race is currently running in this room.' });
+      return;
+    }
+    client.send('race:watch', {
+      room: this.buildRoomStateSnapshot(),
+      gridOrder: this.buildGridOrder(),
+    });
   }
 
   private broadcastRoomState() {
@@ -1048,6 +1091,7 @@ export class ApexRaceRoom extends Room<{
     });
 
     this.aiAgents = aiAgents;
+    this.syncPlayersInRaceFlags();
     this.broadcast('race:start', {
       room: this.buildRoomStateSnapshot(),
       gridOrder,
@@ -1077,6 +1121,7 @@ export class ApexRaceRoom extends Room<{
 
     for (const p of this.state.players.values()) {
       p.ready = p.uid === this.state.hostUid;
+      p.inRace = false;
     }
 
     this.broadcastRoomState();
@@ -1237,6 +1282,10 @@ export class ApexRaceRoom extends Room<{
     runtime.lastTelemetryAcceptedAtMs = nowMs;
     runtime.gapExtrapolatedSec = 0;
 
+    if (this.syncPlayersInRaceFlags()) {
+      this.broadcastRoomState();
+    }
+
     if (
       nextBestLap !== null &&
       (this.state.fastestLapTime === 0 || nextBestLap < this.state.fastestLapTime)
@@ -1328,6 +1377,7 @@ export class ApexRaceRoom extends Room<{
         })
       ) {
         this.state.status = 'finished';
+        this.syncPlayersInRaceFlags();
         const standings = this.computeRoomStandings();
         this.results = standings;
         this.state.resultsJson = JSON.stringify(standings);

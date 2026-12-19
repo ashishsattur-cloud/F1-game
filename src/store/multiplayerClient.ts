@@ -23,6 +23,7 @@ export interface MultiplayerClientListener {
     pingMs: number
   ) => void;
   onRaceStart?: (payload: MultiplayerRaceLaunchPayload) => void;
+  onRaceWatch?: (payload: MultiplayerRaceLaunchPayload) => void;
   onRaceSnapshot?: (
     snap: Extract<MultiplayerServerMessage, { type: 'race:snapshot' }>
   ) => void;
@@ -78,6 +79,7 @@ function mapSchemaToRoomState(state: ApexRoomSchemaType): MultiplayerRoomState {
       gridSlot: Number(p.gridSlot) || 1,
       isHost: p.uid === state.hostUid,
       micActive: Boolean(p.micActive),
+      inRace: Boolean(p.inRace),
     });
   });
   players.sort((a, b) => a.gridSlot - b.gridSlot);
@@ -372,6 +374,10 @@ class ColyseusMultiplayerClient {
     this.room?.send('room:return_lobby');
   }
 
+  public requestWatchRace() {
+    this.room?.send('watch:request');
+  }
+
   public sendTelemetry(frame: ClientTelemetryFrame) {
     if (!this.room) return;
     const now = performance.now();
@@ -492,6 +498,14 @@ class ColyseusMultiplayerClient {
       this.emitRoomState(payload.room);
       for (const l of this.listeners) {
         l.onRaceStart?.(payload);
+      }
+    });
+
+    room.onMessage('race:watch', (payload: MultiplayerRaceLaunchPayload) => {
+      this.currentRoom = payload.room;
+      this.emitRoomState(payload.room);
+      for (const l of this.listeners) {
+        l.onRaceWatch?.(payload);
       }
     });
 

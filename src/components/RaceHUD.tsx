@@ -128,6 +128,7 @@ export default function RaceHUD({
   onReturnToMultiplayerRoom,
 }: RaceHUDProps) {
   const isMultiplayer = config.mode === 'multiplayer_race';
+  const isSpectateOnly = isMultiplayer && Boolean(config.spectateOnly);
   const isTestDrive = config.mode === 'test_drive';
   const isQualifying = config.mode === 'qualifying';
   const mountRef = useRef<HTMLDivElement>(null);
@@ -2480,9 +2481,9 @@ export default function RaceHUD({
         </div>
       )}
 
-      {/* Multiplayer Post-Finish Live Broadcast Spectator Dock (Non-Blocking) */}
+      {/* Multiplayer Post-Finish / Watch Live Broadcast Spectator Dock (Non-Blocking) */}
       {isMultiplayer &&
-        finishSummary &&
+        (finishSummary || isSpectateOnly) &&
         !showMpClassification &&
         !showPostRaceAnalytics && (
         <div className="absolute inset-x-0 bottom-4 z-30 flex justify-center px-3 sm:px-6 pointer-events-none">
@@ -2490,20 +2491,28 @@ export default function RaceHUD({
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div className="flex items-center gap-3">
                 <div className="w-9 h-9 rounded-lg bg-amber-500/15 border border-amber-400/40 flex items-center justify-center shrink-0">
-                  {finishSummary.position === 1 ? (
+                  {finishSummary?.position === 1 ? (
                     <Trophy className="w-5 h-5 text-amber-400" />
                   ) : (
                     <Flag className="w-5 h-5 text-cyan-300" />
                   )}
                 </div>
                 <div>
-                  <div className="text-[11px] font-mono uppercase tracking-wider text-amber-300 font-semibold">
-                    Finished P{finishSummary.position} · Official
+                  <div
+                    className={`text-[11px] font-mono uppercase tracking-wider font-semibold ${
+                      isSpectateOnly && !finishSummary ? 'text-emerald-400' : 'text-amber-300'
+                    }`}
+                  >
+                    {isSpectateOnly && !finishSummary
+                      ? 'Watch Live · Broadcast'
+                      : `Finished P${finishSummary?.position ?? '-'} · Official`}
                   </div>
                   <div className="text-xs text-slate-300 font-mono">
-                    {finishSummary.waitingForFinishers
-                      ? 'Other drivers still racing — watching live'
-                      : 'All drivers finished — final classification locked'}
+                    {isSpectateOnly && !finishSummary
+                      ? 'Live feed — switch cars or return to Room anytime'
+                      : finishSummary?.waitingForFinishers
+                        ? 'Other drivers still racing — watching live'
+                        : 'All drivers finished — final classification locked'}
                   </div>
                 </div>
               </div>
@@ -2593,21 +2602,25 @@ export default function RaceHUD({
               )}
 
               <div className="flex flex-wrap items-center gap-1.5">
-                <button
-                  type="button"
-                  onClick={() => setShowMpClassification(true)}
-                  className="px-3 py-1.5 bg-[#1B202C] hover:bg-[#252c3b] border border-white/15 text-white text-[11px] font-semibold uppercase tracking-wide rounded-md cursor-pointer whitespace-nowrap"
-                >
-                  Standings
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setShowPostRaceAnalytics(true)}
-                  className="px-3 py-1.5 bg-[#1B202C] hover:bg-[#252c3b] border border-cyan-500/40 text-cyan-200 text-[11px] font-semibold uppercase tracking-wide rounded-md cursor-pointer flex items-center gap-1 whitespace-nowrap"
-                >
-                  <Activity className="w-3.5 h-3.5" />
-                  Analytics
-                </button>
+                {!isSpectateOnly && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => setShowMpClassification(true)}
+                      className="px-3 py-1.5 bg-[#1B202C] hover:bg-[#252c3b] border border-white/15 text-white text-[11px] font-semibold uppercase tracking-wide rounded-md cursor-pointer whitespace-nowrap"
+                    >
+                      Standings
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setShowPostRaceAnalytics(true)}
+                      className="px-3 py-1.5 bg-[#1B202C] hover:bg-[#252c3b] border border-cyan-500/40 text-cyan-200 text-[11px] font-semibold uppercase tracking-wide rounded-md cursor-pointer flex items-center gap-1 whitespace-nowrap"
+                    >
+                      <Activity className="w-3.5 h-3.5" />
+                      Analytics
+                    </button>
+                  </>
+                )}
                 {onReturnToMultiplayerRoom && (
                   <button
                     type="button"

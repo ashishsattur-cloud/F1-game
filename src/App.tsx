@@ -407,6 +407,27 @@ export default function App() {
           void updateDriverPresence(myUid, 'in_race', true);
         }
       },
+      onRaceWatch: (payload) => {
+        const myUid = accountMetaRef.current?.uid;
+        const myEntry = payload.gridOrder.find((g) => g.uid === myUid);
+        const watchCfg: RaceLaunchConfig = {
+          mode: 'multiplayer_race',
+          circuitId: payload.room.settings.circuitId,
+          teamId: myEntry?.teamId ?? careerRef.current.teamId,
+          laps: payload.room.settings.laps,
+          weatherPreset: payload.room.settings.weatherPreset,
+          startingCompound: myEntry?.startingCompound ?? 'medium',
+          gridStartPosition: myEntry?.gridSlot ?? 1,
+          driverName: myEntry?.name ?? careerRef.current.driverName,
+          driverCode: myEntry?.code ?? careerRef.current.driverCode,
+          driverNumber: myEntry?.number ?? careerRef.current.driverNumber,
+          multiplayer: payload,
+          spectateOnly: true,
+        };
+        setLastCareerPayout(null);
+        setRaceSessionKey((k) => k + 1);
+        setActiveRace(watchCfg);
+      },
     });
   }, []);
 
@@ -715,10 +736,6 @@ export default function App() {
   };
 
   const handleReturnToMultiplayerRoom = () => {
-    const room = multiplayerClient.getRoom();
-    if (room && accountMetaRef.current && room.hostUid === accountMetaRef.current.uid) {
-      multiplayerClient.returnToLobby();
-    }
     setPaddockTab('multiplayer');
     setActiveRace(null);
     if (accountMetaRef.current) {

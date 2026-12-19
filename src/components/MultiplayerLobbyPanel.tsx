@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from 'react';
 import {
   Check,
   Copy,
+  Eye,
   Flag,
   LogOut,
   Mic,
@@ -788,6 +789,11 @@ export default function MultiplayerLobbyPanel({
                         </span>
                         {!p.connected ? (
                           <span className="text-amber-400">OFFLINE</span>
+                        ) : p.inRace ? (
+                          <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/40 text-emerald-400 font-semibold">
+                            <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
+                            IN RACE
+                          </span>
                         ) : p.ready ? (
                           <span className="text-emerald-400 font-semibold">READY</span>
                         ) : (
@@ -1002,19 +1008,37 @@ export default function MultiplayerLobbyPanel({
 
             <div className="pt-1 space-y-2">
               {room.status !== 'lobby' ? (
-                isHost ? (
-                  <button
-                    onClick={() => multiplayerClient.returnToLobby()}
-                    className="w-full py-2.5 px-4 rounded-md bg-amber-600 hover:bg-amber-500 text-white text-xs font-semibold uppercase tracking-wide flex items-center justify-center gap-2 cursor-pointer transition-colors"
-                  >
-                    <Flag className="w-4 h-4" />
-                    Unlock Lobby for Rematch
-                  </button>
-                ) : (
-                  <div className="w-full py-2.5 px-4 rounded-md bg-slate-800/90 border border-white/10 text-slate-300 text-xs font-semibold uppercase tracking-wide text-center">
-                    Session Finishing · Waiting for Host Rematch
-                  </div>
-                )
+                <>
+                  {(room.status === 'countdown' || room.status === 'racing') &&
+                    room.players.some((p) => p.inRace) && (
+                      <button
+                        type="button"
+                        onClick={() => multiplayerClient.requestWatchRace()}
+                        className="w-full py-2.5 px-4 rounded-md bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold uppercase tracking-wide flex items-center justify-center gap-2 cursor-pointer transition-colors"
+                      >
+                        <Eye className="w-4 h-4" />
+                        Watch Live
+                      </button>
+                    )}
+                  {isHost ? (
+                    <button
+                      type="button"
+                      onClick={() => multiplayerClient.returnToLobby()}
+                      className="w-full py-2.5 px-4 rounded-md bg-amber-600 hover:bg-amber-500 text-white text-xs font-semibold uppercase tracking-wide flex items-center justify-center gap-2 cursor-pointer transition-colors"
+                    >
+                      <Flag className="w-4 h-4" />
+                      {room.players.some((p) => p.inRace)
+                        ? 'End Race & Unlock Lobby'
+                        : 'Unlock Lobby for Rematch'}
+                    </button>
+                  ) : (
+                    <div className="w-full py-2.5 px-4 rounded-md bg-slate-800/90 border border-white/10 text-slate-300 text-xs font-semibold uppercase tracking-wide text-center">
+                      {room.players.some((p) => p.inRace)
+                        ? 'Race In Progress · Waiting for Finishers'
+                        : 'Session Finished · Waiting for Host Rematch'}
+                    </div>
+                  )}
+                </>
               ) : isHost ? (
                 <button
                   onClick={() => multiplayerClient.startRace()}
