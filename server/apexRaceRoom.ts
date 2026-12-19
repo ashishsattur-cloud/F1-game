@@ -337,6 +337,10 @@ export class ApexRaceRoom extends Room<{
     state.settings.weatherPreset = sanitizeWeatherPreset(settingsPatch.weatherPreset ?? 'dynamic');
     state.settings.fillWithAi =
       settingsPatch.fillWithAi !== undefined ? Boolean(settingsPatch.fillWithAi) : true;
+    state.settings.disablePlayerDnf =
+      settingsPatch.disablePlayerDnf !== undefined
+        ? Boolean(settingsPatch.disablePlayerDnf)
+        : false;
     state.countdownLights = 0;
     state.weatherPhase =
       state.settings.weatherPreset === 'dynamic' ? 'clear' : state.settings.weatherPreset;
@@ -599,6 +603,9 @@ export class ApexRaceRoom extends Room<{
     if (patch.fillWithAi !== undefined) {
       this.state.settings.fillWithAi = Boolean(patch.fillWithAi);
     }
+    if (patch.disablePlayerDnf !== undefined) {
+      this.state.settings.disablePlayerDnf = Boolean(patch.disablePlayerDnf);
+    }
 
     this.broadcastRoomState();
   }
@@ -705,6 +712,7 @@ export class ApexRaceRoom extends Room<{
         laps: this.state.settings.laps,
         weatherPreset: this.state.settings.weatherPreset as WeatherPreset,
         fillWithAi: this.state.settings.fillWithAi,
+        disablePlayerDnf: this.state.settings.disablePlayerDnf,
       },
       players,
       countdownLights: this.state.countdownLights,
@@ -1068,9 +1076,14 @@ export class ApexRaceRoom extends Room<{
         prev.pitStops,
         Math.min(20, Math.round(cleanNum(frame.pitStops, 0, 20, prev.pitStops)))
       ),
-      retired: prev.retired || Boolean(frame.retired),
-      dnfReason:
-        typeof frame.dnfReason === 'string' ? frame.dnfReason.slice(0, 60) : prev.dnfReason,
+      retired: this.state.settings.disablePlayerDnf
+        ? false
+        : prev.retired || Boolean(frame.retired),
+      dnfReason: this.state.settings.disablePlayerDnf
+        ? null
+        : typeof frame.dnfReason === 'string'
+          ? frame.dnfReason.slice(0, 60)
+          : prev.dnfReason,
       finished: isFinished,
       finishTime,
       damage: {

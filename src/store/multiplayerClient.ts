@@ -98,6 +98,7 @@ function mapSchemaToRoomState(state: ApexRoomSchemaType): MultiplayerRoomState {
       laps: Number(state.settings?.laps) || 3,
       weatherPreset: (state.settings?.weatherPreset as WeatherPreset) || 'dynamic',
       fillWithAi: Boolean(state.settings?.fillWithAi ?? true),
+      disablePlayerDnf: Boolean(state.settings?.disablePlayerDnf ?? false),
     },
     players,
     countdownLights: Number(state.countdownLights) || 0,

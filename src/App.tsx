@@ -707,11 +707,7 @@ export default function App() {
   };
 
   const handleExitRace = () => {
-    if (activeRaceRef.current?.mode === 'test_drive') {
-      setPaddockTab('team_admin');
-    } else {
-      setPaddockTab(currentHubTab);
-    }
+    setPaddockTab(currentHubTab);
     setActiveRace(null);
     if (accountMetaRef.current) {
       void updateDriverPresence(accountMetaRef.current.uid, 'in_paddock', true);
@@ -859,17 +855,14 @@ export default function App() {
   }
 
   const handleLaunchConfiguredRace = (cfg: RaceLaunchConfig) => {
-    const adminCfg = careerRef.current.teamAdminConfig;
-    const shouldApplyAdmin =
-      cfg.mode === 'test_drive' ||
-      (cfg.mode !== 'multiplayer_race' && Boolean(adminCfg?.useCustomCarInRaces));
     const withRival: RaceLaunchConfig =
       cfg.mode === 'career_race' && !cfg.rivalDriverCode
         ? { ...cfg, rivalDriverCode: careerRef.current.rival?.driverCode ?? null }
         : cfg;
-    const finalCfg: RaceLaunchConfig = shouldApplyAdmin
-      ? { ...withRival, teamAdminConfig: withRival.teamAdminConfig ?? adminCfg }
-      : withRival;
+    const finalCfg: RaceLaunchConfig = {
+      ...withRival,
+      teamAdminConfig: undefined,
+    };
     setLastCareerPayout(null);
     setRaceSessionKey((k) => k + 1);
     setActiveRace(finalCfg);

@@ -340,10 +340,10 @@ export function buildTrackSpline(circuit: CircuitDefinition): TrackSplineData {
     let pitOffset = 0;
     if (inPitZone) {
       const pProg = wrappedProgress(t, circuit.pitLaneRange.entryT, circuit.pitLaneRange.exitT);
-      const enterEase = THREE.MathUtils.smoothstep(pProg, 0, 0.24);
-      const exitEase = 1 - THREE.MathUtils.smoothstep(pProg, 0.76, 1.0);
+      const enterEase = THREE.MathUtils.smoothstep(pProg, 0, 0.28);
+      const exitEase = 1 - THREE.MathUtils.smoothstep(pProg, 0.72, 1.0);
       const ramp = enterEase * exitEase;
-      pitOffset = circuit.pitLaneRange.side * (localHalfWidth + 7.5) * ramp;
+      pitOffset = circuit.pitLaneRange.side * (localHalfWidth + 11.2) * ramp;
     }
 
     if (p.x < minX) minX = p.x;

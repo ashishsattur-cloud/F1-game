@@ -414,6 +414,21 @@ export default function RaceHUD({
     engineRef.current?.setPitStrategy(telemetry.nextPitCompound, !telemetry.repairInPit);
   };
 
+  const pitHudStage = telemetry?.pitStopHud?.stage ?? 'none';
+  useEffect(() => {
+    if (pitHudStage !== 'box' && pitHudStage !== 'ready_release') return;
+    const onPitReleaseKeyDown = (e: KeyboardEvent) => {
+      if (e.repeat) return;
+      if (document.activeElement?.tagName === 'INPUT') return;
+      if (e.code === 'Space' || e.code === 'Enter') {
+        e.preventDefault();
+        engineRef.current?.triggerPitRelease();
+      }
+    };
+    window.addEventListener('keydown', onPitReleaseKeyDown);
+    return () => window.removeEventListener('keydown', onPitReleaseKeyDown);
+  }, [pitHudStage]);
+
   const commitDnfResultOnce = () => {
     if (dnfSummary && !finishedHandledRef.current) {
       finishedHandledRef.current = true;
@@ -919,73 +934,6 @@ export default function RaceHUD({
             </div>
           )}
 
-          {telemetry.racePhase === 'pitting' && (() => {
-            const p01 = Math.max(0, Math.min(1, 1 - telemetry.pitServingTimer / telemetry.pitTotalTime));
-            const phaseLabel =
-              p01 < 0.28
-                ? 'JACKS UP · WHEEL GUNS'
-                : p01 < 0.42
-                  ? 'OLD TIRES OFF'
-                  : p01 < 0.62
-                    ? `MOUNTING ${TIRE_COMPOUND_SPECS[telemetry.nextPitCompound].label.toUpperCase()}`
-                    : p01 < 0.84
-                      ? 'TORQUE GREEN · JACKS DOWN'
-                      : 'GO · RELEASE';
-            return (
-              <div className="bg-[#0B0D11]/95 border border-[#E10600] rounded-lg px-5 py-2.5 text-center">
-                <div className="font-display text-sm font-bold text-white uppercase">
-                  {telemetry.playerTeamShortName} Pit Crew Servicing · {telemetry.pitServingTimer.toFixed(1)}s
-                </div>
-                <div className="font-mono text-[10px] tracking-wider text-emerald-300 mt-0.5">
-                  {phaseLabel}
-                </div>
-                <div className="w-56 h-1.5 bg-slate-800 rounded mt-1.5 overflow-hidden mx-auto">
-                  <div
-                    className={`h-full ${p01 >= 0.62 ? 'bg-emerald-400' : 'bg-[#E10600]'}`}
-                    style={{ width: `${p01 * 100}%` }}
-                  />
-                </div>
-              </div>
-            );
-          })()}
-
-          {(telemetry.inPitLane || telemetry.racePhase === 'pitting') &&
-            telemetry.racePhase !== 'finished' &&
-            telemetry.racePhase !== 'dnf' && (
-            <div className="pointer-events-auto bg-[#0B0D11]/95 border border-white/20 rounded-xl px-3.5 py-2.5 shadow-2xl space-y-1.5">
-              <div className="flex items-center justify-between gap-4 text-[10px] font-mono uppercase tracking-wider text-slate-300">
-                <span>In-Pit Tire Selection ({telemetry.playerTeamShortName} Bay)</span>
-                <span className="text-amber-300">Click or Keys 1–5</span>
-              </div>
-              <div className="grid grid-cols-5 gap-1.5">
-                {(Object.keys(TIRE_COMPOUND_SPECS) as TireCompound[]).map((comp, idx) => {
-                  const spec = TIRE_COMPOUND_SPECS[comp];
-                  const active = telemetry.nextPitCompound === comp;
-                  return (
-                    <button
-                      key={comp}
-                      onClick={() => handlePitCompoundSelect(comp)}
-                      className={`px-2.5 py-1.5 rounded border text-center cursor-pointer transition-colors ${
-                        active
-                          ? 'bg-[#1B202C] border-white text-white'
-                          : 'bg-[#131720] border-white/10 text-slate-300 hover:border-white/35'
-                      }`}
-                    >
-                      <div className="flex items-center justify-center gap-1">
-                        <span
-                          className="w-2.5 h-2.5 rounded-full inline-block"
-                          style={{ backgroundColor: spec.color }}
-                        />
-                        <span className="font-mono text-xs font-bold">{spec.short}</span>
-                      </div>
-                      <div className="font-mono text-[9px] text-slate-400">Key {idx + 1}</div>
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-          )}
-
           <div className="flex items-center gap-2">
             {telemetry.pitLimiter && telemetry.racePhase !== 'pitting' && (
               <div className="bg-amber-500 text-black font-mono text-xs font-bold px-3 py-1 rounded">
@@ -1024,6 +972,247 @@ export default function RaceHUD({
           </div>
         </div>
       )}
+
+      {/* Bottom-Center: F1 Broadcast Pit Stop Console & Post-Release Timing Toast */}
+      {telemetry &&
+        !replayActive &&
+        telemetry.podiumCeremonyMode === 'none' &&
+        telemetry.racePhase !== 'finished' &&
+        telemetry.racePhase !== 'dnf' &&
+        telemetry.pitStopHud &&
+        (telemetry.pitStopHud.stage !== 'none' || telemetry.pitStopHud.lastStopSummary) && (() => {
+          const pitHud = telemetry.pitStopHud;
+          const stageLabel =
+            pitHud.stage === 'entry'
+              ? 'PIT ENTRY · AUTOPILOT'
+              : pitHud.stage === 'box'
+                ? 'IN BOX · SERVICING'
+                : pitHud.stage === 'ready_release'
+                  ? 'ALL LOCKED · RELEASE'
+                  : 'PIT EXIT · LIMITER';
+          const gantryLabel =
+            pitHud.gantryState === 'green'
+              ? 'GREEN · GO NOW'
+              : pitHud.gantryState === 'amber'
+                ? 'AMBER · TORQUE'
+                : pitHud.gantryState === 'red'
+                  ? 'RED · SERVICING'
+                  : 'STANDBY · 80 KM/H';
+
+          return (
+            <div className="fixed bottom-5 left-1/2 -translate-x-1/2 z-20 flex flex-col items-center gap-2 pointer-events-none">
+              {pitHud.lastStopSummary && pitHud.stage === 'exit' && (
+                <div className="bg-[#0B0D11]/95 border border-emerald-400/70 rounded-lg px-4 py-1.5 flex items-center gap-3 shadow-2xl">
+                  <span className="font-mono text-[10px] font-bold uppercase tracking-wider text-emerald-300">
+                    {pitHud.lastStopSummary.grade} STOP
+                  </span>
+                  <span className="font-mono text-sm font-bold text-white tabular-nums">
+                    {pitHud.lastStopSummary.totalSec.toFixed(2)}s
+                  </span>
+                  <span className="font-mono text-[10px] text-slate-300 tabular-nums">
+                    React {pitHud.lastStopSummary.reactionSec.toFixed(2)}s
+                  </span>
+                </div>
+              )}
+
+              {pitHud.lastStopSummary && pitHud.stage === 'none' && (
+                <div className="bg-[#0B0D11]/95 border border-emerald-400/70 rounded-lg px-4 py-2 flex items-center gap-3 shadow-2xl">
+                  <span className="font-mono text-[10px] font-bold uppercase tracking-wider text-emerald-300">
+                    {pitHud.lastStopSummary.grade} STOP
+                  </span>
+                  <span className="font-mono text-base font-bold text-white tabular-nums">
+                    {pitHud.lastStopSummary.totalSec.toFixed(2)}s
+                  </span>
+                  <span className="font-mono text-[10px] text-slate-300 tabular-nums">
+                    React {pitHud.lastStopSummary.reactionSec.toFixed(2)}s
+                  </span>
+                </div>
+              )}
+
+              {pitHud.stage !== 'none' && (
+                <div className="pointer-events-auto w-[460px] max-w-[92vw] bg-[#0B0D11]/95 border border-white/20 rounded-xl px-4 py-3 shadow-2xl space-y-2.5">
+                  <div className="flex items-center justify-between gap-3 border-b border-white/10 pb-2">
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-2">
+                        <span className="font-display text-sm font-bold text-white uppercase tracking-wide">
+                          {telemetry.playerTeamShortName} Pit Box
+                        </span>
+                        {pitHud.repairQueued && (
+                          <span className="bg-amber-500/20 border border-amber-400/50 text-amber-300 font-mono text-[9px] font-bold px-1.5 py-0.5 rounded uppercase">
+                            Wing Repair
+                          </span>
+                        )}
+                      </div>
+                      <div className="font-mono text-[10px] text-slate-300 tracking-wider mt-0.5">
+                        {stageLabel}
+                      </div>
+                    </div>
+                    <div className="text-right">
+                      <div className="font-mono text-xl font-bold text-white tabular-nums leading-none">
+                        {pitHud.stage === 'entry' || pitHud.stage === 'exit'
+                          ? `${Math.round(telemetry.speedKmh)} KM/H`
+                          : `${pitHud.elapsedSec.toFixed(2)}s`}
+                      </div>
+                      <div className="font-mono text-[10px] text-slate-400 tabular-nums mt-0.5">
+                        {pitHud.stage === 'box'
+                          ? `Est ${pitHud.estimatedTotalSec.toFixed(2)}s`
+                          : pitHud.stage === 'ready_release'
+                            ? `Auto in ${pitHud.releaseWindowRemainingSec.toFixed(1)}s`
+                            : 'Limiter 80 KM/H'}
+                      </div>
+                    </div>
+                  </div>
+
+                  {(pitHud.stage === 'box' || pitHud.stage === 'ready_release') && (
+                    <>
+                      <div className="grid grid-cols-4 gap-2">
+                        {pitHud.wheels.map((w) => {
+                          const statusShort =
+                            w.status === 'locked'
+                              ? 'LOCK'
+                              : w.status === 'mounting'
+                                ? 'FIT'
+                                : w.status === 'removing'
+                                  ? 'OFF'
+                                  : 'WAIT';
+                          const barColor =
+                            w.status === 'locked'
+                              ? 'bg-emerald-400'
+                              : w.status === 'mounting'
+                                ? 'bg-amber-400'
+                                : w.status === 'removing'
+                                  ? 'bg-[#E10600]'
+                                  : 'bg-slate-700';
+                          const textColor =
+                            w.status === 'locked'
+                              ? 'text-emerald-300'
+                              : w.status === 'mounting'
+                                ? 'text-amber-300'
+                                : w.status === 'removing'
+                                  ? 'text-red-300'
+                                  : 'text-slate-400';
+                          return (
+                            <div
+                              key={w.id}
+                              className="bg-[#131720] border border-white/10 rounded-lg px-2 py-1.5"
+                            >
+                              <div className="flex items-center justify-between text-[10px] font-mono">
+                                <span className="font-bold text-white">{w.id}</span>
+                                <span className={`font-bold ${textColor}`}>{statusShort}</span>
+                              </div>
+                              <div className="h-1.5 bg-slate-800 rounded mt-1 overflow-hidden">
+                                <div
+                                  className={`h-full transition-all duration-75 ${barColor}`}
+                                  style={{ width: `${Math.round(w.progress01 * 100)}%` }}
+                                />
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+
+                      <div className="flex items-center justify-between gap-2 bg-[#131720] border border-white/10 rounded-lg px-2.5 py-2">
+                        <div className="flex items-center gap-2">
+                          <div className="flex items-center gap-1">
+                            <span
+                              className={`w-3 h-3 rounded-full border ${
+                                pitHud.gantryState === 'red'
+                                  ? 'bg-red-500 border-red-200'
+                                  : 'bg-red-950/60 border-white/10'
+                              }`}
+                            />
+                            <span
+                              className={`w-3 h-3 rounded-full border ${
+                                pitHud.gantryState === 'amber'
+                                  ? 'bg-amber-400 border-amber-100'
+                                  : 'bg-amber-950/60 border-white/10'
+                              }`}
+                            />
+                            <span
+                              className={`w-3 h-3 rounded-full border ${
+                                pitHud.gantryState === 'green'
+                                  ? 'bg-emerald-400 border-emerald-100'
+                                  : 'bg-emerald-950/60 border-white/10'
+                              }`}
+                            />
+                          </div>
+                          <span
+                            className={`font-mono text-[10px] font-bold tracking-wider ${
+                              pitHud.earlyHoldWarning
+                                ? 'text-red-300'
+                                : pitHud.gantryState === 'green'
+                                  ? 'text-emerald-300'
+                                  : pitHud.gantryState === 'amber'
+                                    ? 'text-amber-300'
+                                    : 'text-slate-200'
+                            }`}
+                          >
+                            {pitHud.earlyHoldWarning ? 'WHEEL GUN ACTIVE · HOLD' : gantryLabel}
+                          </span>
+                        </div>
+
+                        <button
+                          onClick={() => engineRef.current?.triggerPitRelease()}
+                          className={`px-3.5 py-1.5 rounded font-mono text-xs font-bold uppercase tracking-wide cursor-pointer transition-colors ${
+                            pitHud.stage === 'ready_release'
+                              ? 'bg-emerald-500 text-black hover:bg-emerald-400'
+                              : 'bg-slate-800 border border-white/15 text-slate-300 hover:bg-slate-700'
+                          }`}
+                        >
+                          {pitHud.stage === 'ready_release' ? 'Release (Space)' : 'Hold Car'}
+                        </button>
+                      </div>
+                    </>
+                  )}
+
+                  {(pitHud.stage === 'entry' || pitHud.stage === 'box') && (
+                    <div className="space-y-1.5">
+                      <div className="flex items-center justify-between text-[10px] font-mono uppercase tracking-wider text-slate-300">
+                        <span>Next Compound (Keys 1–5)</span>
+                        <button
+                          onClick={handlePitRepairToggle}
+                          className={`px-2 py-0.5 rounded border text-[9px] font-bold cursor-pointer ${
+                            telemetry.repairInPit
+                              ? 'bg-amber-500/20 border-amber-400 text-amber-300'
+                              : 'bg-[#131720] border-white/15 text-slate-400'
+                          }`}
+                        >
+                          Repair: {telemetry.repairInPit ? 'ON' : 'OFF'}
+                        </button>
+                      </div>
+                      <div className="grid grid-cols-5 gap-1.5">
+                        {(Object.keys(TIRE_COMPOUND_SPECS) as TireCompound[]).map((comp, idx) => {
+                          const spec = TIRE_COMPOUND_SPECS[comp];
+                          const active = telemetry.nextPitCompound === comp;
+                          return (
+                            <button
+                              key={comp}
+                              onClick={() => handlePitCompoundSelect(comp)}
+                              className={`px-2 py-1 rounded border text-center cursor-pointer transition-colors ${
+                                active
+                                  ? 'bg-[#1B202C] border-white text-white'
+                                  : 'bg-[#131720] border-white/10 text-slate-300 hover:border-white/35'
+                              }`}
+                            >
+                              <div className="flex items-center justify-center gap-1">
+                                <span
+                                  className="w-2 h-2 rounded-full inline-block"
+                                  style={{ backgroundColor: spec.color }}
+                                />
+                                <span className="font-mono text-[11px] font-bold">{spec.short}</span>
+                              </div>
+                              <div className="font-mono text-[8px] text-slate-400">Key {idx + 1}</div>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          );
+        })()}
 
       {/* Top-Right: Camera Mode Switcher, Replay, Pit Toggle, Mute & Pause */}
       {telemetry?.podiumCeremonyMode === 'none' && !replayActive && (

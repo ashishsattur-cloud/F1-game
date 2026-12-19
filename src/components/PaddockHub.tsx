@@ -81,14 +81,12 @@ import {
 import { sampleSmoothCircuit2D } from '../engine/trackSpline';
 import GarageViewport from './GarageViewport';
 import MultiplayerLobbyPanel from './MultiplayerLobbyPanel';
-import TeamAdminPanel from './TeamAdminPanel';
 import TrophyCabinetPanel from './TrophyCabinetPanel';
 import { useFullscreen } from '../utils/fullscreen';
 
 export type HubTab =
   | 'quick_gp'
   | 'career'
-  | 'team_admin'
   | 'multiplayer'
   | 'standings'
   | 'profile';
@@ -197,9 +195,6 @@ export default function PaddockHub({
     teamId: career.teamId,
     compound: 'medium',
   });
-  const [testDriveCircuit, setTestDriveCircuit] = useState<CircuitId>('silverstone');
-  const [testDriveWeather, setTestDriveWeather] = useState<WeatherPreset>('clear');
-  const [testDriveCompound, setTestDriveCompound] = useState<TireCompound>('soft');
 
   useEffect(() => {
     if (initialTab) {
@@ -603,9 +598,7 @@ export default function PaddockHub({
       ? quickCompound
       : activeTab === 'multiplayer'
         ? mpPreview.compound
-        : activeTab === 'team_admin'
-          ? testDriveCompound
-          : careerCompound;
+        : careerCompound;
 
   const careerCircuitId = CIRCUIT_ORDER[career.roundIndex % CIRCUIT_ORDER.length];
   const careerCircuit = CIRCUITS[careerCircuitId];
@@ -643,27 +636,7 @@ export default function PaddockHub({
   const mpIsHost = mpRoom && accountMeta ? mpRoom.hostUid === accountMeta.uid : false;
   const mpMe = accountMeta ? mpRoom?.players.find((p) => p.uid === accountMeta.uid) ?? null : null;
 
-  const launchTestDrive = () => {
-    onLaunchRace({
-      mode: 'test_drive',
-      circuitId: testDriveCircuit,
-      teamId: career.teamId,
-      laps: 99,
-      weatherPreset: testDriveWeather,
-      startingCompound: testDriveCompound,
-      gridStartPosition: 1,
-      driverName: career.driverName,
-      driverCode: career.driverCode,
-      driverNumber: career.driverNumber,
-      teamAdminConfig: career.teamAdminConfig,
-    });
-  };
-
   const handlePrimaryLaunch = () => {
-    if (activeTab === 'team_admin') {
-      launchTestDrive();
-      return;
-    }
     if (activeTab === 'multiplayer') {
       if (isGuest || !accountMeta) {
         onRequestSignIn?.();
@@ -741,8 +714,6 @@ export default function PaddockHub({
           teamId={showcaseTeamId}
           compound={showcaseCompound}
           driverNumber={career.driverNumber}
-          teamAdminConfig={career.teamAdminConfig}
-          forceCustomPreview={activeTab === 'team_admin'}
         />
       </div>
 
@@ -751,7 +722,7 @@ export default function PaddockHub({
         <div className="pointer-events-none absolute inset-x-0 bottom-0 h-2/3 bg-gradient-to-t from-[#0B0D11] via-[#0B0D11]/70 to-transparent z-[1]" />
       )}
 
-      {/* Top Navigation Bar (Strict 3-Zone Contract · 5 concise links) */}
+      {/* Top Navigation Bar (Strict 3-Zone Contract · 4 concise links) */}
       <header className="relative z-20 flex items-center justify-between gap-6 px-6 py-4 bg-[#0B0D11]/90 border-b border-white/10">
         {/* Zone 1: Single text brand wordmark */}
         <div className="font-display text-xl font-bold tracking-wider uppercase text-white whitespace-nowrap shrink-0">
@@ -767,7 +738,6 @@ export default function PaddockHub({
               label: 'Championship',
               isActive: activeTab === 'career' || activeTab === 'standings',
             },
-            { id: 'team_admin', label: 'Team Admin', isActive: activeTab === 'team_admin' },
             {
               id: 'multiplayer',
               label:
@@ -825,21 +795,19 @@ export default function PaddockHub({
             onClick={handlePrimaryLaunch}
             className="px-5 py-2 text-xs font-semibold tracking-wide uppercase bg-[#E10600] hover:bg-[#c50500] text-white rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
           >
-            {activeTab === 'team_admin'
-              ? 'Test Drive Car'
-              : activeTab === 'multiplayer'
-                ? isGuest || !accountMeta
-                  ? 'Sign In to Race Online'
-                  : mpRoom
-                    ? mpIsHost
-                      ? 'Start Online Race'
-                      : mpMe?.ready
-                        ? 'Cancel Ready'
-                        : 'Mark Ready'
-                    : 'Host Private Room'
-                : activeTab === 'career' || activeTab === 'standings'
-                  ? `Start Round ${career.roundIndex + 1}`
-                  : 'Launch Grand Prix'}
+            {activeTab === 'multiplayer'
+              ? isGuest || !accountMeta
+                ? 'Sign In to Race Online'
+                : mpRoom
+                  ? mpIsHost
+                    ? 'Start Online Race'
+                    : mpMe?.ready
+                      ? 'Cancel Ready'
+                      : 'Mark Ready'
+                  : 'Host Private Room'
+              : activeTab === 'career' || activeTab === 'standings'
+                ? `Start Round ${career.roundIndex + 1}`
+                : 'Launch Grand Prix'}
           </button>
         </div>
       </header>
@@ -1666,27 +1634,6 @@ export default function PaddockHub({
                   </div>
                 </div>
               </div>
-            )}
-
-            {/* TAB 2B: TEAM ADMINISTRATOR (REAL F1 CAR BUILDER & TEST DRIVE) */}
-            {activeTab === 'team_admin' && (
-              <TeamAdminPanel
-                config={career.teamAdminConfig}
-                baseTeamId={career.teamId}
-                testCircuit={testDriveCircuit}
-                testWeather={testDriveWeather}
-                testCompound={testDriveCompound}
-                onChangeTestCircuit={setTestDriveCircuit}
-                onChangeTestWeather={setTestDriveWeather}
-                onChangeTestCompound={setTestDriveCompound}
-                onUpdateConfig={(nextCfg) =>
-                  onUpdateCareer({
-                    ...career,
-                    teamAdminConfig: nextCfg,
-                  })
-                }
-                onLaunchTestDrive={launchTestDrive}
-              />
             )}
 
             {/* TAB 3: ONLINE MULTIPLAYER */}

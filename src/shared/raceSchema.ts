@@ -6,6 +6,7 @@ export const RoomSettingsSchema = schema(
     laps: t.uint8().default(3),
     weatherPreset: t.string().default('dynamic'),
     fillWithAi: t.boolean().default(true),
+    disablePlayerDnf: t.boolean().default(false),
   },
   'RoomSettingsSchema'
 );

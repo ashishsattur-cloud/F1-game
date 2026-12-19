@@ -330,6 +330,26 @@ export interface TelemetrySnapshot {
   inPitLane: boolean;
   pitServingTimer: number;
   pitTotalTime: number;
+  pitStopHud?: {
+    stage: 'none' | 'entry' | 'box' | 'ready_release' | 'exit';
+    elapsedSec: number;
+    estimatedTotalSec: number;
+    repairQueued: boolean;
+    earlyHoldWarning: boolean;
+    releaseWindowRemainingSec: number;
+    wheels: Array<{
+      id: 'FL' | 'FR' | 'RL' | 'RR';
+      status: 'waiting' | 'removing' | 'mounting' | 'locked';
+      progress01: number;
+    }>;
+    gantryState: 'off' | 'red' | 'amber' | 'green';
+    lastStopSummary: {
+      totalSec: number;
+      reactionSec: number;
+      grade: 'LIGHTNING' | 'CLEAN' | 'SAFE' | 'AUTO';
+      ageSec: number;
+    } | null;
+  };
   nextPitCompound: TireCompound;
   repairInPit: boolean;
   pitMandatory: boolean;

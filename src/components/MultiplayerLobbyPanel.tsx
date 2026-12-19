@@ -116,6 +116,7 @@ export default function MultiplayerLobbyPanel({
   const [draftLaps, setDraftLaps] = useState<number>(3);
   const [draftWeather, setDraftWeather] = useState<WeatherPreset>('dynamic');
   const [draftFillWithAi, setDraftFillWithAi] = useState<boolean>(true);
+  const [draftDisablePlayerDnf, setDraftDisablePlayerDnf] = useState<boolean>(false);
   const [myTeamId, setMyTeamId] = useState<string>(career.teamId);
   const [myCompound, setMyCompound] = useState<TireCompound>('medium');
 
@@ -197,6 +198,7 @@ export default function MultiplayerLobbyPanel({
         laps: draftLaps,
         weatherPreset: draftWeather,
         fillWithAi: draftFillWithAi,
+        disablePlayerDnf: draftDisablePlayerDnf,
       },
       myCompound
     );
@@ -476,7 +478,8 @@ export default function MultiplayerLobbyPanel({
                     </div>
                     <div className="text-xs text-slate-400 font-mono tabular-nums">
                       {room.settings.laps} Laps · {room.settings.weatherPreset.replace('_', ' ')} ·{' '}
-                      {room.settings.fillWithAi ? 'Friends + AI Grid (10 Cars)' : 'Friends Only'}
+                      {room.settings.fillWithAi ? 'Friends + AI Grid (10 Cars)' : 'Friends Only'} ·{' '}
+                      {room.settings.disablePlayerDnf ? 'Friends Non-DNF' : 'DNF ON'}
                     </div>
                   </div>
                 </div>
@@ -564,6 +567,35 @@ export default function MultiplayerLobbyPanel({
                       Friends Only (Human Grid)
                     </button>
                   </div>
+
+                  <div className="sm:col-span-12 flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        multiplayerClient.updateSettings({ disablePlayerDnf: false })
+                      }
+                      className={`flex-1 py-1.5 px-3 rounded border text-xs font-medium cursor-pointer transition-colors ${
+                        !room.settings.disablePlayerDnf
+                          ? 'bg-[#1B202C] border-[#E10600] text-white'
+                          : 'bg-[#131720] border-white/10 text-slate-400 hover:text-white'
+                      }`}
+                    >
+                      DNF Enabled (Standard)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        multiplayerClient.updateSettings({ disablePlayerDnf: true })
+                      }
+                      className={`flex-1 py-1.5 px-3 rounded border text-xs font-medium cursor-pointer transition-colors ${
+                        room.settings.disablePlayerDnf
+                          ? 'bg-[#1B202C] border-[#E10600] text-white'
+                          : 'bg-[#131720] border-white/10 text-slate-400 hover:text-white'
+                      }`}
+                    >
+                      Friends Non-DNF (AI Can DNF)
+                    </button>
+                  </div>
                 </div>
               )}
             </div>
@@ -576,8 +608,14 @@ export default function MultiplayerLobbyPanel({
                   Starting Grid ({room.players.length} Human{room.players.length === 1 ? '' : 's'}
                   {room.settings.fillWithAi ? ` + ${Math.max(0, 10 - room.players.length)} AI` : ''})
                 </span>
-                <span className="text-slate-400 font-mono text-[11px]">
-                  Full Contact &amp; Damage ON
+                <span
+                  className={`font-mono text-[11px] ${
+                    room.settings.disablePlayerDnf ? 'text-emerald-400' : 'text-slate-400'
+                  }`}
+                >
+                  {room.settings.disablePlayerDnf
+                    ? 'Damage ON · Friends Non-DNF'
+                    : 'Full Contact & Damage ON'}
                 </span>
               </div>
               <div className="divide-y divide-white/5 max-h-48 overflow-y-auto">
@@ -1079,6 +1117,33 @@ export default function MultiplayerLobbyPanel({
           >
             <div className="font-semibold">Friends Only</div>
             <div className="text-[11px] text-slate-400">Pure human-player grid</div>
+          </button>
+        </div>
+
+        <div className="grid grid-cols-2 gap-2.5">
+          <button
+            type="button"
+            onClick={() => setDraftDisablePlayerDnf(false)}
+            className={`py-2 px-3 rounded-lg border text-xs font-medium text-left cursor-pointer transition-colors ${
+              !draftDisablePlayerDnf
+                ? 'bg-[#1B202C] border-[#E10600] text-white'
+                : 'bg-[#0B0D11]/70 border-white/10 text-slate-400 hover:text-white'
+            }`}
+          >
+            <div className="font-semibold">DNF Enabled</div>
+            <div className="text-[11px] text-slate-400">Heavy crashes can retire cars</div>
+          </button>
+          <button
+            type="button"
+            onClick={() => setDraftDisablePlayerDnf(true)}
+            className={`py-2 px-3 rounded-lg border text-xs font-medium text-left cursor-pointer transition-colors ${
+              draftDisablePlayerDnf
+                ? 'bg-[#1B202C] border-[#E10600] text-white'
+                : 'bg-[#0B0D11]/70 border-white/10 text-slate-400 hover:text-white'
+            }`}
+          >
+            <div className="font-semibold">Friends Non-DNF</div>
+            <div className="text-[11px] text-slate-400">Damage &amp; wear on, friends never retire</div>
           </button>
         </div>
 

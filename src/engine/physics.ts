@@ -215,7 +215,8 @@ export function applyCollisionDamage(
   car: CarDynamicState,
   impactMag: number,
   localFront: number,
-  localSide: number
+  localSide: number,
+  disableDnf = false
 ): boolean {
   if (car.retired || impactMag <= 5.4) return false;
 
@@ -255,6 +256,11 @@ export function applyCollisionDamage(
     car.damage.powerUnit = Math.max(28, car.damage.powerUnit);
     car.damage.suspension = Math.max(26, car.damage.suspension);
     car.damage.floor = Math.max(28, car.damage.floor);
+    return false;
+  }
+
+  // Host Non-DNF mode: keep full damage, wear, and pace loss, but never trigger retirement
+  if (disableDnf) {
     return false;
   }
 
@@ -306,7 +312,8 @@ export function stepVehiclePhysics(
   allowDrsAnywhere: boolean,
   pitModeActive: boolean,
   dt: number,
-  setupPhysics?: DerivedSetupPhysics
+  setupPhysics?: DerivedSetupPhysics,
+  disableDnf = false
 ): PhysicsStepEvents {
   const events: PhysicsStepEvents = {
     gearChanged: false,
@@ -350,10 +357,10 @@ export function stepVehiclePhysics(
   const inPitBypass =
     pitModeActive &&
     sample.inPitZone &&
-    Math.abs(sample.pitOffset) >= 2.8 &&
+    Math.abs(sample.pitOffset) >= 2.2 &&
     Math.sign(lateralOffset) === Math.sign(sample.pitOffset) &&
-    Math.abs(lateralOffset - sample.pitOffset) < 3.6 &&
-    Math.abs(lateralOffset) > localHalfWidth + 0.6;
+    Math.abs(lateralOffset - sample.pitOffset) < 5.8 &&
+    Math.abs(lateralOffset) > localHalfWidth - 0.6;
 
   car.inPitLane = inPitBypass;
   car.pitLimiter = inPitBypass;
@@ -677,7 +684,7 @@ export function stepVehiclePhysics(
 
   // Pit Lane Speed Limiter (80 km/h)
   if (car.pitLimiter && speedKmh > 80) {
-    driveAccel = Math.min(driveAccel, -16);
+    driveAccel = Math.min(driveAccel, -18);
   }
 
   // Braking Force + Hardcore Front Brake Lockups when ABS is OFF
@@ -973,7 +980,7 @@ export function stepVehiclePhysics(
     postSample.sample.inPitZone &&
     absPitOffset > 0.08 &&
     Math.sign(postSample.sample.pitOffset) === sign
-      ? absPitOffset + 4.5 * Math.min(1, absPitOffset / 4.0)
+      ? absPitOffset + 5.6 * Math.min(1, absPitOffset / 3.5)
       : 0;
   const maxAllowedLat = postSample.sample.wallDist + pitExtra - 0.92;
 
@@ -997,11 +1004,19 @@ export function stepVehiclePhysics(
       _impactPos.set(car.position.x - nX * 0.9, car.position.y + 0.35, car.position.z - nZ * 0.9);
       events.impactWorldPos = _impactPos;
 
-      // Component damage proportional to inward normal impact velocity (multi-hit DNF protection)
-      if (impactMag > 5.4) {
+      // Component damage proportional to inward normal impact velocity; protect slow pit-corridor brushes from spurious DNFs
+      const inProtectedPitCorridor =
+        car.inPitLane || (pitModeActive && postSample.sample.inPitZone && speedKmh <= 98);
+      if (impactMag > 5.4 && !inProtectedPitCorridor) {
         const localSide = nX * _right.x + nZ * _right.z;
         const localFront = nX * _fwd.x + nZ * _fwd.z;
-        events.retiredNow = applyCollisionDamage(car, impactMag, localFront, localSide);
+        events.retiredNow = applyCollisionDamage(
+          car,
+          impactMag,
+          localFront,
+          localSide,
+          disableDnf
+        );
       }
     }
 

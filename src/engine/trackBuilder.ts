@@ -23,6 +23,11 @@ export interface TeamPitBox {
   color: string;
   crew: PitCrewRig;
   stopFrameMat: THREE.MeshBasicMaterial;
+  gantryLights: {
+    red: THREE.MeshStandardMaterial;
+    amber: THREE.MeshStandardMaterial;
+    green: THREE.MeshStandardMaterial;
+  };
 }
 
 export interface BuiltTrack {
@@ -94,12 +99,12 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
   const sampleCount = samples.length;
   const { minX, maxX, minZ, maxZ } = bounds;
 
-  // Smooth pit barrier extra offset helper so pit entry/exit walls never spike
+  // Smooth pit barrier extra offset helper so pit entry/exit walls never spike (synced with physics.ts)
   const getPitBarrierExtra = (s: TrackSample, side: -1 | 1): number => {
     if (!s.inPitZone || Math.sign(s.pitOffset) !== side) return 0;
     const absOff = Math.abs(s.pitOffset);
     if (absOff < 0.08) return 0;
-    return absOff + 4.5 * Math.min(1, absOff / 4.0);
+    return absOff + 5.6 * Math.min(1, absOff / 3.5);
   };
 
   // Build Continuous Ribbon Helper with UPWARD (+Y) Winding and Hairpin Anti-Bowtie Clamping
@@ -412,8 +417,8 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
   pitAsphaltMat.polygonOffsetFactor = -1;
   pitAsphaltMat.polygonOffsetUnits = -1;
   const pitGeo = buildRibbon(
-    (s) => s.pitOffset - 3.8,
-    (s) => s.pitOffset + 3.8,
+    (s) => s.pitOffset - 5.2,
+    (s) => s.pitOffset + 5.2,
     0.022,
     0.08,
     (s) => s.inPitZone && Math.abs(s.pitOffset) > 0.55
@@ -424,8 +429,8 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
 
   const pitDeckMesh = new THREE.Mesh(
     buildRibbon(
-      (s) => s.pitOffset - 4.0,
-      (s) => s.pitOffset + 4.0,
+      (s) => s.pitOffset - 5.5,
+      (s) => s.pitOffset + 5.5,
       -0.44,
       0.05,
       (s) => s.inPitZone && Math.abs(s.pitOffset) > 0.55
@@ -433,6 +438,168 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
     deckMat
   );
   group.add(pitDeckMesh);
+
+  // Subtle concrete working apron in front of garages (distinct from dark fast lane)
+  const pitApronSide = circuit.pitLaneRange.side;
+  const pitApronMat = trackMat(
+    new THREE.MeshStandardMaterial({
+      color: 0x262c36,
+      roughness: 0.84,
+      metalness: 0.08,
+      polygonOffset: true,
+      polygonOffsetFactor: -1,
+      polygonOffsetUnits: -1,
+    })
+  );
+  const pitSepFilter = (s: TrackSample) =>
+    s.inPitZone && Math.abs(s.pitOffset) >= s.halfWidth + 6.4;
+  group.add(
+    new THREE.Mesh(
+      buildRibbon(
+        (s) => (pitApronSide > 0 ? s.pitOffset + 0.9 : s.pitOffset - 5.2),
+        (s) => (pitApronSide > 0 ? s.pitOffset + 5.2 : s.pitOffset - 0.9),
+        0.029,
+        0.1,
+        pitSepFilter
+      ),
+      pitApronMat
+    )
+  );
+
+  // Painted white fast-lane divider line between working pit boxes and fast lane
+  const pitDividerLineMat = trackMat(
+    new THREE.MeshBasicMaterial({
+      color: 0xf1f5f9,
+      side: THREE.DoubleSide,
+      polygonOffset: true,
+      polygonOffsetFactor: -2,
+      polygonOffsetUnits: -2,
+    })
+  );
+  group.add(
+    new THREE.Mesh(
+      buildRibbon(
+        (s) => s.pitOffset + pitApronSide * 0.72,
+        (s) => s.pitOffset + pitApronSide * 0.96,
+        0.038,
+        0.12,
+        pitSepFilter
+      ),
+      pitDividerLineMat
+    )
+  );
+
+  // Continuous F1 Concrete Pit Wall Divider separating main straight & pit lane (with open entry/exit)
+  const pitWallBodyMat = trackMat(
+    new THREE.MeshStandardMaterial({
+      color: 0x334155,
+      roughness: 0.72,
+      metalness: 0.18,
+    })
+  );
+  const pitWallCapMat = trackMat(
+    new THREE.MeshStandardMaterial({
+      color: 0xe2e8f0,
+      roughness: 0.45,
+      metalness: 0.2,
+    })
+  );
+  const pitWallFilter = (s: TrackSample) =>
+    s.inPitZone && Math.abs(s.pitOffset) >= s.halfWidth + 7.2;
+  const wallCenterFn = (s: TrackSample) =>
+    pitApronSide * (s.halfWidth + 2.4);
+  group.add(
+    new THREE.Mesh(
+      buildRibbon(
+        (s) => wallCenterFn(s) - 0.35,
+        (s) => wallCenterFn(s) + 0.35,
+        1.15,
+        0.08,
+        pitWallFilter
+      ),
+      pitWallCapMat
+    ),
+    new THREE.Mesh(
+      buildRibbon(
+        (s) => wallCenterFn(s) - 0.42,
+        (s) => wallCenterFn(s) + 0.42,
+        0.58,
+        0.08,
+        pitWallFilter
+      ),
+      pitWallBodyMat
+    )
+  );
+  // Concrete wall vertical side panels every 2 samples along separated section
+  const wallPostGeo = trackGeo(new THREE.BoxGeometry(0.68, 1.15, 2.2));
+  const fencePostGeo = trackGeo(new THREE.BoxGeometry(0.08, 1.45, 0.08));
+  const fenceRailGeo = trackGeo(new THREE.BoxGeometry(0.08, 0.08, 3.8));
+  const fenceMat = trackMat(
+    new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.4, metalness: 0.75 })
+  );
+  for (let i = 0; i < sampleCount; i += 2) {
+    const sp = samples[i];
+    if (!pitWallFilter(sp)) continue;
+    const wp = sp.point.clone().addScaledVector(sp.right, wallCenterFn(sp));
+    const yaw = Math.atan2(-sp.tangent.x, -sp.tangent.z);
+    const block = new THREE.Mesh(wallPostGeo, pitWallBodyMat);
+    block.position.set(wp.x, wp.y + 0.57, wp.z);
+    block.rotation.y = yaw;
+    block.castShadow = true;
+    block.receiveShadow = true;
+    group.add(block);
+    if (i % 4 === 0) {
+      const fp = new THREE.Mesh(fencePostGeo, fenceMat);
+      fp.position.set(wp.x, wp.y + 1.88, wp.z);
+      fp.rotation.y = yaw;
+      group.add(fp);
+      const fr = new THREE.Mesh(fenceRailGeo, fenceMat);
+      fr.position.set(wp.x, wp.y + 2.55, wp.z);
+      fr.rotation.y = yaw;
+      group.add(fr);
+    }
+  }
+
+  // Pit-Wall Command Stand / Timing Perch overlooking the start/finish & pit boxes
+  const standSample = samples[Math.floor(circuit.pitLaneRange.boxT * sampleCount) % sampleCount];
+  if (standSample && pitWallFilter(standSample)) {
+    const standPos = standSample.point
+      .clone()
+      .addScaledVector(standSample.right, wallCenterFn(standSample));
+    const standYaw = Math.atan2(-standSample.tangent.x, -standSample.tangent.z);
+    const standGroup = new THREE.Group();
+    standGroup.position.set(standPos.x, standPos.y + 1.15, standPos.z);
+    standGroup.rotation.y = standYaw;
+    const desk = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(1.4, 0.9, 9.6)),
+      trackMat(new THREE.MeshStandardMaterial({ color: 0x0f172a, roughness: 0.45, metalness: 0.5 }))
+    );
+    desk.position.y = 0.45;
+    const canopy = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(1.8, 0.14, 10.2)),
+      trackMat(new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.35, metalness: 0.65 }))
+    );
+    canopy.position.y = 2.45;
+    const monitorStrip = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(0.12, 0.36, 8.6)),
+      trackMat(
+        new THREE.MeshStandardMaterial({
+          color: 0x22d3ee,
+          emissive: new THREE.Color(0x0891b2),
+          emissiveIntensity: 0.85,
+          roughness: 0.2,
+        })
+      )
+    );
+    monitorStrip.position.set(pitApronSide * 0.58, 1.18, 0);
+    standGroup.add(desk, canopy, monitorStrip);
+    [-4.4, 0, 4.4].forEach((zPos) => {
+      const p = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.14, 1.55, 0.14)), fenceMat);
+      p.position.set(0, 1.68, zPos);
+      standGroup.add(p);
+    });
+    group.add(standGroup);
+  }
 
   // Bright emerald pit-entry edge guide lines along divergence apron
   const pitGuideMat = trackMat(
@@ -450,11 +617,11 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
     wrappedProgress(s.t, circuit.pitLaneRange.entryT, circuit.pitLaneRange.exitT) < 0.34;
   group.add(
     new THREE.Mesh(
-      buildRibbon((s) => s.pitOffset - 3.9, (s) => s.pitOffset - 3.45, 0.036, 0.1, pitGuideFilter),
+      buildRibbon((s) => s.pitOffset - 5.2, (s) => s.pitOffset - 4.7, 0.036, 0.1, pitGuideFilter),
       pitGuideMat
     ),
     new THREE.Mesh(
-      buildRibbon((s) => s.pitOffset + 3.45, (s) => s.pitOffset + 3.9, 0.036, 0.1, pitGuideFilter),
+      buildRibbon((s) => s.pitOffset + 4.7, (s) => s.pitOffset + 5.2, 0.036, 0.1, pitGuideFilter),
       pitGuideMat
     )
   );
@@ -584,42 +751,49 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
     const gs = samples[gIdx];
     const yaw = Math.atan2(-gs.tangent.x, -gs.tangent.z);
 
-    // 1. Constructor Garage Building
-    const gPos = gs.point.clone().addScaledVector(gs.right, gs.pitOffset + garageSide * 7.8);
+    // 1. Constructor Garage Building (shifted further outward for generous working apron)
+    const gPos = gs.point.clone().addScaledVector(gs.right, gs.pitOffset + garageSide * 9.0);
     const gGroup = new THREE.Group();
     gGroup.position.set(gPos.x, gPos.y, gPos.z);
     gGroup.rotation.y = yaw;
 
-    const body = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(7.2, 4.4, 10.5)), garageMat);
-    body.position.y = 2.2;
+    const body = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(7.2, 4.6, 10.8)), garageMat);
+    body.position.y = 2.3;
     body.castShadow = true;
     gGroup.add(body);
 
-    const door = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.2, 2.8, 7.6)), garageDoorMat);
-    door.position.set(-garageSide * 3.62, 1.4, 0);
+    const door = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.2, 2.9, 8.0)), garageDoorMat);
+    door.position.set(-garageSide * 3.62, 1.45, 0);
     gGroup.add(door);
 
+    const canopyRoof = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(2.6, 0.24, 10.8)),
+      trackMat(new THREE.MeshStandardMaterial({ color: 0x0f172a, roughness: 0.4, metalness: 0.65 }))
+    );
+    canopyRoof.position.set(-garageSide * 4.8, 3.85, 0);
+    gGroup.add(canopyRoof);
+
     const fascia = new THREE.Mesh(
-      trackGeo(new THREE.BoxGeometry(0.35, 0.8, 10.6)),
+      trackGeo(new THREE.BoxGeometry(0.35, 0.8, 10.8)),
       trackMat(new THREE.MeshStandardMaterial({ color: team.primaryColor, roughness: 0.35 }))
     );
-    fascia.position.set(-garageSide * 3.6, 3.9, 0);
+    fascia.position.set(-garageSide * 3.6, 4.1, 0);
     gGroup.add(fascia);
 
     // Garage Team Signboard facing pit lane
     const signTex = makeTeamSignTexture(team.shortName, team.primaryColor, team.accentColor);
     const signMat = trackMat(new THREE.MeshBasicMaterial({ map: signTex, side: THREE.DoubleSide }));
     const garageSign = new THREE.Mesh(trackGeo(new THREE.PlaneGeometry(4.4, 1.45)), signMat);
-    garageSign.position.set(-garageSide * 3.85, 3.0, 0);
+    garageSign.position.set(-garageSide * 3.85, 3.1, 0);
     garageSign.rotation.y = -garageSide * (Math.PI / 2);
     gGroup.add(garageSign);
 
     group.add(gGroup);
 
-    // 2. Team-Colored Painted Pit Box directly on Pit Lane
+    // 2. Team-Colored Painted Pit Box directly on the Garage Working Apron
     const boxPos = gs.point.clone().addScaledVector(gs.right, gs.pitOffset);
     const pitBoxMesh = new THREE.Mesh(
-      trackGeo(new THREE.PlaneGeometry(4.4, 10.5)),
+      trackGeo(new THREE.PlaneGeometry(4.8, 11.2)),
       trackMat(
         new THREE.MeshStandardMaterial({
           color: new THREE.Color(team.primaryColor),
@@ -651,19 +825,50 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
     pitFrameMesh.rotation.z = Math.PI / 4 - yaw;
     group.add(pitFrameMesh);
 
-    // Overhead Pit Boom Sign above each team's pit box
+    // Overhead Pit Boom Sign & Live 3-Light Release Gantry above each team's pit box
     const boomGroup = new THREE.Group();
     boomGroup.position.copy(boxPos);
     boomGroup.rotation.y = yaw;
-    const boomPost = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(0.12, 0.14, 4.3, 8)), archSteelMat);
-    boomPost.position.set(garageSide * 3.85, 2.15, 0);
+    const boomPost = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(0.14, 0.16, 4.6, 8)), archSteelMat);
+    boomPost.position.set(garageSide * 5.05, 2.3, 0);
     boomGroup.add(boomPost);
-    const boomArm = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(3.8, 0.16, 0.16)), archSteelMat);
-    boomArm.position.set(garageSide * 2.0, 4.25, 0);
+    const boomArm = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(5.2, 0.18, 0.18)), archSteelMat);
+    boomArm.position.set(garageSide * 2.55, 4.5, 0);
     boomGroup.add(boomArm);
     const boomBoard = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(2.6, 0.9, 0.14)), signMat);
-    boomBoard.position.set(garageSide * 0.6, 3.85, 0);
+    boomBoard.position.set(garageSide * 0.6, 4.05, 0);
     boomGroup.add(boomBoard);
+
+    const gantryHousing = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(1.9, 0.56, 0.34)),
+      trackMat(new THREE.MeshStandardMaterial({ color: 0x090d14, roughness: 0.35, metalness: 0.7 }))
+    );
+    gantryHousing.position.set(0, 3.35, -1.65);
+    boomGroup.add(gantryHousing);
+
+    const makeLampMat = (hex: number) =>
+      trackMat(
+        new THREE.MeshStandardMaterial({
+          color: hex,
+          emissive: new THREE.Color(hex),
+          emissiveIntensity: 0.08,
+          roughness: 0.2,
+        })
+      );
+    const gantryLights = {
+      red: makeLampMat(0xef4444),
+      amber: makeLampMat(0xf59e0b),
+      green: makeLampMat(0x10b981),
+    };
+    const lampGeo = trackGeo(new THREE.SphereGeometry(0.17, 12, 10));
+    const redLamp = new THREE.Mesh(lampGeo, gantryLights.red);
+    redLamp.position.set(-0.56, 3.35, -1.52);
+    const amberLamp = new THREE.Mesh(lampGeo, gantryLights.amber);
+    amberLamp.position.set(0, 3.35, -1.52);
+    const greenLamp = new THREE.Mesh(lampGeo, gantryLights.green);
+    greenLamp.position.set(0.56, 3.35, -1.52);
+    boomGroup.add(redLamp, amberLamp, greenLamp);
+
     group.add(boomGroup);
 
     // 3. Animated 3D Pit Crew wearing this team's suit & helmet colors
@@ -681,6 +886,7 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
       color: team.primaryColor,
       crew,
       stopFrameMat,
+      gantryLights,
     };
   });
 

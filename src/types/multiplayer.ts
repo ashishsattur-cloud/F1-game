@@ -11,6 +11,7 @@ export interface MultiplayerRoomSettings {
   laps: number;
   weatherPreset: WeatherPreset;
   fillWithAi: boolean;
+  disablePlayerDnf: boolean;
 }
 
 export interface MultiplayerLobbyPlayer {
