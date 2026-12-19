@@ -10,6 +10,7 @@ import type {
   MultiplayerRoomState,
   MultiplayerServerMessage,
   MultiplayerStandingEntry,
+  RoomChatMessage,
   VoiceSignalPayload,
 } from '../types/multiplayer';
 import type { CircuitId, TireCompound, WeatherPhase, WeatherPreset } from '../types/game';
@@ -33,6 +34,7 @@ export interface MultiplayerClientListener {
     fastestLapTime: number | null;
   }) => void;
   onVoiceSignal?: (fromUid: string, payload: VoiceSignalPayload) => void;
+  onChatMessages?: (messages: RoomChatMessage[]) => void;
   onError?: (message: string) => void;
 }
 
@@ -75,6 +77,7 @@ function mapSchemaToRoomState(state: ApexRoomSchemaType): MultiplayerRoomState {
       connected: Boolean(p.connected),
       gridSlot: Number(p.gridSlot) || 1,
       isHost: p.uid === state.hostUid,
+      micActive: Boolean(p.micActive),
     });
   });
   players.sort((a, b) => a.gridSlot - b.gridSlot);
@@ -132,6 +135,7 @@ class ColyseusMultiplayerClient {
     teamId: string;
   } | null = null;
   private currentRoom: MultiplayerRoomState | null = null;
+  private chatMessages: RoomChatMessage[] = [];
   private listeners = new Set<MultiplayerClientListener>();
   private healthChecking = false;
 
@@ -171,12 +175,17 @@ class ColyseusMultiplayerClient {
     }
   }
 
+  public getChatMessages(): RoomChatMessage[] {
+    return this.chatMessages;
+  }
+
   public subscribe(listener: MultiplayerClientListener): () => void {
     this.listeners.add(listener);
     listener.onConnectionChange?.(this.status, this.pingMs);
     if (this.currentRoom) {
       listener.onRoomState?.(this.currentRoom);
     }
+    listener.onChatMessages?.(this.chatMessages);
     return () => {
       this.listeners.delete(listener);
     };
@@ -335,6 +344,7 @@ class ColyseusMultiplayerClient {
       void this.cleanupCurrentRoom(true);
     } else {
       this.currentRoom = null;
+      this.clearChatMessages();
       this.emitRoomState(null);
     }
   }
@@ -390,6 +400,27 @@ class ColyseusMultiplayerClient {
       this.room.send('voice:signal', { targetUid, payload });
     } catch {
       // Ignore closed socket
+    }
+  }
+
+  public sendMicState(micActive: boolean) {
+    if (!this.room) return;
+    try {
+      this.room.send('voice:mic_state', { micActive });
+    } catch {
+      // Ignore closed socket
+    }
+  }
+
+  public sendChatMessage(text: string): boolean {
+    if (!this.room) return false;
+    const cleaned = text.trim().slice(0, 240);
+    if (!cleaned) return false;
+    try {
+      this.room.send('chat:send', { text: cleaned });
+      return true;
+    } catch {
+      return false;
     }
   }
 
@@ -452,6 +483,7 @@ class ColyseusMultiplayerClient {
     room.onMessage('room:left', () => {
       sessionStorage.removeItem(RECONNECT_STORAGE_KEY);
       this.currentRoom = null;
+      this.clearChatMessages();
       this.emitRoomState(null);
     });
 
@@ -523,6 +555,21 @@ class ColyseusMultiplayerClient {
       }
     );
 
+    room.onMessage('chat:history', (msg: { messages?: RoomChatMessage[] }) => {
+      if (!Array.isArray(msg?.messages)) return;
+      this.chatMessages = msg.messages.slice(-100);
+      this.emitChatMessages();
+    });
+
+    room.onMessage('chat:message', (msg: { message?: RoomChatMessage }) => {
+      const m = msg?.message;
+      if (!m || !m.id) return;
+      if (this.chatMessages.some((existing) => existing.id === m.id)) return;
+      const next = [...this.chatMessages, m];
+      this.chatMessages = next.length > 100 ? next.slice(next.length - 100) : next;
+      this.emitChatMessages();
+    });
+
     room.onMessage('pong', (msg: { ts?: number }) => {
       if (typeof msg?.ts === 'number') {
         this.pingMs = Math.max(1, Math.round(performance.now() - msg.ts));
@@ -544,6 +591,7 @@ class ColyseusMultiplayerClient {
       if (this.intentionalLeave || code === 4000 || !this.user) {
         sessionStorage.removeItem(RECONNECT_STORAGE_KEY);
         this.currentRoom = null;
+        this.clearChatMessages();
         this.emitRoomState(null);
         this.setStatus(this.user ? 'connected' : 'disconnected', 0);
         return;
@@ -617,6 +665,7 @@ class ColyseusMultiplayerClient {
     const existing = this.room;
     this.room = null;
     this.currentRoom = null;
+    this.clearChatMessages();
     if (existing) {
       try {
         await existing.leave(true);
@@ -627,6 +676,18 @@ class ColyseusMultiplayerClient {
     this.emitRoomState(null);
     if (keepServerConnected) {
       this.setStatus('connected', this.pingMs);
+    }
+  }
+
+  private clearChatMessages() {
+    if (this.chatMessages.length === 0) return;
+    this.chatMessages = [];
+    this.emitChatMessages();
+  }
+
+  private emitChatMessages() {
+    for (const l of this.listeners) {
+      l.onChatMessages?.(this.chatMessages);
     }
   }
 

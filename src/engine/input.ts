@@ -166,11 +166,23 @@ export class InputManager {
     this.prevButtons = [];
   };
 
+  private isTypingElement(el: Element | null): boolean {
+    if (!el) return false;
+    const tag = el.tagName;
+    return (
+      tag === 'INPUT' ||
+      tag === 'TEXTAREA' ||
+      tag === 'SELECT' ||
+      (el as HTMLElement).isContentEditable
+    );
+  }
+
   private onKeyDown(e: KeyboardEvent) {
-    if (
-      ['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Space'].includes(e.code) &&
-      document.activeElement?.tagName !== 'INPUT'
-    ) {
+    if (this.isTypingElement(document.activeElement)) {
+      this.keys.clear();
+      return;
+    }
+    if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Space'].includes(e.code)) {
       e.preventDefault();
     }
     this.keys.add(e.code);

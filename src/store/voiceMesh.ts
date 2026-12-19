@@ -16,6 +16,7 @@ export interface VoiceMeshSnapshot {
   localMicPending: boolean;
   localSpeaking: boolean;
   micError: string | null;
+  audioBlocked: boolean;
   anyoneRemoteSpeaking: boolean;
   anyoneSpeaking: boolean;
   peers: Record<string, VoicePeerView>;
@@ -31,12 +32,11 @@ interface InternalPeer {
   pendingIce: RTCIceCandidateInit[];
   remoteStream: MediaStream | null;
   audioEl: HTMLAudioElement | null;
-  gainNode: GainNode | null;
-  webAudioRouted: boolean;
   analyser: AnalyserNode | null;
   analyserSource: MediaStreamAudioSourceNode | null;
   analyserBuf: Uint8Array<ArrayBuffer> | null;
   connectionState: RTCPeerConnectionState | 'new';
+  disconnectRetryTimer: number | null;
   micActive: boolean;
   isSpeaking: boolean;
   lastSpokeMs: number;
@@ -61,6 +61,7 @@ class VoiceMeshService {
   private localSpeaking = false;
   private localLastSpokeMs = 0;
   private micError: string | null = null;
+  private audioBlocked = false;
 
   private audioCtx: AudioContext | null = null;
   private localAnalyser: AnalyserNode | null = null;
@@ -72,6 +73,7 @@ class VoiceMeshService {
   private iceFetchPromise: Promise<void> | null = null;
 
   private peers = new Map<string, InternalPeer>();
+  private creatingPeers = new Set<string>();
   private locallyMutedUids = new Set<string>();
   private remoteMicKnown = new Map<string, boolean>();
   private pendingSignals = new Map<string, VoiceSignalPayload[]>();
@@ -114,17 +116,41 @@ class VoiceMeshService {
 
     if (typeof window !== 'undefined') {
       const resumeAudio = () => {
-        if (this.audioCtx && this.audioCtx.state === 'suspended') {
-          void this.audioCtx.resume().catch(() => {});
-        }
-        for (const p of this.peers.values()) {
-          if (p.audioEl && p.audioEl.paused && p.remoteStream) {
-            void p.audioEl.play().catch(() => {});
-          }
-        }
+        this.resumeAudioPlayback();
       };
       window.addEventListener('pointerdown', resumeAudio, { passive: true });
       window.addEventListener('keydown', resumeAudio, { passive: true });
+    }
+  }
+
+  public resumeAudioPlayback() {
+    if (this.audioCtx && this.audioCtx.state === 'suspended') {
+      void this.audioCtx.resume().catch(() => {});
+    }
+    let clearedBlock = false;
+    for (const [uid, p] of this.peers.entries()) {
+      if (p.audioEl && p.remoteStream) {
+        const muted = this.locallyMutedUids.has(uid);
+        p.audioEl.muted = muted;
+        p.audioEl.volume = muted ? 0 : 1;
+        if (p.audioEl.paused) {
+          void p.audioEl
+            .play()
+            .then(() => {
+              if (this.audioBlocked) {
+                this.audioBlocked = false;
+                this.emitSnapshot();
+              }
+            })
+            .catch(() => {});
+        } else {
+          clearedBlock = true;
+        }
+      }
+    }
+    if (clearedBlock && this.audioBlocked) {
+      this.audioBlocked = false;
+      this.emitSnapshot();
     }
   }
 
@@ -162,6 +188,7 @@ class VoiceMeshService {
       localMicPending: this.localMicPending,
       localSpeaking: localSpk,
       micError: this.micError,
+      audioBlocked: this.audioBlocked,
       anyoneRemoteSpeaking,
       anyoneSpeaking: anyoneRemoteSpeaking || localSpk,
       peers: peerViews,
@@ -292,20 +319,45 @@ class VoiceMeshService {
     const peer = this.peers.get(peerUid);
     if (peer) {
       const muted = this.locallyMutedUids.has(peerUid);
-      if (peer.gainNode && this.audioCtx) {
-        peer.gainNode.gain.setTargetAtTime(muted ? 0 : 1, this.audioCtx.currentTime, 0.015);
-      }
       if (peer.audioEl) {
-        // Keep DOM audio muted whenever Web Audio is driving speaker output to prevent doubling
-        if (peer.webAudioRouted) {
-          peer.audioEl.muted = true;
-          peer.audioEl.volume = 0;
-        } else {
-          peer.audioEl.muted = muted;
-          peer.audioEl.volume = muted ? 0 : 1;
+        peer.audioEl.muted = muted;
+        peer.audioEl.volume = muted ? 0 : 1;
+        if (!muted && peer.audioEl.paused && peer.remoteStream) {
+          void peer.audioEl.play().catch(() => {});
         }
       }
     }
+    this.emitSnapshot();
+  }
+
+  public async reconnectVoice(): Promise<void> {
+    this.ensureInitialized();
+    if (!this.roomCode || !this.currentRoom) return;
+    this.micError = null;
+    this.iceFetched = false;
+    await this.ensureIceServers();
+
+    const myUid = multiplayerClient.getUid();
+    if (!myUid) return;
+
+    for (const uid of Array.from(this.peers.keys())) {
+      this.closePeer(uid);
+    }
+
+    for (const p of this.currentRoom.players) {
+      if (p.uid !== myUid && p.connected) {
+        const shouldConnect =
+          this.localMicActive || p.micActive === true || this.remoteMicKnown.get(p.uid) === true;
+        if (shouldConnect) {
+          this.createPeer(myUid, p.uid);
+        }
+      }
+    }
+
+    if (this.localMicActive) {
+      this.broadcastMicState(true);
+    }
+    this.resumeAudioPlayback();
     this.emitSnapshot();
   }
 
@@ -317,6 +369,8 @@ class VoiceMeshService {
   }
 
   private broadcastMicState(micActive: boolean) {
+    // Always inform the room server so ALL current & newly joined peers receive mic status
+    multiplayerClient.sendMicState(micActive);
     for (const uid of this.peers.keys()) {
       multiplayerClient.sendVoiceSignal(uid, { kind: 'mic_state', micActive });
     }
@@ -369,6 +423,20 @@ class VoiceMeshService {
       room.players.filter((p) => p.uid !== myUid && p.connected).map((p) => p.uid)
     );
 
+    // Seed known remote mic states from server room state so late joiners never miss active mics
+    for (const p of room.players) {
+      if (p.uid !== myUid && typeof p.micActive === 'boolean') {
+        this.remoteMicKnown.set(p.uid, p.micActive);
+        const existingPeer = this.peers.get(p.uid);
+        if (existingPeer) {
+          existingPeer.micActive = p.micActive;
+          if (!p.micActive) {
+            existingPeer.isSpeaking = false;
+          }
+        }
+      }
+    }
+
     // Close dropped or disconnected peers
     for (const uid of Array.from(this.peers.keys())) {
       if (!activeRemoteUids.has(uid)) {
@@ -376,14 +444,15 @@ class VoiceMeshService {
       }
     }
 
-    // On-demand voice signaling: ONLY establish WebRTC peers if our mic is ON
-    // or a remote teammate is already known to be transmitting voice.
+    // On-demand voice signaling: establish WebRTC peers if our mic is ON
+    // or a remote teammate is transmitting voice.
     const needsOnDemandPeers = room.players.some(
       (p) =>
         p.uid !== myUid &&
         p.connected &&
         !this.peers.has(p.uid) &&
-        (this.localMicActive || this.remoteMicKnown.get(p.uid) === true)
+        !this.creatingPeers.has(p.uid) &&
+        (this.localMicActive || p.micActive === true || this.remoteMicKnown.get(p.uid) === true)
     );
 
     if (needsOnDemandPeers) {
@@ -397,7 +466,8 @@ class VoiceMeshService {
             p.uid !== latestUid &&
             p.connected &&
             !this.peers.has(p.uid) &&
-            (this.localMicActive || this.remoteMicKnown.get(p.uid) === true)
+            !this.creatingPeers.has(p.uid) &&
+            (this.localMicActive || p.micActive === true || this.remoteMicKnown.get(p.uid) === true)
           ) {
             this.createPeer(latestUid, p.uid);
           }
@@ -410,37 +480,52 @@ class VoiceMeshService {
   }
 
   private createPeer(myUid: string, peerUid: string) {
-    if (this.peers.has(peerUid) || typeof RTCPeerConnection === 'undefined') return;
-
-    const pc = new RTCPeerConnection({ iceServers: this.iceServers });
-    const transceiver = pc.addTransceiver('audio', { direction: 'sendrecv' });
-    const sender = transceiver.sender;
-    if (this.localAudioTrack) {
-      void sender.replaceTrack(this.localAudioTrack).catch(() => {});
+    if (
+      this.peers.has(peerUid) ||
+      this.creatingPeers.has(peerUid) ||
+      typeof RTCPeerConnection === 'undefined'
+    ) {
+      return;
     }
+    this.creatingPeers.add(peerUid);
 
-    const peer: InternalPeer = {
-      uid: peerUid,
-      pc,
-      sender,
-      polite: myUid < peerUid,
-      makingOffer: false,
-      ignoreOffer: false,
-      pendingIce: [],
-      remoteStream: null,
-      audioEl: null,
-      gainNode: null,
-      webAudioRouted: false,
-      analyser: null,
-      analyserSource: null,
-      analyserBuf: null,
-      connectionState: 'new',
-      micActive: this.remoteMicKnown.get(peerUid) ?? false,
-      isSpeaking: false,
-      lastSpokeMs: 0,
-    };
+    try {
+      const pc = new RTCPeerConnection({ iceServers: this.iceServers });
+      const transceiver = pc.addTransceiver('audio', { direction: 'sendrecv' });
+      const sender = transceiver.sender;
+      if (this.localAudioTrack) {
+        void sender.replaceTrack(this.localAudioTrack).catch(() => {});
+      }
 
-    this.peers.set(peerUid, peer);
+      const peer: InternalPeer = {
+        uid: peerUid,
+        pc,
+        sender,
+        polite: myUid < peerUid,
+        makingOffer: false,
+        ignoreOffer: false,
+        pendingIce: [],
+        remoteStream: null,
+        audioEl: null,
+        analyser: null,
+        analyserSource: null,
+        analyserBuf: null,
+        connectionState: 'new',
+        disconnectRetryTimer: null,
+        micActive: this.remoteMicKnown.get(peerUid) ?? false,
+        isSpeaking: false,
+        lastSpokeMs: 0,
+      };
+
+      this.peers.set(peerUid, peer);
+      this.bindPeerHandlers(peer, peerUid);
+    } finally {
+      this.creatingPeers.delete(peerUid);
+    }
+  }
+
+  private bindPeerHandlers(peer: InternalPeer, peerUid: string) {
+    const { pc } = peer;
 
     pc.onnegotiationneeded = async () => {
       if (this.peers.get(peerUid) !== peer) return;
@@ -472,12 +557,43 @@ class VoiceMeshService {
       if (this.peers.get(peerUid) !== peer) return;
       peer.connectionState = pc.connectionState;
       if (pc.connectionState === 'connected') {
+        if (peer.disconnectRetryTimer !== null) {
+          window.clearTimeout(peer.disconnectRetryTimer);
+          peer.disconnectRetryTimer = null;
+        }
         multiplayerClient.sendVoiceSignal(peerUid, {
           kind: 'mic_state',
           micActive: this.localMicActive,
         });
+        if (peer.audioEl && peer.remoteStream && peer.audioEl.paused) {
+          this.tryPlayPeerAudio(peer, peerUid);
+        }
+      } else if (pc.connectionState === 'disconnected') {
+        if (peer.disconnectRetryTimer === null && typeof window !== 'undefined') {
+          peer.disconnectRetryTimer = window.setTimeout(() => {
+            peer.disconnectRetryTimer = null;
+            if (
+              this.peers.get(peerUid) === peer &&
+              (peer.pc.connectionState === 'disconnected' || peer.pc.connectionState === 'failed')
+            ) {
+              try {
+                peer.pc.restartIce();
+              } catch {
+                // Ignore closed peer
+              }
+            }
+          }, 3200);
+        }
       } else if (pc.connectionState === 'failed') {
-        pc.restartIce();
+        if (peer.disconnectRetryTimer !== null) {
+          window.clearTimeout(peer.disconnectRetryTimer);
+          peer.disconnectRetryTimer = null;
+        }
+        try {
+          pc.restartIce();
+        } catch {
+          // Ignore closed peer
+        }
       }
       this.emitSnapshot();
     };
@@ -498,27 +614,19 @@ class VoiceMeshService {
         peer.audioEl = audio;
       }
 
+      // Passive speaking-level analyser ONLY — audio output always goes through native <audio>
       this.attachRemoteAnalyser(peer, stream);
 
       if (peer.audioEl) {
-        const muted = this.locallyMutedUids.has(peerUid);
         peer.audioEl.srcObject = stream;
-        if (peer.webAudioRouted) {
-          // Keep DOM sink muted so Chromium decodes WebRTC RTP continuously without doubling Web Audio output
-          peer.audioEl.muted = true;
-          peer.audioEl.volume = 0;
-        } else {
-          peer.audioEl.muted = muted;
-          peer.audioEl.volume = muted ? 0 : 1;
-        }
-        void peer.audioEl.play().catch(() => {});
+        this.tryPlayPeerAudio(peer, peerUid);
       }
 
       ev.track.onunmute = () => {
         if (this.peers.get(peerUid) !== peer) return;
         this.ensureAudioContext();
         if (peer.audioEl && peer.remoteStream) {
-          void peer.audioEl.play().catch(() => {});
+          this.tryPlayPeerAudio(peer, peerUid);
         }
         this.emitSnapshot();
       };
@@ -527,7 +635,7 @@ class VoiceMeshService {
         if (this.peers.get(peerUid) !== peer) return;
         this.attachRemoteAnalyser(peer, stream);
         if (peer.audioEl) {
-          void peer.audioEl.play().catch(() => {});
+          this.tryPlayPeerAudio(peer, peerUid);
         }
       };
 
@@ -549,6 +657,28 @@ class VoiceMeshService {
     }
   }
 
+  private tryPlayPeerAudio(peer: InternalPeer, peerUid: string) {
+    if (!peer.audioEl) return;
+    const muted = this.locallyMutedUids.has(peerUid);
+    peer.audioEl.muted = muted;
+    peer.audioEl.volume = muted ? 0 : 1;
+    void peer.audioEl
+      .play()
+      .then(() => {
+        if (this.audioBlocked) {
+          this.audioBlocked = false;
+          this.emitSnapshot();
+        }
+      })
+      .catch((err) => {
+        const name = err instanceof Error ? err.name : '';
+        if (name === 'NotAllowedError' && !this.audioBlocked) {
+          this.audioBlocked = true;
+          this.emitSnapshot();
+        }
+      });
+  }
+
   private async handleIncomingSignal(fromUid: string, payload: VoiceSignalPayload) {
     if (!this.roomCode) return;
 
@@ -566,7 +696,9 @@ class VoiceMeshService {
         const inRoom = this.currentRoom?.players.some((p) => p.uid === fromUid && p.connected);
         if (myUid && inRoom) {
           await this.ensureIceServers();
-          this.createPeer(myUid, fromUid);
+          if (!this.peers.has(fromUid) && !this.creatingPeers.has(fromUid)) {
+            this.createPeer(myUid, fromUid);
+          }
           this.emitSnapshot();
         }
       }
@@ -586,9 +718,18 @@ class VoiceMeshService {
         return;
       }
       await this.ensureIceServers();
-      this.createPeer(myUid, fromUid);
+      if (!this.peers.has(fromUid) && !this.creatingPeers.has(fromUid)) {
+        this.createPeer(myUid, fromUid);
+      }
       peer = this.peers.get(fromUid);
-      if (!peer) return;
+      if (!peer) {
+        const q = this.pendingSignals.get(fromUid) ?? [];
+        if (q.length < 24) {
+          q.push(payload);
+          this.pendingSignals.set(fromUid, q);
+        }
+        return;
+      }
     }
 
     const { pc } = peer;
@@ -676,35 +817,24 @@ class VoiceMeshService {
   }
 
   private attachRemoteAnalyser(peer: InternalPeer, stream: MediaStream) {
+    // Passive tap ONLY: never connect remote WebRTC audio to ctx.destination,
+    // because suspended AudioContext or Chromium graph glitches silently mute playback.
     const ctx = this.ensureAudioContext();
-    if (!ctx) {
-      peer.webAudioRouted = false;
-      return;
-    }
+    if (!ctx) return;
     try {
       peer.analyserSource?.disconnect();
-      peer.gainNode?.disconnect();
       peer.analyser?.disconnect();
 
       const source = ctx.createMediaStreamSource(stream);
-      const gainNode = ctx.createGain();
-      const locallyMuted = this.locallyMutedUids.has(peer.uid);
-      gainNode.gain.value = locallyMuted ? 0 : 1;
-
       const analyser = ctx.createAnalyser();
       analyser.fftSize = 256;
-
-      source.connect(gainNode);
-      gainNode.connect(analyser);
-      analyser.connect(ctx.destination);
+      source.connect(analyser);
 
       peer.analyserSource = source;
-      peer.gainNode = gainNode;
       peer.analyser = analyser;
       peer.analyserBuf = new Uint8Array(new ArrayBuffer(analyser.fftSize));
-      peer.webAudioRouted = true;
     } catch {
-      peer.webAudioRouted = false;
+      // Ignore analyser failures; native <audio> playback remains unaffected
     }
   }
 
@@ -778,9 +908,13 @@ class VoiceMeshService {
     if (!peer) return;
     this.peers.delete(uid);
 
+    if (peer.disconnectRetryTimer !== null && typeof window !== 'undefined') {
+      window.clearTimeout(peer.disconnectRetryTimer);
+      peer.disconnectRetryTimer = null;
+    }
+
     try {
       peer.analyserSource?.disconnect();
-      peer.gainNode?.disconnect();
       peer.analyser?.disconnect();
     } catch {
       // Ignore
@@ -835,7 +969,9 @@ class VoiceMeshService {
     this.localMicPending = false;
     this.localSpeaking = false;
     this.micError = null;
+    this.audioBlocked = false;
     this.roomCode = null;
+    this.creatingPeers.clear();
     this.remoteMicKnown.clear();
     this.pendingSignals.clear();
     this.locallyMutedUids.clear();

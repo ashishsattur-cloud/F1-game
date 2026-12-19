@@ -26,6 +26,7 @@ export interface MultiplayerLobbyPlayer {
   connected: boolean;
   gridSlot: number;
   isHost: boolean;
+  micActive?: boolean;
 }
 
 export interface MultiplayerStandingEntry {
@@ -46,6 +47,7 @@ export interface MultiplayerStandingEntry {
   dnfReason?: string | null;
   finished: boolean;
   finishTime: number | null;
+  finishOrder?: number | null;
 }
 
 export interface MultiplayerRoomState {
@@ -93,6 +95,7 @@ export interface MultiplayerCarNetState {
   dnfReason: string | null;
   finished: boolean;
   finishTime: number | null;
+  finishOrder?: number | null;
   damage: DamageState;
   sampleTimeMs?: number;
 }
@@ -120,6 +123,7 @@ export interface ClientTelemetryFrame {
   dnfReason: string | null;
   finished: boolean;
   finishTime: number | null;
+  finishOrder?: number | null;
   damage: DamageState;
   seq?: number;
   clientTimeMs?: number;
@@ -193,6 +197,16 @@ export type VoiceSignalPayload =
   | { kind: 'ice'; candidate: RTCIceCandidateInit }
   | { kind: 'mic_state'; micActive: boolean };
 
+export interface RoomChatMessage {
+  id: string;
+  uid: string;
+  driverName: string;
+  driverCode: string;
+  teamColor: string;
+  text: string;
+  sentAtMs: number;
+}
+
 export type MultiplayerClientMessage =
   | {
       type: 'auth';
@@ -230,6 +244,8 @@ export type MultiplayerClientMessage =
   | { type: 'room:return_lobby' }
   | { type: 'race:telemetry'; frame: ClientTelemetryFrame }
   | { type: 'voice:signal'; targetUid: string; payload: VoiceSignalPayload }
+  | { type: 'voice:mic_state'; micActive: boolean }
+  | { type: 'chat:send'; text: string }
   | { type: 'ping'; ts: number };
 
 export type MultiplayerServerMessage =
@@ -265,6 +281,8 @@ export type MultiplayerServerMessage =
       fastestLapTime: number | null;
     }
   | { type: 'voice:signal'; fromUid: string; payload: VoiceSignalPayload }
+  | { type: 'chat:history'; messages: RoomChatMessage[] }
+  | { type: 'chat:message'; message: RoomChatMessage }
   | { type: 'pong'; ts: number; serverTime: number };
 
 export interface MultiplayerResultDoc {

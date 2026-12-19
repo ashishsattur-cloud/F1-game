@@ -6,6 +6,7 @@ import {
   LogOut,
   Mic,
   MicOff,
+  RefreshCw,
   Send,
   Shield,
   UserCheck,
@@ -46,6 +47,7 @@ import {
 import { multiplayerClient } from '../store/multiplayerClient';
 import { voiceMesh, type VoiceMeshSnapshot } from '../store/voiceMesh';
 import { sampleSmoothCircuit2D } from '../engine/trackSpline';
+import RoomChatDrawer from './RoomChatDrawer';
 
 interface MultiplayerLobbyPanelProps {
   career: CareerState;
@@ -130,6 +132,7 @@ export default function MultiplayerLobbyPanel({
   const [inviteFeedback, setInviteFeedback] = useState<{ ok: boolean; text: string } | null>(null);
   const [friendBusyPairId, setFriendBusyPairId] = useState<string | null>(null);
   const [voice, setVoice] = useState<VoiceMeshSnapshot>(() => voiceMesh.getSnapshot());
+  const [lobbyChatOpen, setLobbyChatOpen] = useState(false);
   const [presenceNowMs, setPresenceNowMs] = useState<number>(() => Date.now());
 
   useEffect(() => {
@@ -432,6 +435,16 @@ export default function MultiplayerLobbyPanel({
             </button>
 
             <button
+              type="button"
+              onClick={() => void voiceMesh.reconnectVoice()}
+              title="Reconnect voice audio with players in this room"
+              aria-label="Reconnect Voice"
+              className="p-2 rounded-md border border-white/15 bg-[#1B202C] hover:bg-[#252c3b] text-slate-300 hover:text-cyan-300 transition-colors cursor-pointer flex items-center justify-center"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+            </button>
+
+            <button
               onClick={() => multiplayerClient.leaveRoom()}
               className="px-3.5 py-2 rounded-md bg-[#1B202C] hover:bg-[#252c3b] border border-white/15 text-xs font-semibold text-slate-200 flex items-center gap-1.5 cursor-pointer"
             >
@@ -440,6 +453,17 @@ export default function MultiplayerLobbyPanel({
             </button>
           </div>
         </div>
+
+        {voice.audioBlocked && (
+          <button
+            type="button"
+            onClick={() => voiceMesh.resumeAudioPlayback()}
+            className="w-full px-3.5 py-2 rounded-lg bg-amber-500/15 border border-amber-400/45 text-xs text-amber-200 flex items-center justify-between gap-2 cursor-pointer"
+          >
+            <span>Browser blocked voice playback — tap here to enable player audio.</span>
+            <Volume2 className="w-4 h-4 shrink-0" />
+          </button>
+        )}
 
         {(errorMsg || voice.micError) && (
           <div className="px-3.5 py-2 rounded-lg bg-red-500/12 border border-red-500/35 text-xs text-red-200 flex items-center justify-between gap-2">
@@ -679,28 +703,45 @@ export default function MultiplayerLobbyPanel({
                           </span>
                         ) : (
                           p.connected && (
-                            <button
-                              type="button"
-                              onClick={() => voiceMesh.togglePeerMute(p.uid)}
-                              title={
-                                peerVoice?.locallyMuted
-                                  ? `Unmute ${p.driverName}`
-                                  : `Mute ${p.driverName}`
-                              }
-                              className={`p-1 rounded border transition-colors cursor-pointer ${
-                                peerVoice?.locallyMuted
-                                  ? 'bg-red-500/15 border-red-500/45 text-red-400 hover:border-red-400'
-                                  : peerVoice?.isSpeaking
-                                    ? 'bg-emerald-500/20 border-emerald-400 text-emerald-300'
-                                    : 'bg-[#1B202C] border-white/10 text-slate-300 hover:border-white/30'
-                              }`}
-                            >
-                              {peerVoice?.locallyMuted ? (
-                                <VolumeX className="w-3.5 h-3.5" />
-                              ) : (
-                                <Volume2 className="w-3.5 h-3.5" />
+                            <div className="flex items-center gap-1.5">
+                              {peerVoice &&
+                                (peerVoice.connectionState === 'failed' ||
+                                  peerVoice.connectionState === 'disconnected') && (
+                                  <span
+                                    className="text-[10px] font-mono text-amber-300"
+                                    title="Voice connection dropped — click Reconnect Voice above"
+                                  >
+                                    {peerVoice.connectionState === 'failed' ? 'NO AUDIO' : 'RETRY'}
+                                  </span>
+                                )}
+                              {peerVoice && peerVoice.connectionState === 'connecting' && (
+                                <span className="text-[10px] font-mono text-slate-400">
+                                  JOINING
+                                </span>
                               )}
-                            </button>
+                              <button
+                                type="button"
+                                onClick={() => voiceMesh.togglePeerMute(p.uid)}
+                                title={
+                                  peerVoice?.locallyMuted
+                                    ? `Unmute ${p.driverName}`
+                                    : `Mute ${p.driverName}`
+                                }
+                                className={`p-1 rounded border transition-colors cursor-pointer ${
+                                  peerVoice?.locallyMuted
+                                    ? 'bg-red-500/15 border-red-500/45 text-red-400 hover:border-red-400'
+                                    : peerVoice?.isSpeaking
+                                      ? 'bg-emerald-500/20 border-emerald-400 text-emerald-300'
+                                      : 'bg-[#1B202C] border-white/10 text-slate-300 hover:border-white/30'
+                                }`}
+                              >
+                                {peerVoice?.locallyMuted ? (
+                                  <VolumeX className="w-3.5 h-3.5" />
+                                ) : (
+                                  <Volume2 className="w-3.5 h-3.5" />
+                                )}
+                              </button>
+                            </div>
                           )
                         )}
                         {!isMe && (
@@ -951,6 +992,13 @@ export default function MultiplayerLobbyPanel({
                 </div>
               )}
             </div>
+
+            <RoomChatDrawer
+              variant="lobby"
+              localUid={accountMeta.uid}
+              open={lobbyChatOpen}
+              onToggle={() => setLobbyChatOpen((v) => !v)}
+            />
 
             <div className="pt-1 space-y-2">
               {room.status !== 'lobby' ? (

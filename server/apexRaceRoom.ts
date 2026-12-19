@@ -33,6 +33,7 @@ import type {
   MultiplayerRoomSettings,
   MultiplayerRoomState,
   MultiplayerStandingEntry,
+  RoomChatMessage,
   VoiceSignalPayload,
 } from '../src/types/multiplayer.ts';
 
@@ -90,6 +91,8 @@ interface ServerPlayerRuntime {
   lastTelemetryAcceptedAtMs: number;
   lastSeq: number;
   gapExtrapolatedSec: number;
+  maxProgress: number;
+  finishOrder: number | null;
 }
 
 interface ServerAiAgent {
@@ -109,6 +112,7 @@ interface ServerAiAgent {
   bestLapTime: number | null;
   finished: boolean;
   finishTime: number | null;
+  finishOrder: number | null;
   aiLaneOffset: number;
   aiSteer: number;
   gridSlotOffset: number;
@@ -233,6 +237,7 @@ function makeInitialTelemetryFrame(
     dnfReason: null,
     finished: false,
     finishTime: null,
+    finishOrder: null,
     damage: makeDefaultDamage(),
   };
 }
@@ -261,6 +266,10 @@ export class ApexRaceRoom extends Room<{
   private trackWetness = 0;
   private rainIntensity = 0;
   private results: MultiplayerStandingEntry[] = [];
+  private nextFinishOrder = 1;
+  private chatHistory: RoomChatMessage[] = [];
+  private chatRateBuckets = new Map<string, number[]>();
+  private chatSeq = 1;
 
   async onAuth(
     _client: Client,
@@ -403,6 +412,14 @@ export class ApexRaceRoom extends Room<{
         this.relayVoiceSignal(client, msg?.targetUid, msg?.payload);
       }
     );
+
+    this.onMessage('voice:mic_state', (client, msg: { micActive?: unknown }) => {
+      this.handleMicStateUpdate(client, Boolean(msg?.micActive));
+    });
+
+    this.onMessage('chat:send', (client, msg: { text?: unknown }) => {
+      this.handleChatSend(client, msg?.text);
+    });
   }
 
   onJoin(client: Client, options: Record<string, unknown>) {
@@ -432,6 +449,9 @@ export class ApexRaceRoom extends Room<{
         existing.startingCompound = compound;
       }
       this.broadcastRoomState();
+      if (this.chatHistory.length > 0) {
+        client.send('chat:history', { messages: this.chatHistory });
+      }
 
       if (this.state.status === 'countdown' || this.state.status === 'racing') {
         client.send('race:start', {
@@ -471,6 +491,7 @@ export class ApexRaceRoom extends Room<{
     p.connected = true;
     p.gridSlot = slot;
     p.isHost = isFirst;
+    p.micActive = false;
     this.state.players.set(auth.uid, p);
 
     this.runtimePlayers.set(auth.uid, {
@@ -481,10 +502,15 @@ export class ApexRaceRoom extends Room<{
       lastTelemetryAcceptedAtMs: 0,
       lastSeq: 0,
       gapExtrapolatedSec: 0,
+      maxProgress: -0.05,
+      finishOrder: null,
     });
     this.sessionToUid.set(client.sessionId, auth.uid);
 
     this.broadcastRoomState();
+    if (this.chatHistory.length > 0) {
+      client.send('chat:history', { messages: this.chatHistory });
+    }
   }
 
   async onDrop(client: Client) {
@@ -492,6 +518,7 @@ export class ApexRaceRoom extends Room<{
     const p = uid ? this.state.players.get(uid) : undefined;
     if (p) {
       p.connected = false;
+      p.micActive = false;
       this.broadcastRoomState();
     }
 
@@ -513,6 +540,9 @@ export class ApexRaceRoom extends Room<{
     if (p) {
       p.connected = true;
       this.broadcastRoomState();
+      if (this.chatHistory.length > 0) {
+        client.send('chat:history', { messages: this.chatHistory });
+      }
       if (this.state.status === 'countdown' || this.state.status === 'racing') {
         client.send('race:start', {
           room: this.buildRoomStateSnapshot(),
@@ -536,6 +566,9 @@ export class ApexRaceRoom extends Room<{
 
   onDispose() {
     this.setSimulationInterval(undefined);
+    // Explicitly wipe ephemeral room chat buffer when room ends
+    this.chatHistory = [];
+    this.chatRateBuckets.clear();
     if (this.state?.roomCode) {
       activeRoomsByCode.delete(this.state.roomCode);
     }
@@ -554,9 +587,12 @@ export class ApexRaceRoom extends Room<{
   private removePlayerByUid(uid: string) {
     this.state.players.delete(uid);
     this.runtimePlayers.delete(uid);
+    this.chatRateBuckets.delete(uid);
 
     if (this.state.players.size === 0) {
       this.setSimulationInterval(undefined);
+      this.chatHistory = [];
+      this.chatRateBuckets.clear();
       return;
     }
 
@@ -679,11 +715,84 @@ export class ApexRaceRoom extends Room<{
         sanitized = { kind: 'ice', candidate: cleanCand };
       }
     } else if (p.kind === 'mic_state') {
-      sanitized = { kind: 'mic_state', micActive: Boolean(p.micActive) };
+      const micActive = Boolean(p.micActive);
+      sanitized = { kind: 'mic_state', micActive };
+      const sender = this.state.players.get(fromUid);
+      if (sender && sender.micActive !== micActive) {
+        sender.micActive = micActive;
+        this.broadcastRoomState();
+      }
     }
 
     if (!sanitized) return;
     targetClient.send('voice:signal', { fromUid, payload: sanitized });
+  }
+
+  private handleMicStateUpdate(client: Client, micActive: boolean) {
+    const fromUid = this.sessionToUid.get(client.sessionId);
+    if (!fromUid) return;
+    const player = this.state.players.get(fromUid);
+    if (!player) return;
+    if (player.micActive !== micActive) {
+      player.micActive = micActive;
+      this.broadcastRoomState();
+    }
+    // Also fan out mic_state directly to every other connected client in the room
+    for (const c of this.clients) {
+      if (c.sessionId !== client.sessionId) {
+        c.send('voice:signal', {
+          fromUid,
+          payload: { kind: 'mic_state', micActive } satisfies VoiceSignalPayload,
+        });
+      }
+    }
+  }
+
+  private handleChatSend(client: Client, rawText: unknown) {
+    const uid = this.sessionToUid.get(client.sessionId);
+    if (!uid || typeof rawText !== 'string') return;
+    const player = this.state.players.get(uid);
+    if (!player) return;
+
+    // Strip ASCII control characters, collapse newlines, enforce max length
+    let cleaned = '';
+    for (let i = 0; i < rawText.length; i++) {
+      const code = rawText.charCodeAt(i);
+      if (code >= 32 && code !== 127) {
+        cleaned += rawText[i];
+      } else if (code === 10 || code === 13 || code === 9) {
+        cleaned += ' ';
+      }
+    }
+    cleaned = cleaned.trim().slice(0, 240);
+    if (!cleaned) return;
+
+    // Simple sliding-window rate limit: max 5 messages per 5 seconds per player
+    const now = Date.now();
+    const prevTimes = (this.chatRateBuckets.get(uid) ?? []).filter((ts) => now - ts < 5000);
+    if (prevTimes.length >= 5) {
+      return;
+    }
+    prevTimes.push(now);
+    this.chatRateBuckets.set(uid, prevTimes);
+
+    const team = TEAMS.find((t) => t.id === player.teamId) ?? TEAMS[0];
+    const message: RoomChatMessage = {
+      id: `m_${now}_${this.chatSeq++}`,
+      uid: player.uid,
+      driverName: player.driverName,
+      driverCode: player.driverCode,
+      teamColor: team.primaryColor,
+      text: cleaned,
+      sentAtMs: now,
+    };
+
+    this.chatHistory.push(message);
+    if (this.chatHistory.length > 100) {
+      this.chatHistory.splice(0, this.chatHistory.length - 100);
+    }
+
+    this.broadcast('chat:message', { message });
   }
 
   private buildRoomStateSnapshot(): MultiplayerRoomState {
@@ -701,6 +810,7 @@ export class ApexRaceRoom extends Room<{
         connected: p.connected,
         gridSlot: p.gridSlot,
         isHost: p.uid === this.state.hostUid,
+        micActive: p.micActive,
       }));
 
     return {
@@ -854,6 +964,7 @@ export class ApexRaceRoom extends Room<{
     this.state.fastestLapTime = 0;
     this.state.resultsJson = '[]';
     this.results = [];
+    this.nextFinishOrder = 1;
     this.collisionCooldowns.clear();
 
     const gridOrder = this.buildGridOrder();
@@ -886,6 +997,8 @@ export class ApexRaceRoom extends Room<{
           runtime.lastTelemetryAcceptedAtMs = Date.now();
           runtime.lastSeq = 0;
           runtime.gapExtrapolatedSec = 0;
+          runtime.maxProgress = initialProg;
+          runtime.finishOrder = null;
         }
       } else {
         const team = TEAMS.find((t) => t.id === entry.teamId) ?? TEAMS[0];
@@ -921,6 +1034,7 @@ export class ApexRaceRoom extends Room<{
           bestLapTime: null,
           finished: false,
           finishTime: null,
+          finishOrder: null,
           aiLaneOffset: sideOffset,
           aiSteer: 0,
           gridSlotOffset: sideOffset,
@@ -958,6 +1072,7 @@ export class ApexRaceRoom extends Room<{
     this.state.raceElapsed = 0;
     this.state.resultsJson = '[]';
     this.results = [];
+    this.nextFinishOrder = 1;
     this.collisionCooldowns.clear();
 
     for (const p of this.state.players.values()) {
@@ -1017,15 +1132,21 @@ export class ApexRaceRoom extends Room<{
       }
     }
 
-    // Validate monotonic lap progression and realistic minimum lap time (>12s)
+    // Validate monotonic lap progression (unified 0-indexed scale: (lap - 1) + t)
     const maxLaps = Math.max(1, this.state.settings.laps);
     const rawLap = Math.round(cleanNum(frame.lap, 1, maxLaps, prev.lap));
-    const validatedLap =
-      rawLap >= prev.lap && rawLap <= prev.lap + 1 ? Math.min(maxLaps, rawLap) : prev.lap;
+    const validatedLap = prev.finished
+      ? maxLaps
+      : rawLap >= prev.lap && rawLap <= prev.lap + 1
+        ? Math.min(maxLaps, rawLap)
+        : prev.lap;
 
     const rawProg = cleanNum(frame.totalProgress, -2, maxLaps + 2, prev.totalProgress);
-    const validatedProg =
-      rawProg <= prev.totalProgress + 0.45 ? rawProg : prev.totalProgress + 0.45;
+    let validatedProg = prev.finished
+      ? Math.max(prev.totalProgress, maxLaps + 0.001)
+      : rawProg <= prev.totalProgress + 0.55
+        ? rawProg
+        : prev.totalProgress + 0.55;
 
     const nextBestLap =
       typeof frame.bestLapTime === 'number' &&
@@ -1044,12 +1165,28 @@ export class ApexRaceRoom extends Room<{
         ? frame.lastLapTime
         : prev.lastLapTime;
 
-    // Server-enforced finish validation (cannot finish before completing required laps)
+    // Server-enforced finish validation on 0-indexed progress scale:
+    // On a 3-lap race, final lap runs from 2.0 to ~2.999 and wraps to ~2.002 on crossing.
+    const reachedFinalSector =
+      validatedLap >= maxLaps &&
+      (runtime.maxProgress >= maxLaps - 0.14 ||
+        prev.totalProgress >= maxLaps - 0.14 ||
+        rawProg >= maxLaps - 0.08);
+    const minRaceDurationSec = maxLaps * 10;
     const canFinish =
       this.state.status === 'racing' &&
-      validatedLap >= maxLaps &&
-      validatedProg >= maxLaps + 0.95;
-    const isFinished = prev.finished || (Boolean(frame.finished) && canFinish);
+      this.state.raceElapsed >= minRaceDurationSec &&
+      reachedFinalSector;
+
+    const newlyFinished = !prev.finished && Boolean(frame.finished) && canFinish;
+    const isFinished = prev.finished || newlyFinished;
+    if (newlyFinished) {
+      runtime.finishOrder = this.nextFinishOrder++;
+      validatedProg = maxLaps + 0.001;
+    } else if (!isFinished) {
+      runtime.maxProgress = Math.max(runtime.maxProgress, validatedProg);
+    }
+
     const finishTime = isFinished
       ? prev.finishTime ?? round3(this.state.raceElapsed)
       : null;
@@ -1086,6 +1223,7 @@ export class ApexRaceRoom extends Room<{
           : prev.dnfReason,
       finished: isFinished,
       finishTime,
+      finishOrder: runtime.finishOrder,
       damage: {
         frontWingLeft: cleanDmg(frame.damage?.frontWingLeft, prev.damage.frontWingLeft),
         frontWingRight: cleanDmg(frame.damage?.frontWingRight, prev.damage.frontWingRight),
@@ -1250,7 +1388,8 @@ export class ApexRaceRoom extends Room<{
         agent.startedRaceLine = true;
         agent.lap = 1;
         agent.currentLapStartTime = this.state.raceElapsed;
-        agent.totalProgress = 1 + t;
+        // Unified 0-indexed progress scale: (lap - 1) + t
+        agent.totalProgress = t;
       } else {
         agent.totalProgress = t > 0.5 ? t - 1 : t;
       }
@@ -1277,8 +1416,9 @@ export class ApexRaceRoom extends Room<{
       if (!agent.finished && agent.lap > this.state.settings.laps) {
         agent.finished = true;
         agent.finishTime = round3(this.state.raceElapsed);
+        agent.finishOrder = this.nextFinishOrder++;
         agent.lap = this.state.settings.laps;
-        agent.totalProgress = this.state.settings.laps + 1 + t;
+        agent.totalProgress = this.state.settings.laps + 0.001 + Math.min(0.9, t);
         agent.lastT = t;
         return;
       }
@@ -1286,7 +1426,8 @@ export class ApexRaceRoom extends Room<{
 
     agent.lastT = t;
     if (!agent.finished) {
-      agent.totalProgress = agent.lap + t;
+      // Unified 0-indexed progress scale: (lap - 1) + t
+      agent.totalProgress = agent.lap - 1 + t;
     }
   }
 
@@ -1826,6 +1967,7 @@ export class ApexRaceRoom extends Room<{
         dnfReason: rt.telemetry.dnfReason,
         finished: rt.telemetry.finished,
         finishTime: rt.telemetry.finishTime,
+        finishOrder: rt.finishOrder,
       });
     }
 
@@ -1845,11 +1987,17 @@ export class ApexRaceRoom extends Room<{
         dnfReason: ai.car.dnfReason,
         finished: ai.finished,
         finishTime: ai.finishTime,
+        finishOrder: ai.finishOrder,
       });
     }
 
     entries.sort((a, b) => {
-      if (a.finished && b.finished) return (a.finishTime ?? 9999) - (b.finishTime ?? 9999);
+      if (a.finished && b.finished) {
+        const oa = a.finishOrder ?? Number.MAX_SAFE_INTEGER;
+        const ob = b.finishOrder ?? Number.MAX_SAFE_INTEGER;
+        if (oa !== ob) return oa - ob;
+        return (a.finishTime ?? 9999) - (b.finishTime ?? 9999);
+      }
       if (a.finished) return -1;
       if (b.finished) return 1;
       if (a.retired && !b.retired) return 1;
@@ -1859,6 +2007,7 @@ export class ApexRaceRoom extends Room<{
 
     const leader = entries[0];
     const lapRef = CIRCUITS[this.state.settings.circuitId as CircuitId].targetLapTimeSec;
+    const maxLaps = Math.max(1, this.state.settings.laps);
 
     return entries.map((e, idx) => {
       let gapSec = 0;
@@ -1866,7 +2015,8 @@ export class ApexRaceRoom extends Room<{
         if (e.finished && leader.finishTime !== null && e.finishTime !== null) {
           gapSec = Math.max(0, e.finishTime - leader.finishTime);
         } else {
-          gapSec = Math.max(0, (leader.progress - e.progress) * lapRef);
+          const refProg = leader.finished ? Math.min(leader.progress, maxLaps) : leader.progress;
+          gapSec = Math.max(0, (refProg - Math.min(e.progress, maxLaps)) * lapRef);
         }
       }
       return {
@@ -1926,6 +2076,7 @@ export class ApexRaceRoom extends Room<{
         dnfReason: ai.car.dnfReason,
         finished: ai.finished,
         finishTime: ai.finishTime !== null ? round3(ai.finishTime) : null,
+        finishOrder: ai.finishOrder,
         sampleTimeMs: serverTimeMs,
         damage: {
           frontWingLeft: Math.round(ai.car.damage.frontWingLeft),

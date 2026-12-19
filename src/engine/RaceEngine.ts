@@ -78,6 +78,7 @@ interface RacerAgent {
   lapHistory: BenchmarkLapEntry[];
   finished: boolean;
   finishTime: number | null;
+  finishOrder: number | null;
   aiLaneOffset: number;
   aiTargetLaneOffset: number;
   aiSteer: number;
@@ -1135,6 +1136,7 @@ export class RaceEngine {
         lapHistory: [],
         finished: false,
         finishTime: null,
+        finishOrder: null,
         aiLaneOffset: sideOffset,
         aiTargetLaneOffset: (Math.random() - 0.5) * 3.0,
         aiSteer: 0,
@@ -1309,6 +1311,21 @@ export class RaceEngine {
     return this.cameraMode;
   }
 
+  private isSpectatingMode(): boolean {
+    return this.racePhase === 'dnf' || (this.isMultiplayer && this.racePhase === 'finished');
+  }
+
+  private pickDefaultPostFinishSpectateTarget(): string {
+    const ordered = this.getSortedRacers();
+    const racingHuman = ordered.find(
+      (r) => r.isHuman && !r.isPlayer && !r.finished && !r.car.retired
+    );
+    if (racingHuman) return racingHuman.id;
+    const racingAny = ordered.find((r) => !r.isPlayer && !r.finished && !r.car.retired);
+    if (racingAny) return racingAny.id;
+    return this.playerAgent.id;
+  }
+
   private getSortedRacers(): RacerAgent[] {
     if (this.isMultiplayer && this.mpStandings && this.mpStandings.length > 0) {
       const orderMap = new Map<string, number>();
@@ -1318,10 +1335,15 @@ export class RaceEngine {
       );
     }
     return [...this.racers].sort((a, b) => {
-      if (a.car.retired !== b.car.retired) return a.car.retired ? 1 : -1;
-      if (a.finished && b.finished) return (a.finishTime ?? 0) - (b.finishTime ?? 0);
+      if (a.finished && b.finished) {
+        const oa = a.finishOrder ?? Number.MAX_SAFE_INTEGER;
+        const ob = b.finishOrder ?? Number.MAX_SAFE_INTEGER;
+        if (oa !== ob) return oa - ob;
+        return (a.finishTime ?? 0) - (b.finishTime ?? 0);
+      }
       if (a.finished) return -1;
       if (b.finished) return 1;
+      if (a.car.retired !== b.car.retired) return a.car.retired ? 1 : -1;
       return b.totalProgress - a.totalProgress;
     });
   }
@@ -1678,7 +1700,8 @@ export class RaceEngine {
   }
 
   public cycleSpectateTarget(delta: -1 | 1) {
-    if (this.racePhase !== 'dnf' || this.racers.length === 0 || this.dnfSpectateLockSec > 0) return;
+    if (!this.isSpectatingMode() || this.racers.length === 0) return;
+    if (this.racePhase === 'dnf' && this.dnfSpectateLockSec > 0) return;
     const ordered = this.getSortedRacers();
     const curIdx = ordered.findIndex((r) => r.id === this.spectateTargetId);
     const startIdx = curIdx >= 0 ? curIdx : 0;
@@ -1692,7 +1715,8 @@ export class RaceEngine {
   }
 
   public setSpectateTarget(agentId: string) {
-    if (this.racePhase !== 'dnf' || this.dnfSpectateLockSec > 0) return;
+    if (!this.isSpectatingMode()) return;
+    if (this.racePhase === 'dnf' && this.dnfSpectateLockSec > 0) return;
     const exists = this.racers.some((r) => r.id === agentId);
     if (exists && agentId !== this.spectateTargetId) {
       this.spectateTargetId = agentId;
@@ -1957,6 +1981,10 @@ export class RaceEngine {
     this.fastestLapDriverCode = snap.fastestLapDriverCode;
     this.fastestLapTime = snap.fastestLapTime;
     this.mpStandings = snap.standings;
+    const myStanding = snap.standings.find((s) => s.id === this.playerAgent.id);
+    if (myStanding && typeof myStanding.finishOrder === 'number') {
+      this.playerAgent.finishOrder = myStanding.finishOrder;
+    }
 
     if (this.racePhase === 'countdown') {
       const lights = Math.max(0, Math.min(5, snap.countdownLights));
@@ -2094,6 +2122,9 @@ export class RaceEngine {
       agent.pitStops = remote.pitStops;
       agent.finished = remote.finished;
       agent.finishTime = remote.finishTime;
+      if (typeof remote.finishOrder === 'number') {
+        agent.finishOrder = remote.finishOrder;
+      }
       const protectFromDnf = this.playerDnfDisabled && agent.isHuman;
       agent.car.retired = protectFromDnf ? false : remote.retired;
       agent.car.dnfReason = protectFromDnf ? null : remote.dnfReason;
@@ -2187,6 +2218,9 @@ export class RaceEngine {
       if (agent) {
         agent.finished = r.finished;
         agent.finishTime = r.finishTime;
+        if (typeof r.finishOrder === 'number') {
+          agent.finishOrder = r.finishOrder;
+        }
         agent.car.retired = r.retired;
         agent.car.dnfReason = r.dnfReason ?? agent.car.dnfReason;
       }
@@ -2228,6 +2262,7 @@ export class RaceEngine {
       dnfReason: c.dnfReason,
       finished: p.finished,
       finishTime: p.finishTime,
+      finishOrder: p.finishOrder ?? null,
       damage: { ...c.damage },
     });
   }
@@ -3767,9 +3802,15 @@ export class RaceEngine {
           agent.finishTime = this.raceElapsed + extraPen;
 
           if (agent.isPlayer && this.isMultiplayer) {
+            // Pin finished car progress strictly above unfinished laps so local sorting stays locked too
+            agent.totalProgress = Math.max(agent.totalProgress, this.config.laps + 0.001);
             this.mpWaitingForFinishers = !this.mpFinishedAll;
             this.sendMultiplayerTelemetryNow();
-            if (this.mpFinishedAll) {
+            if (!this.mpFinishedAll) {
+              this.spectateTargetId = this.pickDefaultPostFinishSpectateTarget();
+              this.camInitialized = false;
+              this.broadcastSampleIdx = -999;
+            } else {
               this.triggerPodiumCeremonyIfEarned();
             }
           } else if (agent.isPlayer) {
@@ -3791,11 +3832,13 @@ export class RaceEngine {
     }
 
     agent.lastT = t;
-    agent.totalProgress = !agent.startedRaceLine
-      ? t > 0.5
-        ? t - 1
-        : t
-      : (agent.lap - 1) + t;
+    agent.totalProgress = agent.finished
+      ? Math.max(agent.totalProgress, this.config.laps + 0.001)
+      : !agent.startedRaceLine
+        ? t > 0.5
+          ? t - 1
+          : t
+        : (agent.lap - 1) + t;
     this.updateSectorProgress(agent, t);
   }
 
@@ -3868,13 +3911,7 @@ export class RaceEngine {
   }
 
   private triggerPodiumCeremonyIfEarned() {
-    const sorted = [...this.racers].sort((a, b) => {
-      if (a.car.retired !== b.car.retired) return a.car.retired ? 1 : -1;
-      if (a.finished && b.finished) return (a.finishTime ?? 0) - (b.finishTime ?? 0);
-      if (a.finished) return -1;
-      if (b.finished) return 1;
-      return b.totalProgress - a.totalProgress;
-    });
+    const sorted = this.getSortedRacers();
     const playerPos = sorted.findIndex((r) => r.isPlayer) + 1;
     if (playerPos < 1 || playerPos > 3) return;
 
@@ -3904,7 +3941,13 @@ export class RaceEngine {
   }
 
   private updateCamera(dt: number) {
-    if (this.podiumCeremonyMode !== 'none') {
+    const spectatingOtherInMpFinish =
+      this.isMultiplayer &&
+      this.racePhase === 'finished' &&
+      this.spectateTargetId !== null &&
+      this.spectateTargetId !== this.playerAgent.id;
+
+    if (this.podiumCeremonyMode !== 'none' && !spectatingOtherInMpFinish) {
       const pCar = this.playerAgent.car;
       const cycleOrder: Array<'helicopter' | 'trackside' | 'rolling'> = [
         'helicopter',
@@ -4016,7 +4059,7 @@ export class RaceEngine {
     }
 
     const activeAgent =
-      this.racePhase === 'dnf' && this.spectateTargetId
+      this.isSpectatingMode() && this.spectateTargetId
         ? (this.racers.find((r) => r.id === this.spectateTargetId) ?? this.playerAgent)
         : this.playerAgent;
     const pCar = activeAgent.car;
@@ -4392,7 +4435,7 @@ export class RaceEngine {
             : null;
 
     let spectateTarget: SpectateTargetInfo | null = null;
-    if (this.racePhase === 'dnf') {
+    if (this.isSpectatingMode()) {
       const spIdx = sorted.findIndex((r) => r.id === this.spectateTargetId);
       const spAgent = (spIdx >= 0 ? sorted[spIdx] : null) ?? this.playerAgent;
       const spStanding = mappedStandings.find((s) => s.id === spAgent.id);
@@ -4507,7 +4550,11 @@ export class RaceEngine {
       })(),
       lap: Math.min(this.playerAgent.lap, this.config.laps),
       totalLaps: this.config.laps,
-      position: playerStandingPos,
+      position:
+        this.isMultiplayer && this.mpStandings && this.mpStandings.length > 0
+          ? (this.mpStandings.find((s) => s.id === this.playerAgent.id)?.position ??
+            playerStandingPos)
+          : playerStandingPos,
       totalCars: this.racers.length,
       currentLapTime: Math.max(0, this.raceElapsed - this.playerAgent.currentLapStartTime),
       lastLapTime: this.playerAgent.lastLapTime,
@@ -5092,7 +5139,7 @@ export class RaceEngine {
               const duckFactor =
                 this.isMultiplayer && voiceMesh.isAnyoneSpeakingForDucking() ? 0.34 : 1.0;
               const spectateAudioAgent =
-                this.racePhase === 'dnf' && this.spectateTargetId
+                this.isSpectatingMode() && this.spectateTargetId
                   ? (this.racers.find((r) => r.id === this.spectateTargetId) ?? agent)
                   : agent;
               const audioCar = spectateAudioAgent.car;

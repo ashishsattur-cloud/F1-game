@@ -25,6 +25,7 @@ export const PlayerSchema = schema(
     connected: t.boolean().default(true),
     gridSlot: t.uint8().default(1),
     isHost: t.boolean().default(false),
+    micActive: t.boolean().default(false),
   },
   'PlayerSchema'
 );

@@ -12,12 +12,14 @@ import {
   Flag,
   Gamepad2,
   Maximize2,
+  MessageSquare,
   Mic,
   MicOff,
   Minimize2,
   Pause,
   Play,
   Radio,
+  RefreshCw,
   Rewind,
   RotateCcw,
   ShieldAlert,
@@ -59,6 +61,7 @@ import {
 } from '../utils/deviceMode';
 import MobileRaceOverlay from './MobileRaceOverlay';
 import PostRaceAnalytics from './PostRaceAnalytics';
+import RoomChatDrawer from './RoomChatDrawer';
 import { AchievementMedallionSvg } from './TrophyCabinetPanel';
 
 interface RaceHUDProps {
@@ -153,6 +156,9 @@ export default function RaceHUD({
   const lightsOutTimerRef = useRef<number | null>(null);
   const { isFullscreen, supported: fullscreenSupported, toggleFullscreen } = useFullscreen(false);
   const [voice, setVoice] = useState<VoiceMeshSnapshot>(() => voiceMesh.getSnapshot());
+  const [chatOpen, setChatOpen] = useState(false);
+  const [chatUnread, setChatUnread] = useState(0);
+  const [showMpClassification, setShowMpClassification] = useState(false);
   const [minimapPit, setMinimapPit] = useState<ReturnType<RaceEngine['getMinimapInfo']> | null>(
     null
   );
@@ -319,10 +325,18 @@ export default function RaceHUD({
           setShowPitPanel(false);
         }
         if (snap.racePhase === 'finished') {
-          setFinishSummary((prev) => (prev && !prev.waitingForFinishers ? prev : snap));
+          setFinishSummary((prev) => {
+            if (!isMultiplayer && prev && !prev.waitingForFinishers) return prev;
+            if (isMultiplayer && prev && !prev.waitingForFinishers && snap.waitingForFinishers) {
+              return prev;
+            }
+            return snap;
+          });
           if (!snap.waitingForFinishers && !finishedHandledRef.current) {
             finishedHandledRef.current = true;
-            setShowPodiumStandings(snap.podiumCeremonyMode === 'none');
+            if (!isMultiplayer) {
+              setShowPodiumStandings(snap.podiumCeremonyMode === 'none');
+            }
             onRaceFinished(snap);
           }
         }
@@ -376,23 +390,29 @@ export default function RaceHUD({
     engineRef.current?.updateAssists(assists);
   }, [assists]);
 
-  // ArrowLeft / ArrowRight spectator car cycling after player DNF (with crash-hold guard + repeat filter)
+  // ArrowLeft / ArrowRight spectator car cycling after DNF or finishing a multiplayer race
   const dnfSpectateHoldSec =
     telemetry?.racePhase === 'dnf' ? (telemetry.dnfSpectateReadyInSec ?? 0) : 0;
   const isDnfSpectateUnlocked =
     telemetry?.racePhase === 'dnf' && dnfSpectateHoldSec <= 0;
-  const isDnfSpectating =
-    isDnfSpectateUnlocked &&
+  const isMpPostFinishSpectate =
+    isMultiplayer && telemetry?.racePhase === 'finished';
+  const canSpectateCars = isDnfSpectateUnlocked || isMpPostFinishSpectate;
+  const isSpectatingActive =
+    canSpectateCars &&
     !paused &&
+    !chatOpen &&
     !showDnfClassification &&
+    !showMpClassification &&
     !showPostRaceAnalytics &&
-    !finishSummary;
+    (isMpPostFinishSpectate || !finishSummary);
 
   useEffect(() => {
-    if (!isDnfSpectating) return;
+    if (!isSpectatingActive) return;
     const onSpectateKeyDown = (e: KeyboardEvent) => {
       if (e.repeat) return;
-      if (document.activeElement?.tagName === 'INPUT') return;
+      const tag = document.activeElement?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
       if (e.code === 'ArrowLeft') {
         e.preventDefault();
         engineRef.current?.cycleSpectateTarget(-1);
@@ -403,7 +423,7 @@ export default function RaceHUD({
     };
     window.addEventListener('keydown', onSpectateKeyDown);
     return () => window.removeEventListener('keydown', onSpectateKeyDown);
-  }, [isDnfSpectating]);
+  }, [isSpectatingActive]);
 
   const togglePause = () => {
     setPaused((prev) => {
@@ -724,7 +744,7 @@ export default function RaceHUD({
                       isMultiplayer &&
                       (s.isPlayer ? voice.localSpeaking : Boolean(peerVoice?.isSpeaking));
                     const isSpectated =
-                      telemetry.racePhase === 'dnf' && telemetry.spectateTarget?.id === s.id;
+                      canSpectateCars && telemetry.spectateTarget?.id === s.id;
                     const prevDriver = idx > 0 ? telemetry.standings[idx - 1] : null;
                     const intervalSec =
                       idx === 0
@@ -738,12 +758,12 @@ export default function RaceHUD({
                       <div
                         key={s.id}
                         onClick={
-                          isDnfSpectateUnlocked
+                          canSpectateCars
                             ? () => engineRef.current?.setSpectateTarget(s.id)
                             : undefined
                         }
                         className={`flex items-center justify-between px-2 py-[3px] text-[10.5px] font-mono tabular-nums ${
-                          isDnfSpectateUnlocked ? 'cursor-pointer hover:bg-white/[0.06]' : ''
+                          canSpectateCars ? 'cursor-pointer hover:bg-white/[0.06]' : ''
                         } ${
                           isSpectated
                             ? 'bg-cyan-500/28 text-white font-semibold'
@@ -1276,8 +1296,59 @@ export default function RaceHUD({
         />
       )}
 
+      {/* Compact Mobile-Only Multiplayer Mic / Reconnect / Chat Quick Toggle */}
+      {deviceMode.isTouchDevice &&
+        isMultiplayer &&
+        !paused &&
+        !showPitPanel &&
+        !showMpClassification &&
+        !showPostRaceAnalytics && (
+          <div className="absolute top-14 right-2.5 z-20 flex items-center gap-1.5">
+            <button
+              type="button"
+              disabled={voice.localMicPending}
+              onClick={() => void voiceMesh.toggleMic()}
+              aria-label={voice.localMicActive ? 'Mute Microphone' : 'Unmute Microphone'}
+              className={`p-2 rounded-lg border cursor-pointer ${
+                voice.localMicPending
+                  ? 'bg-[#0B0D11]/90 border-amber-400/60 text-amber-300'
+                  : voice.localMicActive
+                    ? 'bg-emerald-600/25 border-emerald-400/80 text-emerald-300'
+                    : 'bg-[#0B0D11]/90 border-red-500/50 text-red-400'
+              }`}
+            >
+              {voice.localMicActive ? <Mic className="w-3.5 h-3.5" /> : <MicOff className="w-3.5 h-3.5" />}
+            </button>
+            <button
+              type="button"
+              onClick={() => void voiceMesh.reconnectVoice()}
+              aria-label="Reconnect Voice Audio"
+              className="p-2 rounded-lg bg-[#0B0D11]/90 border border-white/15 text-slate-200 cursor-pointer"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={() => setChatOpen((v) => !v)}
+              aria-label="Toggle Room Chat"
+              className={`relative p-2 rounded-lg border cursor-pointer ${
+                chatOpen
+                  ? 'bg-cyan-500/25 border-cyan-400 text-cyan-200'
+                  : 'bg-[#0B0D11]/90 border-white/15 text-slate-200'
+              }`}
+            >
+              <MessageSquare className="w-3.5 h-3.5" />
+              {!chatOpen && chatUnread > 0 && (
+                <span className="absolute -top-1 -right-1 min-w-[15px] h-4 px-1 rounded bg-[#E10600] text-white font-mono text-[9px] font-bold flex items-center justify-center tabular-nums">
+                  {chatUnread}
+                </span>
+              )}
+            </button>
+          </div>
+        )}
+
       {/* Top-Right (Desktop Only): Camera Mode Switcher, Replay, Pit Toggle, Mute & Pause */}
-      {!deviceMode.isTouchDevice && telemetry?.podiumCeremonyMode === 'none' && !replayActive && (
+      {!deviceMode.isTouchDevice && (telemetry?.podiumCeremonyMode === 'none' || isMultiplayer) && !replayActive && (
         <div className="absolute top-4 right-4 z-10 flex items-center gap-2">
           <div className="bg-[#0B0D11]/88 border border-white/12 rounded-lg p-1 flex items-center gap-1">
             <Camera className="w-3.5 h-3.5 text-slate-400 mx-1.5" />
@@ -1348,35 +1419,72 @@ export default function RaceHUD({
           </button>
 
           {isMultiplayer && (
-            <button
-              type="button"
-              disabled={voice.localMicPending}
-              onClick={(e) => {
-                e.currentTarget.blur();
-                void voiceMesh.toggleMic();
-              }}
-              className={`p-2 rounded-lg border transition-colors cursor-pointer ${
-                voice.localMicPending
-                  ? 'bg-[#0B0D11]/88 border-amber-400/60 text-amber-300'
-                  : voice.localMicActive
-                    ? voice.localSpeaking
-                      ? 'bg-emerald-500/25 border-emerald-400 text-emerald-300 shadow-[0_0_12px_rgba(16,185,129,0.4)]'
-                      : 'bg-emerald-600/25 border-emerald-400/80 text-emerald-300 hover:bg-emerald-600/35'
-                    : 'bg-[#0B0D11]/88 border-red-500/50 text-red-400 hover:border-red-400 hover:text-red-300'
-              }`}
-              title={
-                voice.localMicActive
-                  ? 'Voice Mic Live — Press to Mute'
-                  : 'Voice Mic Muted — Press to Talk'
-              }
-              aria-label={voice.localMicActive ? 'Mute Microphone' : 'Unmute Microphone'}
-            >
-              {voice.localMicActive ? (
-                <Mic className="w-4 h-4" />
-              ) : (
-                <MicOff className="w-4 h-4" />
-              )}
-            </button>
+            <>
+              <button
+                type="button"
+                disabled={voice.localMicPending}
+                onClick={(e) => {
+                  e.currentTarget.blur();
+                  void voiceMesh.toggleMic();
+                }}
+                className={`p-2 rounded-lg border transition-colors cursor-pointer ${
+                  voice.localMicPending
+                    ? 'bg-[#0B0D11]/88 border-amber-400/60 text-amber-300'
+                    : voice.localMicActive
+                      ? voice.localSpeaking
+                        ? 'bg-emerald-500/25 border-emerald-400 text-emerald-300 shadow-[0_0_12px_rgba(16,185,129,0.4)]'
+                        : 'bg-emerald-600/25 border-emerald-400/80 text-emerald-300 hover:bg-emerald-600/35'
+                      : 'bg-[#0B0D11]/88 border-red-500/50 text-red-400 hover:border-red-400 hover:text-red-300'
+                }`}
+                title={
+                  voice.localMicActive
+                    ? 'Voice Mic Live — Press to Mute'
+                    : 'Voice Mic Muted — Press to Talk'
+                }
+                aria-label={voice.localMicActive ? 'Mute Microphone' : 'Unmute Microphone'}
+              >
+                {voice.localMicActive ? (
+                  <Mic className="w-4 h-4" />
+                ) : (
+                  <MicOff className="w-4 h-4" />
+                )}
+              </button>
+
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.currentTarget.blur();
+                  void voiceMesh.reconnectVoice();
+                }}
+                className="p-2 rounded-lg bg-[#0B0D11]/88 border border-white/12 text-slate-300 hover:text-cyan-300 hover:border-cyan-400/50 cursor-pointer"
+                title="Reconnect Voice Audio"
+                aria-label="Reconnect Voice Audio"
+              >
+                <RefreshCw className="w-3.5 h-3.5" />
+              </button>
+
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.currentTarget.blur();
+                  setChatOpen((v) => !v);
+                }}
+                className={`relative p-2 rounded-lg border transition-colors cursor-pointer ${
+                  chatOpen
+                    ? 'bg-cyan-500/25 border-cyan-400 text-cyan-200'
+                    : 'bg-[#0B0D11]/88 border-white/12 text-slate-200 hover:text-white'
+                }`}
+                title="Toggle Temporary Room Chat"
+                aria-label="Toggle Room Chat"
+              >
+                <MessageSquare className="w-4 h-4" />
+                {!chatOpen && chatUnread > 0 && (
+                  <span className="absolute -top-1.5 -right-1.5 min-w-[16px] h-4 px-1 rounded bg-[#E10600] text-white font-mono text-[9px] font-bold flex items-center justify-center tabular-nums">
+                    {chatUnread}
+                  </span>
+                )}
+              </button>
+            </>
           )}
 
           <button
@@ -1414,7 +1522,7 @@ export default function RaceHUD({
       {/* Top-Right Stacked Cards below HUD controls: Achievement Toast, Voice Speakers, Mic Error & Team Radio */}
       {!showPitPanel && (
         (() => {
-          const isHudActive = (telemetry?.podiumCeremonyMode ?? 'none') === 'none';
+          const isHudActive = (telemetry?.podiumCeremonyMode ?? 'none') === 'none' || isMultiplayer;
           const activeSpeakers =
             isHudActive && isMultiplayer
               ? (config.multiplayer?.gridOrder ?? [])
@@ -1426,13 +1534,31 @@ export default function RaceHUD({
                   .map((g) => g.code)
               : [];
           const hasVoiceUi =
-            isHudActive && isMultiplayer && (Boolean(voice.micError) || activeSpeakers.length > 0);
+            isHudActive &&
+            isMultiplayer &&
+            (Boolean(voice.micError) || voice.audioBlocked || activeSpeakers.length > 0);
           const hasRadio = isHudActive && Boolean(telemetry?.activeRadio);
 
-          if (!activeAchievementToast && !hasVoiceUi && !hasRadio) return null;
+          if (!activeAchievementToast && !hasVoiceUi && !hasRadio && !(isMultiplayer && chatOpen)) {
+            return null;
+          }
 
           return (
-            <div className="pointer-events-none absolute top-16 right-4 z-20 flex flex-col items-end gap-2">
+            <div
+              className={`pointer-events-none absolute right-4 z-25 flex flex-col items-end gap-2 ${
+                deviceMode.isTouchDevice ? 'top-26' : 'top-16'
+              }`}
+            >
+              {isMultiplayer && (
+                <RoomChatDrawer
+                  variant="race"
+                  localUid={localUid ?? ''}
+                  open={chatOpen}
+                  onToggle={() => setChatOpen((v) => !v)}
+                  onUnreadChange={setChatUnread}
+                />
+              )}
+
               {activeAchievementToast && (
                 <div className="w-80 bg-[#0B0D11]/95 border border-amber-400/55 rounded-lg px-3.5 py-2.5 shadow-2xl flex items-center gap-3">
                   <AchievementMedallionSvg def={activeAchievementToast} isUnlocked size={38} />
@@ -1455,6 +1581,17 @@ export default function RaceHUD({
                   <Volume2 className="w-3.5 h-3.5 shrink-0" />
                   <span>{activeSpeakers.join(' · ')}</span>
                 </div>
+              )}
+
+              {hasVoiceUi && voice.audioBlocked && (
+                <button
+                  type="button"
+                  onClick={() => voiceMesh.resumeAudioPlayback()}
+                  className="pointer-events-auto bg-[#0B0D11]/94 border border-amber-400/60 rounded-md px-3 py-1.5 flex items-center gap-2 text-[11px] text-amber-200 shadow-lg cursor-pointer"
+                >
+                  <Volume2 className="w-3.5 h-3.5 shrink-0" />
+                  <span>Tap to enable player voice audio</span>
+                </button>
               )}
 
               {hasVoiceUi && voice.micError && (
@@ -2343,8 +2480,159 @@ export default function RaceHUD({
         </div>
       )}
 
-      {/* Rolling Cool-Down Lap Cinematic Car Shot Bottom Dock */}
-      {finishSummary &&
+      {/* Multiplayer Post-Finish Live Broadcast Spectator Dock (Non-Blocking) */}
+      {isMultiplayer &&
+        finishSummary &&
+        !showMpClassification &&
+        !showPostRaceAnalytics && (
+        <div className="absolute inset-x-0 bottom-4 z-30 flex justify-center px-3 sm:px-6 pointer-events-none">
+          <div className="pointer-events-auto w-full max-w-6xl bg-[#0B0D11]/95 border border-cyan-400/40 rounded-xl px-4 py-3 shadow-2xl space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-3">
+                <div className="w-9 h-9 rounded-lg bg-amber-500/15 border border-amber-400/40 flex items-center justify-center shrink-0">
+                  {finishSummary.position === 1 ? (
+                    <Trophy className="w-5 h-5 text-amber-400" />
+                  ) : (
+                    <Flag className="w-5 h-5 text-cyan-300" />
+                  )}
+                </div>
+                <div>
+                  <div className="text-[11px] font-mono uppercase tracking-wider text-amber-300 font-semibold">
+                    Finished P{finishSummary.position} · Official
+                  </div>
+                  <div className="text-xs text-slate-300 font-mono">
+                    {finishSummary.waitingForFinishers
+                      ? 'Other drivers still racing — watching live'
+                      : 'All drivers finished — final classification locked'}
+                  </div>
+                </div>
+              </div>
+
+              {telemetry?.spectateTarget && (
+                <div className="flex items-center gap-1.5 bg-[#131720] border border-white/12 rounded-lg px-2 py-1">
+                  <button
+                    type="button"
+                    onClick={() => engineRef.current?.cycleSpectateTarget(-1)}
+                    className="p-1.5 rounded bg-[#1B202C] hover:bg-[#252c3b] border border-white/10 text-white cursor-pointer"
+                    aria-label="Previous Car"
+                    title="Previous Car (Left Arrow)"
+                  >
+                    <ChevronLeft className="w-4 h-4" />
+                  </button>
+
+                  <div className="px-2 min-w-[170px] sm:min-w-[210px]">
+                    <div className="flex items-center gap-1.5 text-xs">
+                      <span
+                        className="w-2 h-3 rounded-[2px] shrink-0"
+                        style={{ backgroundColor: telemetry.spectateTarget.teamColor }}
+                      />
+                      <span className="font-mono font-bold text-cyan-300 tabular-nums">
+                        P{telemetry.spectateTarget.position}
+                      </span>
+                      <span className="font-display font-bold text-white truncate">
+                        {telemetry.spectateTarget.name}
+                      </span>
+                      <span className="font-mono text-[10px] text-slate-400">
+                        #{telemetry.spectateTarget.number}
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-1.5 text-[10px] font-mono tabular-nums text-slate-300 mt-0.5">
+                      <span>{telemetry.spectateTarget.speedKmh} km/h</span>
+                      <span>·</span>
+                      <span>
+                        G
+                        {telemetry.spectateTarget.gear === -1
+                          ? 'R'
+                          : telemetry.spectateTarget.gear === 0
+                            ? 'N'
+                            : telemetry.spectateTarget.gear}
+                      </span>
+                      <span>·</span>
+                      <span
+                        style={{
+                          color: TIRE_COMPOUND_SPECS[telemetry.spectateTarget.compound].color,
+                        }}
+                      >
+                        {TIRE_COMPOUND_SPECS[telemetry.spectateTarget.compound].short}
+                      </span>
+                      <span>·</span>
+                      <span
+                        className={
+                          telemetry.spectateTarget.retired
+                            ? 'text-red-400 font-semibold'
+                            : 'text-emerald-400'
+                        }
+                      >
+                        {telemetry.spectateTarget.retired
+                          ? 'RETIRED'
+                          : `LAP ${telemetry.spectateTarget.lap}/${telemetry.totalLaps}`}
+                      </span>
+                    </div>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => engineRef.current?.cycleSpectateTarget(1)}
+                    className="p-1.5 rounded bg-[#1B202C] hover:bg-[#252c3b] border border-white/10 text-white cursor-pointer"
+                    aria-label="Next Car"
+                    title="Next Car (Right Arrow)"
+                  >
+                    <ChevronRight className="w-4 h-4" />
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => engineRef.current?.cycleCameraMode()}
+                    className="px-2 py-1.5 rounded bg-[#1B202C] hover:bg-[#252c3b] border border-white/10 text-[11px] font-mono text-slate-200 flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                    title="Switch Camera View (C)"
+                  >
+                    <Camera className="w-3.5 h-3.5 text-cyan-400" />
+                    <span className="hidden sm:inline">{CAMERA_LABELS[telemetry.cameraMode]}</span>
+                  </button>
+                </div>
+              )}
+
+              <div className="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setShowMpClassification(true)}
+                  className="px-3 py-1.5 bg-[#1B202C] hover:bg-[#252c3b] border border-white/15 text-white text-[11px] font-semibold uppercase tracking-wide rounded-md cursor-pointer whitespace-nowrap"
+                >
+                  Standings
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowPostRaceAnalytics(true)}
+                  className="px-3 py-1.5 bg-[#1B202C] hover:bg-[#252c3b] border border-cyan-500/40 text-cyan-200 text-[11px] font-semibold uppercase tracking-wide rounded-md cursor-pointer flex items-center gap-1 whitespace-nowrap"
+                >
+                  <Activity className="w-3.5 h-3.5" />
+                  Analytics
+                </button>
+                {onReturnToMultiplayerRoom && (
+                  <button
+                    type="button"
+                    onClick={onReturnToMultiplayerRoom}
+                    className="px-3 py-1.5 bg-[#1B202C] hover:bg-[#252c3b] border border-white/15 text-slate-100 text-[11px] font-semibold uppercase tracking-wide rounded-md cursor-pointer whitespace-nowrap"
+                  >
+                    Room
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={onExitToPaddock}
+                  className="px-3.5 py-1.5 bg-[#E10600] hover:bg-[#c50500] text-white text-[11px] font-semibold uppercase tracking-wide rounded-md cursor-pointer whitespace-nowrap"
+                >
+                  Paddock
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Rolling Cool-Down Lap Cinematic Car Shot Bottom Dock (Single-player) */}
+      {!isMultiplayer &&
+        finishSummary &&
         finishSummary.podiumCeremonyMode !== 'none' &&
         !showPodiumStandings &&
         !showPostRaceAnalytics && (
@@ -2448,7 +2736,10 @@ export default function RaceHUD({
       {(() => {
         if (showPostRaceAnalytics) return null;
         const modalSummary =
-          finishSummary && (finishSummary.podiumCeremonyMode === 'none' || showPodiumStandings)
+          finishSummary &&
+          (isMultiplayer
+            ? showMpClassification
+            : finishSummary.podiumCeremonyMode === 'none' || showPodiumStandings)
             ? finishSummary
             : dnfSummary && showDnfClassification
               ? dnfSummary
@@ -2692,15 +2983,34 @@ export default function RaceHUD({
                     Start Grand Prix (P{modalSummary.position})
                   </button>
                 )}
+                {isMultiplayer && finishSummary && (
+                  <button
+                    onClick={() => setShowMpClassification(false)}
+                    className="px-4 py-2.5 bg-[#1B202C] hover:bg-[#252c3b] border border-cyan-500/40 text-cyan-200 text-xs font-semibold uppercase tracking-wide rounded-md cursor-pointer whitespace-nowrap"
+                  >
+                    Watch Track
+                  </button>
+                )}
                 {isMultiplayer && onReturnToMultiplayerRoom && (
                   <button
                     onClick={() => {
                       if (isDnfModal) commitDnfResultOnce();
                       onReturnToMultiplayerRoom();
                     }}
+                    className="px-4 py-2.5 bg-[#1B202C] hover:bg-[#252c3b] border border-white/15 text-white text-xs font-semibold uppercase tracking-wide rounded-md cursor-pointer whitespace-nowrap"
+                  >
+                    Return to Room
+                  </button>
+                )}
+                {isMultiplayer && (
+                  <button
+                    onClick={() => {
+                      if (isDnfModal) commitDnfResultOnce();
+                      onExitToPaddock();
+                    }}
                     className="px-5 py-2.5 bg-[#E10600] hover:bg-[#c50500] text-white text-xs font-semibold uppercase tracking-wide rounded-md cursor-pointer whitespace-nowrap"
                   >
-                    Return to Room (Rematch / Track Pick)
+                    Return to Paddock
                   </button>
                 )}
                 {!isMultiplayer && (
@@ -2730,7 +3040,11 @@ export default function RaceHUD({
           onBackToClassification={() => {
             setShowPostRaceAnalytics(false);
             if (finishSummary) {
-              setShowPodiumStandings(true);
+              if (isMultiplayer) {
+                setShowMpClassification(true);
+              } else {
+                setShowPodiumStandings(true);
+              }
             } else if (dnfSummary) {
               setShowDnfClassification(true);
             }
