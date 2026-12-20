@@ -15,6 +15,9 @@ export interface VoiceMeshSnapshot {
   localMicActive: boolean;
   localMicPending: boolean;
   localSpeaking: boolean;
+  reconnecting: boolean;
+  lastRefreshAtMs: number | null;
+  activeMicLabel: string | null;
   micError: string | null;
   audioBlocked: boolean;
   anyoneRemoteSpeaking: boolean;
@@ -60,6 +63,13 @@ class VoiceMeshService {
   private localMicPending = false;
   private localSpeaking = false;
   private localLastSpokeMs = 0;
+  private reconnecting = false;
+  private lastRefreshAtMs: number | null = null;
+  private activeMicLabel: string | null = null;
+  private activeMicDeviceId: string | null = null;
+  private micDirtyFromDeviceChange = false;
+  private micAcquireSeq = 0;
+  private deviceChangeTimer: number | null = null;
   private micError: string | null = null;
   private audioBlocked = false;
 
@@ -120,6 +130,161 @@ class VoiceMeshService {
       };
       window.addEventListener('pointerdown', resumeAudio, { passive: true });
       window.addEventListener('keydown', resumeAudio, { passive: true });
+    }
+
+    if (typeof navigator !== 'undefined' && navigator.mediaDevices?.addEventListener) {
+      navigator.mediaDevices.addEventListener('devicechange', this.handleDeviceChange);
+    }
+  }
+
+  private handleDeviceChange = () => {
+    if (!this.roomCode) return;
+    if (!this.localMicActive) {
+      this.micDirtyFromDeviceChange = true;
+      return;
+    }
+    if (this.deviceChangeTimer !== null && typeof window !== 'undefined') {
+      window.clearTimeout(this.deviceChangeTimer);
+    }
+    this.deviceChangeTimer = window.setTimeout(() => {
+      this.deviceChangeTimer = null;
+      void this.syncMicWithDefaultDevice();
+    }, 350);
+  };
+
+  private async syncMicWithDefaultDevice(): Promise<void> {
+    if (!this.roomCode || !this.localMicActive) return;
+    try {
+      let shouldReacquire =
+        !this.localAudioTrack || this.localAudioTrack.readyState !== 'live';
+      if (!shouldReacquire && navigator.mediaDevices?.enumerateDevices) {
+        const devices = await navigator.mediaDevices.enumerateDevices();
+        const inputs = devices.filter((d) => d.kind === 'audioinput');
+        const defaultInput = inputs.find((d) => d.deviceId === 'default') ?? inputs[0] ?? null;
+        if (defaultInput) {
+          const currentLabel = this.activeMicLabel || '';
+          if (
+            defaultInput.deviceId !== 'default' &&
+            this.activeMicDeviceId &&
+            defaultInput.deviceId !== this.activeMicDeviceId
+          ) {
+            shouldReacquire = true;
+          } else if (
+            defaultInput.label &&
+            currentLabel &&
+            defaultInput.label !== currentLabel &&
+            !currentLabel.includes(defaultInput.label) &&
+            !defaultInput.label.includes(currentLabel)
+          ) {
+            shouldReacquire = true;
+          }
+        }
+      }
+      if (shouldReacquire) {
+        await this.acquireFreshLocalTrack(true);
+      }
+    } catch {
+      // Ignore enumeration errors on restricted browsers
+    }
+  }
+
+  private releaseLocalStream() {
+    if (this.localAudioTrack) {
+      this.localAudioTrack.onended = null;
+      this.localAudioTrack = null;
+    }
+    if (this.localStream) {
+      this.localStream.getTracks().forEach((t) => t.stop());
+      this.localStream = null;
+    }
+    try {
+      this.localAnalyserSource?.disconnect();
+    } catch {
+      // Ignore
+    }
+    this.localAnalyserSource = null;
+    this.localAnalyser = null;
+    this.localAnalyserBuf = null;
+    this.activeMicLabel = null;
+    this.activeMicDeviceId = null;
+  }
+
+  private async acquireFreshLocalTrack(enableImmediately: boolean): Promise<MediaStreamTrack | null> {
+    if (
+      typeof navigator === 'undefined' ||
+      !navigator.mediaDevices ||
+      !navigator.mediaDevices.getUserMedia
+    ) {
+      this.micError = 'Microphone capture requires a secure HTTPS browser context.';
+      this.emitSnapshot();
+      return null;
+    }
+
+    const seq = ++this.micAcquireSeq;
+    this.localMicPending = true;
+    this.emitSnapshot();
+
+    // Release old track first so OS headsets/USB mics unlock cleanly before opening the new default
+    this.releaseLocalStream();
+
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+        },
+        video: false,
+      });
+
+      const track = stream.getAudioTracks()[0] ?? null;
+      if (!track || !this.roomCode || seq !== this.micAcquireSeq) {
+        stream.getTracks().forEach((t) => t.stop());
+        return null;
+      }
+
+      track.enabled = enableImmediately;
+      track.onended = () => {
+        if (this.localAudioTrack !== track) return;
+        this.micDirtyFromDeviceChange = true;
+        if (this.roomCode && this.localMicActive) {
+          void this.acquireFreshLocalTrack(true);
+        }
+      };
+
+      this.localStream = stream;
+      this.localAudioTrack = track;
+      this.activeMicLabel = track.label || 'Default Microphone';
+      this.activeMicDeviceId = track.getSettings?.().deviceId ?? null;
+      this.micDirtyFromDeviceChange = false;
+      this.micError = null;
+      this.attachLocalAnalyser(stream);
+
+      for (const p of this.peers.values()) {
+        if (p.sender) {
+          void p.sender.replaceTrack(track).catch(() => {});
+        }
+      }
+      return track;
+    } catch (err) {
+      if (seq !== this.micAcquireSeq) return null;
+      const name = err instanceof Error ? err.name : '';
+      if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
+        this.micError =
+          'Microphone access blocked. Allow microphone in your browser site settings and tap the mic button again.';
+      } else if (name === 'NotFoundError' || name === 'DevicesNotFoundError') {
+        this.micError = 'No microphone device found.';
+      } else if (name === 'NotReadableError' || name === 'TrackStartError') {
+        this.micError = 'Selected microphone is busy or unavailable. Try Refresh Voice.';
+      } else {
+        this.micError = 'Unable to access microphone.';
+      }
+      return null;
+    } finally {
+      if (seq === this.micAcquireSeq) {
+        this.localMicPending = false;
+      }
+      this.emitSnapshot();
     }
   }
 
@@ -187,6 +352,9 @@ class VoiceMeshService {
       localMicActive: this.localMicActive,
       localMicPending: this.localMicPending,
       localSpeaking: localSpk,
+      reconnecting: this.reconnecting,
+      lastRefreshAtMs: this.lastRefreshAtMs,
+      activeMicLabel: this.activeMicLabel,
       micError: this.micError,
       audioBlocked: this.audioBlocked,
       anyoneRemoteSpeaking,
@@ -226,62 +394,14 @@ class VoiceMeshService {
     }
 
     this.micError = null;
-    if (!this.localAudioTrack) {
-      if (
-        typeof navigator === 'undefined' ||
-        !navigator.mediaDevices ||
-        !navigator.mediaDevices.getUserMedia
-      ) {
-        this.micError = 'Microphone capture requires a secure HTTPS browser context.';
-        this.emitSnapshot();
+    const needsFreshTrack =
+      !this.localAudioTrack ||
+      this.localAudioTrack.readyState !== 'live' ||
+      this.micDirtyFromDeviceChange;
+    if (needsFreshTrack) {
+      const acquired = await this.acquireFreshLocalTrack(true);
+      if (!acquired) {
         return;
-      }
-
-      this.localMicPending = true;
-      this.emitSnapshot();
-
-      try {
-        const stream = await navigator.mediaDevices.getUserMedia({
-          audio: {
-            echoCancellation: true,
-            noiseSuppression: true,
-            autoGainControl: true,
-          },
-          video: false,
-        });
-
-        const track = stream.getAudioTracks()[0] ?? null;
-        if (!track || !this.roomCode) {
-          stream.getTracks().forEach((t) => t.stop());
-          this.localMicPending = false;
-          this.emitSnapshot();
-          return;
-        }
-
-        this.localStream = stream;
-        this.localAudioTrack = track;
-        this.attachLocalAnalyser(stream);
-
-        for (const p of this.peers.values()) {
-          if (p.sender) {
-            void p.sender.replaceTrack(track).catch(() => {});
-          }
-        }
-      } catch (err) {
-        this.localMicPending = false;
-        const name = err instanceof Error ? err.name : '';
-        if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
-          this.micError =
-            'Microphone access blocked. Allow microphone in your browser site settings and tap the mic button again.';
-        } else if (name === 'NotFoundError' || name === 'DevicesNotFoundError') {
-          this.micError = 'No microphone device found.';
-        } else {
-          this.micError = 'Unable to access microphone.';
-        }
-        this.emitSnapshot();
-        return;
-      } finally {
-        this.localMicPending = false;
       }
     }
 
@@ -332,33 +452,69 @@ class VoiceMeshService {
 
   public async reconnectVoice(): Promise<void> {
     this.ensureInitialized();
-    if (!this.roomCode || !this.currentRoom) return;
+    if (!this.roomCode || !this.currentRoom || this.reconnecting) return;
+
+    this.reconnecting = true;
     this.micError = null;
-    this.iceFetched = false;
-    await this.ensureIceServers();
+    this.audioBlocked = false;
+    this.emitSnapshot();
 
-    const myUid = multiplayerClient.getUid();
-    if (!myUid) return;
+    try {
+      this.ensureAudioContext();
+      this.iceFetched = false;
+      await this.ensureIceServers();
 
-    for (const uid of Array.from(this.peers.keys())) {
-      this.closePeer(uid);
-    }
+      // Re-acquire the active default microphone whenever voice is live or the previous track died
+      if (
+        this.localMicActive ||
+        (this.localAudioTrack && this.localAudioTrack.readyState !== 'live') ||
+        this.micDirtyFromDeviceChange
+      ) {
+        const refreshed = await this.acquireFreshLocalTrack(this.localMicActive);
+        if (!refreshed && this.localMicActive) {
+          this.localMicActive = false;
+          this.localSpeaking = false;
+          this.broadcastMicState(false);
+        }
+      }
 
-    for (const p of this.currentRoom.players) {
-      if (p.uid !== myUid && p.connected) {
-        const shouldConnect =
-          this.localMicActive || p.micActive === true || this.remoteMicKnown.get(p.uid) === true;
-        if (shouldConnect) {
+      const myUid = multiplayerClient.getUid();
+      if (!myUid || !this.currentRoom || !this.roomCode) return;
+
+      const targets = this.currentRoom.players.filter(
+        (p) =>
+          p.uid !== myUid &&
+          p.connected &&
+          (this.localMicActive ||
+            p.micActive === true ||
+            this.remoteMicKnown.get(p.uid) === true ||
+            this.peers.has(p.uid))
+      );
+
+      // Tell remote peers to tear down their stale connection too, so both sides start clean
+      for (const p of targets) {
+        multiplayerClient.sendVoiceSignal(p.uid, { kind: 'reset' });
+      }
+      for (const uid of Array.from(this.peers.keys())) {
+        this.closePeer(uid);
+      }
+
+      await new Promise((r) => window.setTimeout(r, 90));
+      if (!this.roomCode || !this.currentRoom) return;
+
+      for (const p of targets) {
+        if (this.currentRoom.players.some((cur) => cur.uid === p.uid && cur.connected)) {
           this.createPeer(myUid, p.uid);
         }
       }
-    }
 
-    if (this.localMicActive) {
-      this.broadcastMicState(true);
+      this.broadcastMicState(this.localMicActive);
+      this.resumeAudioPlayback();
+      this.lastRefreshAtMs = Date.now();
+    } finally {
+      this.reconnecting = false;
+      this.emitSnapshot();
     }
-    this.resumeAudioPlayback();
-    this.emitSnapshot();
   }
 
   private emitSnapshot() {
@@ -682,6 +838,25 @@ class VoiceMeshService {
   private async handleIncomingSignal(fromUid: string, payload: VoiceSignalPayload) {
     if (!this.roomCode) return;
 
+    if (payload.kind === 'reset') {
+      const myUid = multiplayerClient.getUid();
+      this.closePeer(fromUid);
+      this.pendingSignals.delete(fromUid);
+      const inRoom = this.currentRoom?.players.some((p) => p.uid === fromUid && p.connected);
+      if (
+        myUid &&
+        inRoom &&
+        (this.localMicActive || this.remoteMicKnown.get(fromUid) === true)
+      ) {
+        await this.ensureIceServers();
+        if (this.roomCode && !this.peers.has(fromUid) && !this.creatingPeers.has(fromUid)) {
+          this.createPeer(myUid, fromUid);
+        }
+      }
+      this.emitSnapshot();
+      return;
+    }
+
     if (payload.kind === 'mic_state') {
       this.remoteMicKnown.set(fromUid, payload.micActive);
       const existing = this.peers.get(fromUid);
@@ -951,23 +1126,18 @@ class VoiceMeshService {
       this.audioHostEl = null;
     }
 
-    if (this.localStream) {
-      this.localStream.getTracks().forEach((t) => t.stop());
-      this.localStream = null;
+    if (this.deviceChangeTimer !== null && typeof window !== 'undefined') {
+      window.clearTimeout(this.deviceChangeTimer);
+      this.deviceChangeTimer = null;
     }
-    this.localAudioTrack = null;
-    try {
-      this.localAnalyserSource?.disconnect();
-    } catch {
-      // Ignore
-    }
-    this.localAnalyserSource = null;
-    this.localAnalyser = null;
-    this.localAnalyserBuf = null;
+    this.micAcquireSeq += 1;
+    this.releaseLocalStream();
 
     this.localMicActive = false;
     this.localMicPending = false;
     this.localSpeaking = false;
+    this.reconnecting = false;
+    this.micDirtyFromDeviceChange = false;
     this.micError = null;
     this.audioBlocked = false;
     this.roomCode = null;

@@ -389,6 +389,10 @@ export class ApexRaceRoom extends Room<{
       this.handleExplicitLeave(client);
     });
 
+    this.onMessage('room:kick', (client, msg: { targetUid?: string }) => {
+      this.handleHostKick(client, msg?.targetUid);
+    });
+
     this.onMessage(
       'room:update_settings',
       (client, msg: { settings?: Partial<MultiplayerRoomSettings> }) => {
@@ -552,8 +556,9 @@ export class ApexRaceRoom extends Room<{
       this.broadcastRoomState();
     }
 
+    const graceSec = this.state.status === 'lobby' ? 12 : 20;
     try {
-      await this.allowReconnection(client, 30);
+      await this.allowReconnection(client, graceSec);
     } catch {
       // Reconnection window expired -> onLeave will clean up player
     }
@@ -618,6 +623,28 @@ export class ApexRaceRoom extends Room<{
     }
     client.send('room:left');
     void client.leave(4000);
+  }
+
+  private handleHostKick(client: Client, targetUid: unknown) {
+    const hostUid = this.sessionToUid.get(client.sessionId);
+    if (!hostUid || hostUid !== this.state.hostUid) return;
+    if (typeof targetUid !== 'string' || !targetUid || targetUid === hostUid) return;
+    const targetPlayer = this.state.players.get(targetUid);
+    if (!targetPlayer) return;
+
+    const targetRuntime = this.runtimePlayers.get(targetUid);
+    const targetClient = targetRuntime
+      ? this.clients.find((c) => c.sessionId === targetRuntime.sessionId)
+      : undefined;
+    if (targetRuntime) {
+      this.sessionToUid.delete(targetRuntime.sessionId);
+    }
+    this.removePlayerByUid(targetUid);
+
+    if (targetClient) {
+      targetClient.send('room:left', { reason: 'You were removed from the room by the host.' });
+      void targetClient.leave(4000);
+    }
   }
 
   private removePlayerByUid(uid: string) {
@@ -857,6 +884,8 @@ export class ApexRaceRoom extends Room<{
         };
         sanitized = { kind: 'ice', candidate: cleanCand };
       }
+    } else if (p.kind === 'reset') {
+      sanitized = { kind: 'reset' };
     } else if (p.kind === 'mic_state') {
       const micActive = Boolean(p.micActive);
       sanitized = { kind: 'mic_state', micActive };

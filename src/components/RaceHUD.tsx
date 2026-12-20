@@ -1353,11 +1353,12 @@ export default function RaceHUD({
             </button>
             <button
               type="button"
+              disabled={voice.reconnecting}
               onClick={() => void voiceMesh.reconnectVoice()}
               aria-label="Reconnect Voice Audio"
-              className="p-2 rounded-lg bg-[#0B0D11]/90 border border-white/15 text-slate-200 cursor-pointer"
+              className="p-2 rounded-lg bg-[#0B0D11]/90 border border-white/15 text-slate-200 cursor-pointer disabled:opacity-70"
             >
-              <RefreshCw className="w-3.5 h-3.5" />
+              <RefreshCw className={`w-3.5 h-3.5 ${voice.reconnecting ? 'animate-spin text-cyan-300' : ''}`} />
             </button>
             <button
               type="button"
@@ -1470,8 +1471,8 @@ export default function RaceHUD({
                 }`}
                 title={
                   voice.localMicActive
-                    ? 'Voice Mic Live — Press to Mute'
-                    : 'Voice Mic Muted — Press to Talk'
+                    ? `Voice Mic Live (${voice.activeMicLabel || 'Default Mic'}) — Press to Mute`
+                    : 'Voice Mic Muted — Press to Talk (uses active default mic)'
                 }
                 aria-label={voice.localMicActive ? 'Mute Microphone' : 'Unmute Microphone'}
               >
@@ -1484,15 +1485,16 @@ export default function RaceHUD({
 
               <button
                 type="button"
+                disabled={voice.reconnecting}
                 onClick={(e) => {
                   e.currentTarget.blur();
                   void voiceMesh.reconnectVoice();
                 }}
-                className="p-2 rounded-lg bg-[#0B0D11]/88 border border-white/12 text-slate-300 hover:text-cyan-300 hover:border-cyan-400/50 cursor-pointer"
-                title="Reconnect Voice Audio"
+                className="p-2 rounded-lg bg-[#0B0D11]/88 border border-white/12 text-slate-300 hover:text-cyan-300 hover:border-cyan-400/50 cursor-pointer disabled:opacity-70"
+                title={voice.reconnecting ? 'Resetting mic & voice...' : 'Refresh mic & reset voice audio'}
                 aria-label="Reconnect Voice Audio"
               >
-                <RefreshCw className="w-3.5 h-3.5" />
+                <RefreshCw className={`w-3.5 h-3.5 ${voice.reconnecting ? 'animate-spin text-cyan-300' : ''}`} />
               </button>
 
               <button

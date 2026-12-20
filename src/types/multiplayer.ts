@@ -216,7 +216,8 @@ export type VoiceSignalPayload =
   | { kind: 'offer'; sdp: string }
   | { kind: 'answer'; sdp: string }
   | { kind: 'ice'; candidate: RTCIceCandidateInit }
-  | { kind: 'mic_state'; micActive: boolean };
+  | { kind: 'mic_state'; micActive: boolean }
+  | { kind: 'reset' };
 
 export interface RoomChatMessage {
   id: string;
@@ -251,6 +252,7 @@ export type MultiplayerClientMessage =
       startingCompound?: TireCompound;
     }
   | { type: 'room:leave' }
+  | { type: 'room:kick'; targetUid: string }
   | { type: 'room:update_settings'; settings: Partial<MultiplayerRoomSettings> }
   | {
       type: 'room:update_player';

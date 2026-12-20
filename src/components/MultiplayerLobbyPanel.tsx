@@ -13,6 +13,7 @@ import {
   Trophy,
   UserCheck,
   UserPlus,
+  UserX,
   Users,
   Volume2,
   VolumeX,
@@ -142,9 +143,18 @@ export default function MultiplayerLobbyPanel({
     return () => window.clearInterval(timer);
   }, []);
 
+  const [voiceRefreshedFlash, setVoiceRefreshedFlash] = useState(false);
+
   useEffect(() => {
     return voiceMesh.subscribe(setVoice);
   }, []);
+
+  useEffect(() => {
+    if (!voice.lastRefreshAtMs) return;
+    setVoiceRefreshedFlash(true);
+    const t = window.setTimeout(() => setVoiceRefreshedFlash(false), 1800);
+    return () => window.clearTimeout(t);
+  }, [voice.lastRefreshAtMs]);
 
   useEffect(() => {
     return multiplayerClient.subscribe({
@@ -415,8 +425,8 @@ export default function MultiplayerLobbyPanel({
               onClick={() => void voiceMesh.toggleMic()}
               title={
                 voice.localMicActive
-                  ? 'Voice Mic Live (Encrypted) — Click to Mute'
-                  : 'Voice Mic Muted — Click to Talk'
+                  ? `Voice Mic Live (${voice.activeMicLabel || 'Default Mic'}) — Click to Mute`
+                  : 'Voice Mic Muted — Click to Talk (uses active default mic)'
               }
               aria-label={voice.localMicActive ? 'Mute Microphone' : 'Unmute Microphone'}
               className={`p-2 rounded-md border transition-colors cursor-pointer flex items-center justify-center ${
@@ -438,12 +448,23 @@ export default function MultiplayerLobbyPanel({
 
             <button
               type="button"
+              disabled={voice.reconnecting}
               onClick={() => void voiceMesh.reconnectVoice()}
-              title="Reconnect voice audio with players in this room"
+              title={
+                voice.reconnecting
+                  ? 'Resetting mic & voice links...'
+                  : voiceRefreshedFlash
+                    ? 'Voice & mic refreshed'
+                    : 'Refresh mic & reset voice audio with players in this room'
+              }
               aria-label="Reconnect Voice"
-              className="p-2 rounded-md border border-white/15 bg-[#1B202C] hover:bg-[#252c3b] text-slate-300 hover:text-cyan-300 transition-colors cursor-pointer flex items-center justify-center"
+              className={`p-2 rounded-md border transition-colors cursor-pointer flex items-center justify-center disabled:opacity-70 ${
+                voiceRefreshedFlash
+                  ? 'border-emerald-400/70 bg-emerald-600/20 text-emerald-300'
+                  : 'border-white/15 bg-[#1B202C] hover:bg-[#252c3b] text-slate-300 hover:text-cyan-300'
+              }`}
             >
-              <RefreshCw className="w-3.5 h-3.5" />
+              <RefreshCw className={`w-3.5 h-3.5 ${voice.reconnecting ? 'animate-spin text-cyan-300' : ''}`} />
             </button>
 
             <button
@@ -780,8 +801,17 @@ export default function MultiplayerLobbyPanel({
               <div className="px-3.5 py-2 bg-[#1B202C] flex items-center justify-between text-xs">
                 <span className="font-semibold text-white flex items-center gap-2">
                   <Users className="w-3.5 h-3.5 text-cyan-400" />
-                  Starting Grid ({room.players.length} Human{room.players.length === 1 ? '' : 's'}
-                  {room.settings.fillWithAi ? ` + ${Math.max(0, 10 - room.players.length)} AI` : ''})
+                  {(() => {
+                    const onlineCount = room.players.filter((pl) => pl.connected).length;
+                    const offlineCount = room.players.length - onlineCount;
+                    return (
+                      <>
+                        Starting Grid ({onlineCount} Online
+                        {offlineCount > 0 ? ` · ${offlineCount} Offline` : ''}
+                        {room.settings.fillWithAi ? ` + ${Math.max(0, 10 - room.players.length)} AI` : ''})
+                      </>
+                    );
+                  })()}
                 </span>
                 <span
                   className={`font-mono text-[11px] ${
@@ -808,11 +838,13 @@ export default function MultiplayerLobbyPanel({
                     <div
                       key={p.uid}
                       className={`px-3.5 py-2 flex items-center justify-between gap-2 text-xs transition-colors ${
-                        isSpeakingNow
-                          ? 'bg-emerald-500/12'
-                          : isMe
-                            ? 'bg-[#E10600]/12'
-                            : ''
+                        !p.connected
+                          ? 'opacity-60 bg-amber-950/15'
+                          : isSpeakingNow
+                            ? 'bg-emerald-500/12'
+                            : isMe
+                              ? 'bg-[#E10600]/12'
+                              : ''
                       }`}
                     >
                       <div className="flex items-center gap-2.5 min-w-0">
@@ -938,7 +970,9 @@ export default function MultiplayerLobbyPanel({
                           {TIRE_COMPOUND_SPECS[p.startingCompound].short}
                         </span>
                         {!p.connected ? (
-                          <span className="text-amber-400">OFFLINE</span>
+                          <span className="px-1.5 py-0.5 rounded bg-amber-500/15 border border-amber-400/40 text-amber-300 font-semibold">
+                            OFFLINE
+                          </span>
                         ) : p.inRace ? (
                           <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/40 text-emerald-400 font-semibold">
                             <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
@@ -948,6 +982,25 @@ export default function MultiplayerLobbyPanel({
                           <span className="text-emerald-400 font-semibold">READY</span>
                         ) : (
                           <span className="text-slate-400">WAITING</span>
+                        )}
+                        {isHost && !isMe && (
+                          <button
+                            type="button"
+                            onClick={() => multiplayerClient.kickPlayer(p.uid)}
+                            title={
+                              !p.connected
+                                ? `Remove offline player ${p.driverName}`
+                                : `Remove ${p.driverName} from room`
+                            }
+                            aria-label={`Remove ${p.driverName}`}
+                            className={`p-1 rounded border transition-colors cursor-pointer ${
+                              !p.connected
+                                ? 'bg-red-500/20 border-red-400/60 text-red-300 hover:bg-red-500/35'
+                                : 'bg-[#1B202C] border-white/10 text-slate-400 hover:border-red-400/50 hover:text-red-300'
+                            }`}
+                          >
+                            <UserX className="w-3.5 h-3.5" />
+                          </button>
                         )}
                       </div>
                     </div>

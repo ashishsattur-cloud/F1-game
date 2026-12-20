@@ -170,6 +170,30 @@ class ColyseusMultiplayerClient {
   private listeners = new Set<MultiplayerClientListener>();
   private healthChecking = false;
   private connectAttemptId = 0;
+  private unloadBound = false;
+
+  constructor() {
+    this.bindUnloadHandler();
+  }
+
+  private bindUnloadHandler() {
+    if (this.unloadBound || typeof window === 'undefined') return;
+    this.unloadBound = true;
+    window.addEventListener('pagehide', () => {
+      if (!this.room || !this.currentRoom) return;
+      // Leave immediately when closing/reloading from lobby or post-race results so no ghost lingers.
+      // Mid-race players keep the 20s reconnection grace window.
+      if (this.currentRoom.status === 'lobby' || this.currentRoom.status === 'finished') {
+        this.intentionalLeave = true;
+        sessionStorage.removeItem(RECONNECT_STORAGE_KEY);
+        try {
+          this.room.send('room:leave');
+        } catch {
+          // Socket may already be closing
+        }
+      }
+    });
+  }
 
   private isSeatExpiredError(err: unknown): boolean {
     if (!err || typeof err !== 'object') return false;
@@ -301,7 +325,7 @@ class ColyseusMultiplayerClient {
             saved.uid === this.user.uid &&
             typeof saved.token === 'string' &&
             typeof saved.savedAtMs === 'number' &&
-            Date.now() - saved.savedAtMs < 29_000
+            Date.now() - saved.savedAtMs < 19_000
           ) {
             const roomCodeFromToken =
               saved.roomCode || saved.token.split(':')[0] || '';
@@ -496,6 +520,15 @@ class ColyseusMultiplayerClient {
     }
   }
 
+  public kickPlayer(targetUid: string) {
+    if (!this.room || !targetUid) return;
+    try {
+      this.room.send('room:kick', { targetUid });
+    } catch {
+      // Ignore send errors on closing socket
+    }
+  }
+
   public updateSettings(settings: Partial<MultiplayerRoomSettings>) {
     this.room?.send('room:update_settings', { settings });
   }
@@ -637,11 +670,18 @@ class ColyseusMultiplayerClient {
       if (msg?.message) this.emitError(msg.message);
     });
 
-    room.onMessage('room:left', () => {
+    room.onMessage('room:left', (msg?: { reason?: string }) => {
+      if (this.room !== room) return;
+      this.intentionalLeave = true;
       sessionStorage.removeItem(RECONNECT_STORAGE_KEY);
+      this.stopPingTimer();
+      this.room = null;
       this.currentRoom = null;
       this.clearChatMessages();
       this.emitRoomState(null);
+      if (msg?.reason) {
+        this.emitError(msg.reason);
+      }
     });
 
     room.onMessage('race:start', (payload: MultiplayerRaceLaunchPayload) => {
