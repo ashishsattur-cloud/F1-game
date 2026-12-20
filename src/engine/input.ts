@@ -20,6 +20,7 @@ export interface PolledInputState {
   gamepadConnected: boolean;
   gamepadName: string;
   usingGamepadSteer: boolean;
+  usingKeyboardInput: boolean;
 }
 
 export interface TouchInputState {
@@ -275,6 +276,7 @@ export class InputManager {
     let gamepadConnected = false;
     let gamepadName = '';
     let usingGamepadSteer = false;
+    let usingTouch = false;
     const map = assists.gamepadMapping;
     const pad = selectActiveGamepad(map);
 
@@ -308,10 +310,17 @@ export class InputManager {
 
       if (Math.abs(this.smoothTouchSteer) > Math.abs(steer)) {
         steer = this.smoothTouchSteer;
+        usingTouch = true;
         if (ts.analogSteer) usingGamepadSteer = true;
       }
-      if (this.smoothTouchThrottle > throttle) throttle = this.smoothTouchThrottle;
-      if (this.smoothTouchBrake > brake) brake = this.smoothTouchBrake;
+      if (this.smoothTouchThrottle > throttle) {
+        throttle = this.smoothTouchThrottle;
+        usingTouch = true;
+      }
+      if (this.smoothTouchBrake > brake) {
+        brake = this.smoothTouchBrake;
+        usingTouch = true;
+      }
       if (ts.ersHold) ersHold = true;
       if (this.touchDrsLatched) {
         drsToggle = true;
@@ -410,6 +419,7 @@ export class InputManager {
       gamepadConnected,
       gamepadName,
       usingGamepadSteer,
+      usingKeyboardInput: !usingGamepadSteer && !usingTouch && !pad,
     };
   }
 

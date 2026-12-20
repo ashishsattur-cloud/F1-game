@@ -62,6 +62,7 @@ export interface PhysicsInputs {
   ersHold: boolean;
   slipstream?: number; // 0..1 aerodynamic tow strength
   usingGamepadSteer?: boolean;
+  usingKeyboardInput?: boolean;
 }
 
 export interface PhysicsStepEvents {
@@ -682,6 +683,28 @@ export function stepVehiclePhysics(
         nextRearSlip = Math.max(nextRearSlip, slipExcess);
       }
     }
+
+    // Keyboard full-throttle mid-corner penalty: holding W flat into corners causes real rear slip & power scrub
+    const kbCornerThrottleLoad =
+      inputs.usingKeyboardInput &&
+      !car.pitLimiter &&
+      inputs.throttle > 0.5 &&
+      Math.abs(car.steerAngle) > 0.032 &&
+      speedKmh > 68
+        ? THREE.MathUtils.clamp((inputs.throttle - 0.45) / 0.55, 0, 1) *
+          THREE.MathUtils.clamp((Math.abs(car.steerAngle) - 0.028) / 0.13, 0, 1) *
+          THREE.MathUtils.clamp((speedKmh - 64) / 110, 0, 1)
+        : 0;
+    if (kbCornerThrottleLoad > 0.14) {
+      const tcScale = assists.tractionControl ? 0.55 : 0.9;
+      const kbSlip = THREE.MathUtils.clamp(kbCornerThrottleLoad * tcScale, 0, 1);
+      driveAccel *= 1 - kbSlip * 0.32;
+      car.angularVel += steerDir * kbSlip * 1.45 * dt;
+      if (kbSlip > 0.24) {
+        events.wheelspinSlip = true;
+        nextRearSlip = Math.max(nextRearSlip, kbSlip * 0.85);
+      }
+    }
   }
   car.rearSlipFactor = THREE.MathUtils.damp(car.rearSlipFactor, nextRearSlip, 14, dt);
 
@@ -777,12 +800,23 @@ export function stepVehiclePhysics(
       ? 1.0 + (0.58 - setupPhysics.diffOffLock) * 0.22
       : 1.0;
   const lockupWashout = 1 - car.frontLockupFactor * 0.64;
+  const kbFullThrottlePush =
+    inputs.usingKeyboardInput &&
+    !car.pitLimiter &&
+    inputs.throttle > 0.5 &&
+    Math.abs(car.steerAngle) > 0.032 &&
+    speedKmh > 68
+      ? THREE.MathUtils.clamp((inputs.throttle - 0.45) / 0.55, 0, 1) *
+        THREE.MathUtils.clamp((Math.abs(car.steerAngle) - 0.028) / 0.13, 0, 1) *
+        THREE.MathUtils.clamp((speedKmh - 64) / 110, 0, 1)
+      : 0;
   const understeerPenalty =
     frontAeroFactor *
     frontAxleLoad *
     THREE.MathUtils.clamp(0.85 + 0.15 * frontRearAeroBias, 0.9, 1.12) *
     diffOffTurnFactor *
     lockupWashout *
+    (1 - kbFullThrottlePush * 0.42) *
     (car.offTrack ? 0.72 : 1.0) *
     (1 - tireMetrics.aquaplaneFactor * 0.32);
   const desiredAngularVel =
@@ -807,6 +841,7 @@ export function stepVehiclePhysics(
       totalGrip *
       latLoadSat *
       rearAxleLoad *
+      (1 - kbFullThrottlePush * 0.36) *
       (1 - trailOversteerFactor * 0.18) *
       (car.damage.rearWing < 55 ? 0.88 : 1.0)) /
     Math.sqrt(massRatio);

@@ -5065,6 +5065,7 @@ export class RaceEngine {
                   ersHold: activeInputs.ersHold,
                   slipstream: this.computeSlipstreamFactor(agent),
                   usingGamepadSteer: activeInputs.usingGamepadSteer,
+                  usingKeyboardInput: activeInputs.usingKeyboardInput,
                 };
               }
             } else {
