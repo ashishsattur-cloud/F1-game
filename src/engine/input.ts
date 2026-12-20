@@ -209,41 +209,41 @@ export class InputManager {
 
     const speedKmh = speedMs * 3.6;
     const speed01 = THREE.MathUtils.clamp((speedKmh - 90) / 245, 0, 1);
-    // Equal steering authority to gamepad (smooth ramp only when Keyboard Assist is enabled)
+    // Slightly livelier keyboard steering/pedal response for a modest bump in challenge
     const maxKeySteer =
       rawKeySteer === 0
         ? 0
         : rawKeySteer *
-          (assists.keyboardAssist ? THREE.MathUtils.lerp(1.0, 0.86, speed01) : 1.0);
+          (assists.keyboardAssist ? THREE.MathUtils.lerp(1.0, 0.94, speed01) : 1.0);
 
     let steerDampRate: number;
     if (rawKeySteer === 0) {
-      // Snap back cleanly when key is released
-      steerDampRate = assists.keyboardAssist ? 17.0 : 20.0;
+      // Slightly less aggressive auto-centering when key is released
+      steerDampRate = assists.keyboardAssist ? 14.5 : 18.0;
     } else if (
       Math.sign(rawKeySteer) !== Math.sign(this.smoothKeySteer) &&
       Math.abs(this.smoothKeySteer) > 0.06
     ) {
       // Responsive counter-steering when catching a slide
-      steerDampRate = 18.0;
+      steerDampRate = 19.0;
     } else {
-      // Progressive turn-in ramp when Keyboard Assist is on vs direct digital turn-in when off
+      // Slightly sharper turn-in requiring cleaner tapping/rhythm on corners
       steerDampRate = assists.keyboardAssist
-        ? THREE.MathUtils.lerp(10.8, 6.8, speed01)
-        : 18.0;
+        ? THREE.MathUtils.lerp(13.2, 8.6, speed01)
+        : 20.0;
     }
 
     this.smoothKeySteer = THREE.MathUtils.damp(this.smoothKeySteer, maxKeySteer, steerDampRate, dt);
     this.smoothKeyThrottle = THREE.MathUtils.damp(
       this.smoothKeyThrottle,
       keyThrottleTarget,
-      keyThrottleTarget > this.smoothKeyThrottle ? 17 : 24,
+      keyThrottleTarget > this.smoothKeyThrottle ? 22 : 22,
       dt
     );
     this.smoothKeyBrake = THREE.MathUtils.damp(
       this.smoothKeyBrake,
       keyBrakeTarget,
-      keyBrakeTarget > this.smoothKeyBrake ? 22 : 26,
+      keyBrakeTarget > this.smoothKeyBrake ? 26 : 24,
       dt
     );
 

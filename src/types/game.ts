@@ -111,6 +111,7 @@ export interface AssistSettings {
   gamepadDeadzone: number; // 0.02 to 0.25
   audioVolume: number; // 0 to 1
   muted: boolean;
+  showTutorialOnLogin?: boolean;
   gamepadMapping: GamepadMapping;
 }
 

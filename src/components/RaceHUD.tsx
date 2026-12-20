@@ -440,7 +440,7 @@ export default function RaceHUD({
 
   const handlePitCompoundSelect = (comp: TireCompound) => {
     if (!telemetry) return;
-    engineRef.current?.requestPitStop(comp, telemetry.repairInPit);
+    engineRef.current?.setPitStrategy(comp, telemetry.repairInPit);
   };
 
   const handlePitRepairToggle = () => {

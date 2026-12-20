@@ -64,6 +64,7 @@ export const DEFAULT_ASSISTS: AssistSettings = {
   gamepadDeadzone: 0.08,
   audioVolume: 0.75,
   muted: false,
+  showTutorialOnLogin: true,
   gamepadMapping: { ...DEFAULT_GAMEPAD_MAPPING },
 };
 
@@ -318,6 +319,10 @@ export function loadAssists(): AssistSettings {
         typeof parsed?.keyboardAssist === 'boolean'
           ? parsed.keyboardAssist
           : DEFAULT_ASSISTS.keyboardAssist,
+      showTutorialOnLogin:
+        typeof parsed?.showTutorialOnLogin === 'boolean'
+          ? parsed.showTutorialOnLogin
+          : DEFAULT_ASSISTS.showTutorialOnLogin,
       graphicsQuality: validQuality,
       gamepadMapping: {
         ...DEFAULT_GAMEPAD_MAPPING,

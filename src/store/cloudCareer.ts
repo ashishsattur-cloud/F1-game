@@ -133,6 +133,10 @@ function sanitizeAssists(raw?: Partial<AssistSettings> | null): AssistSettings {
       typeof raw?.keyboardAssist === 'boolean'
         ? raw.keyboardAssist
         : DEFAULT_ASSISTS.keyboardAssist,
+    showTutorialOnLogin:
+      typeof raw?.showTutorialOnLogin === 'boolean'
+        ? raw.showTutorialOnLogin
+        : DEFAULT_ASSISTS.showTutorialOnLogin,
     graphicsQuality: validQuality,
     gamepadMapping: {
       ...DEFAULT_GAMEPAD_MAPPING,

@@ -14,6 +14,7 @@ import {
   RotateCcw,
   Search,
   Send,
+  Settings,
   Trash2,
   Trophy,
   UserCheck,
@@ -83,6 +84,8 @@ import { sampleSmoothCircuit2D } from '../engine/trackSpline';
 import GarageViewport from './GarageViewport';
 import MultiplayerLobbyPanel from './MultiplayerLobbyPanel';
 import TrophyCabinetPanel from './TrophyCabinetPanel';
+import DriverTutorialModal from './DriverTutorialModal';
+import SettingsModal from './SettingsModal';
 import { useFullscreen } from '../utils/fullscreen';
 import { useDeviceMode } from '../utils/deviceMode';
 
@@ -188,6 +191,9 @@ export default function PaddockHub({
   const [activeTab, setActiveTab] = useState<HubTab>(initialTab ?? 'quick_gp');
   const [profileSubTab, setProfileSubTab] = useState<'trophies' | 'account' | 'controls'>('trophies');
   const [showDeleteAccountModal, setShowDeleteAccountModal] = useState(false);
+  const [showSettingsModal, setShowSettingsModal] = useState(false);
+  const [showTutorialModal, setShowTutorialModal] = useState(false);
+  const autoTutorialCheckedRef = useRef<string | null>(null);
   const [deletingAccount, setDeletingAccount] = useState(false);
   const [deleteAccountError, setDeleteAccountError] = useState<string | null>(null);
   const [inspectCarOnly, setInspectCarOnly] = useState(false);
@@ -209,6 +215,20 @@ export default function PaddockHub({
   useEffect(() => {
     onActiveTabChange?.(activeTab);
   }, [activeTab, onActiveTabChange]);
+
+  const tutorialSessionKey = accountMeta?.uid ?? (isGuest ? 'guest' : 'pending');
+  useEffect(() => {
+    if (tutorialSessionKey === 'pending') return;
+    if (autoTutorialCheckedRef.current === tutorialSessionKey) return;
+    autoTutorialCheckedRef.current = tutorialSessionKey;
+    if (assists.showTutorialOnLogin !== false) {
+      setShowTutorialModal(true);
+      onUpdateAssists({
+        ...assists,
+        showTutorialOnLogin: false,
+      });
+    }
+  }, [tutorialSessionKey, assists, onUpdateAssists]);
 
   useEffect(() => {
     return multiplayerClient.subscribe({
@@ -743,6 +763,14 @@ export default function PaddockHub({
           <div className="flex items-center gap-1.5 shrink-0">
             <button
               type="button"
+              onClick={() => setShowSettingsModal(true)}
+              aria-label="Settings"
+              className="w-9 h-9 rounded-md bg-[#131720] border border-white/15 text-slate-200 flex items-center justify-center"
+            >
+              <Settings className="w-4 h-4" />
+            </button>
+            <button
+              type="button"
               onClick={() => {
                 setInspectCarOnly(false);
                 setActiveTab('profile');
@@ -852,8 +880,17 @@ export default function PaddockHub({
             ))}
           </nav>
 
-          {/* Zone 3: Fullscreen & Primary Action */}
+          {/* Zone 3: Settings, Fullscreen & Primary Action */}
           <div className="flex items-center gap-2.5 shrink-0">
+            <button
+              type="button"
+              onClick={() => setShowSettingsModal(true)}
+              className="px-3 py-2 text-xs font-medium bg-[#131720] hover:bg-[#1B202C] border border-white/15 text-slate-200 hover:text-white rounded-md transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+              title="Settings, Tutorial & Account"
+            >
+              <Settings className="w-3.5 h-3.5 text-slate-300" />
+              <span>Settings</span>
+            </button>
             {fullscreenSupported && (
               <button
                 onClick={toggleFullscreen}
@@ -3236,6 +3273,29 @@ export default function PaddockHub({
           </div>
         </div>
       )}
+
+      <SettingsModal
+        open={showSettingsModal}
+        assists={assists}
+        isGuest={isGuest}
+        onClose={() => setShowSettingsModal(false)}
+        onUpdateAssists={onUpdateAssists}
+        onOpenTutorialNow={() => setShowTutorialModal(true)}
+        onOpenFullControls={() => {
+          setInspectCarOnly(false);
+          setActiveTab('profile');
+          setProfileSubTab('controls');
+        }}
+        onOpenDeleteAccount={() => {
+          setDeleteAccountError(null);
+          setShowDeleteAccountModal(true);
+        }}
+      />
+
+      <DriverTutorialModal
+        open={showTutorialModal}
+        onClose={() => setShowTutorialModal(false)}
+      />
 
       {/* Fixed Bottom Navigation Tab Bar (Mobile Touch Devices Only) */}
       {isMobileHome && (

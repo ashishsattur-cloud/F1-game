@@ -4897,12 +4897,12 @@ export class RaceEngine {
     if (this.racePhase !== 'finished' && this.racePhase !== 'dnf') {
       if (polled.selectTireCompound) {
         this.audio.playTireSelectChirp();
-        this.requestPitStop(polled.selectTireCompound);
+        this.setPitStrategy(polled.selectTireCompound, this.repairInPit);
       } else if (polled.cycleTireOffset !== 0) {
         const curIdx = TIRE_COMPOUND_CYCLE.indexOf(this.nextPitCompound);
         const nextIdx = (curIdx + polled.cycleTireOffset + TIRE_COMPOUND_CYCLE.length) % TIRE_COMPOUND_CYCLE.length;
         this.audio.playTireSelectChirp();
-        this.requestPitStop(TIRE_COMPOUND_CYCLE[nextIdx]);
+        this.setPitStrategy(TIRE_COMPOUND_CYCLE[nextIdx], this.repairInPit);
       }
     }
 
