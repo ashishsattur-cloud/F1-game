@@ -10,6 +10,7 @@ import {
   RefreshCw,
   Send,
   Shield,
+  Trophy,
   UserCheck,
   UserPlus,
   Users,
@@ -621,9 +622,158 @@ export default function MultiplayerLobbyPanel({
                       Friends Non-DNF (AI Can DNF)
                     </button>
                   </div>
+
+                  <div className="sm:col-span-12 space-y-1 pt-1">
+                    <div className="text-[10px] font-mono uppercase tracking-wider text-slate-400">
+                      Championship Format
+                    </div>
+                    <div className="grid grid-cols-3 gap-2">
+                      {([1, 3, 5] as const).map((rounds) => {
+                        const active = (room.settings.seriesTotalRounds ?? 1) === rounds;
+                        return (
+                          <button
+                            key={rounds}
+                            type="button"
+                            onClick={() =>
+                              multiplayerClient.updateSettings({ seriesTotalRounds: rounds })
+                            }
+                            className={`py-1.5 px-2.5 rounded border text-xs font-medium cursor-pointer transition-colors whitespace-nowrap ${
+                              active
+                                ? 'bg-[#1B202C] border-amber-400 text-amber-200'
+                                : 'bg-[#131720] border-white/10 text-slate-400 hover:text-white'
+                            }`}
+                          >
+                            {rounds === 1 ? 'Single Race' : `${rounds}-Race Series`}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
                 </div>
               )}
             </div>
+
+            {(room.seriesTotalRounds ?? 1) > 1 && (
+              <div className="bg-[#0B0D11]/85 border border-amber-500/30 rounded-lg overflow-hidden">
+                <div className="px-3.5 py-2 bg-[#1A1610] border-b border-amber-500/20 flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 text-xs font-semibold text-amber-200">
+                    <Trophy className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                    <span>
+                      {room.seriesComplete
+                        ? `Series Complete (${room.seriesTotalRounds} Rounds)`
+                        : `Series · Round ${room.seriesRound ?? 1} of ${room.seriesTotalRounds}`}
+                    </span>
+                  </div>
+                  {isHost && room.status === 'lobby' && (
+                    <button
+                      type="button"
+                      onClick={() => multiplayerClient.resetSeries()}
+                      className="text-[10px] font-mono uppercase tracking-wider text-slate-300 hover:text-white cursor-pointer"
+                    >
+                      Reset Series
+                    </button>
+                  )}
+                </div>
+
+                {/* Circuit Calendar Strip */}
+                {(room.seriesCircuits?.length ?? 0) > 0 && (
+                  <div className="px-3 py-2 flex items-center gap-1.5 overflow-x-auto border-b border-white/8">
+                    {room.seriesCircuits!.map((cid, idx) => {
+                      const roundNum = idx + 1;
+                      const currentRound = room.seriesRound ?? 1;
+                      const isDone = room.seriesComplete || roundNum < currentRound;
+                      const isActive = !room.seriesComplete && roundNum === currentRound;
+                      const cName = CIRCUITS[cid]?.name ?? cid;
+                      return (
+                        <div
+                          key={`${cid}-${idx}`}
+                          className={`px-2 py-1 rounded text-[10px] font-mono whitespace-nowrap border shrink-0 ${
+                            isActive
+                              ? 'bg-amber-500/20 border-amber-400/60 text-amber-200 font-bold'
+                              : isDone
+                                ? 'bg-emerald-950/50 border-emerald-500/35 text-emerald-300'
+                                : 'bg-[#131720] border-white/10 text-slate-400'
+                          }`}
+                        >
+                          R{roundNum} {cName}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+
+                {/* Series Champion Banner */}
+                {room.seriesComplete && (room.seriesStandings?.length ?? 0) > 0 && (
+                  <div className="px-3.5 py-2.5 bg-amber-500/15 border-b border-amber-500/25 flex items-center justify-between gap-2 text-xs">
+                    <span className="font-semibold text-amber-200">
+                      Series Champion: {room.seriesStandings![0].name}
+                    </span>
+                    <span className="font-mono font-bold text-amber-300 tabular-nums">
+                      {room.seriesStandings![0].points} PTS
+                    </span>
+                  </div>
+                )}
+
+                {/* Live Series Points Table */}
+                {(room.seriesStandings?.length ?? 0) > 0 ? (
+                  <div className="max-h-40 overflow-y-auto">
+                    <table className="w-full text-[11px] font-mono tabular-nums">
+                      <thead className="bg-[#131720] text-slate-400 text-[9.5px] uppercase">
+                        <tr>
+                          <th className="py-1.5 px-2.5 text-left">Pos</th>
+                          <th className="py-1.5 px-2 text-left">Driver</th>
+                          <th className="py-1.5 px-2 text-right">Pts</th>
+                          <th className="py-1.5 px-2 text-right">W</th>
+                          <th className="py-1.5 px-2 text-right">Pod</th>
+                          <th className="py-1.5 px-2.5 text-right">FL</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-white/5">
+                        {room.seriesStandings!.slice(0, 10).map((s, idx) => (
+                          <tr
+                            key={s.id}
+                            className={
+                              s.uid === accountMeta.uid
+                                ? 'bg-[#E10600]/20 text-white font-semibold'
+                                : 'text-slate-300'
+                            }
+                          >
+                            <td className="py-1.5 px-2.5 text-slate-400">{idx + 1}</td>
+                            <td className="py-1.5 px-2 flex items-center gap-1.5">
+                              <span
+                                className="w-1.5 h-3 rounded-xs shrink-0"
+                                style={{ backgroundColor: s.teamColor }}
+                              />
+                              <span className="font-bold">{s.code}</span>
+                              <span className="text-slate-400 truncate max-w-[110px]">
+                                {s.name}
+                              </span>
+                            </td>
+                            <td className="py-1.5 px-2 text-right font-bold text-white">
+                              {s.points}
+                              {s.lastPoints > 0 && (
+                                <span className="text-emerald-400 text-[9.5px] ml-1">
+                                  +{s.lastPoints}
+                                </span>
+                              )}
+                            </td>
+                            <td className="py-1.5 px-2 text-right text-slate-400">{s.wins}</td>
+                            <td className="py-1.5 px-2 text-right text-slate-400">{s.podiums}</td>
+                            <td className="py-1.5 px-2.5 text-right text-purple-300">
+                              {s.fastestLaps}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                ) : (
+                  <div className="px-3.5 py-2.5 text-[11px] text-slate-400">
+                    F1 points scoring active (25-18-15-12-10-8-6-4-2-1 + 1pt Fastest Lap). Finish Round 1 to populate standings.
+                  </div>
+                )}
+              </div>
+            )}
 
             {/* Grid Roster */}
             <div className="bg-[#0B0D11]/75 border border-white/10 rounded-lg overflow-hidden">
@@ -1029,13 +1179,17 @@ export default function MultiplayerLobbyPanel({
                       <Flag className="w-4 h-4" />
                       {room.players.some((p) => p.inRace)
                         ? 'End Race & Unlock Lobby'
-                        : 'Unlock Lobby for Rematch'}
+                        : (room.seriesTotalRounds ?? 1) > 1
+                          ? room.seriesComplete
+                            ? 'Finish Series & Start Fresh'
+                            : `Advance to Round ${(room.seriesRound ?? 1) + 1}`
+                          : 'Unlock Lobby for Rematch'}
                     </button>
                   ) : (
                     <div className="w-full py-2.5 px-4 rounded-md bg-slate-800/90 border border-white/10 text-slate-300 text-xs font-semibold uppercase tracking-wide text-center">
                       {room.players.some((p) => p.inRace)
                         ? 'Race In Progress · Waiting for Finishers'
-                        : 'Session Finished · Waiting for Host Rematch'}
+                        : 'Session Finished · Waiting for Host'}
                     </div>
                   )}
                 </>
@@ -1047,7 +1201,9 @@ export default function MultiplayerLobbyPanel({
                 >
                   <Flag className="w-4 h-4" />
                   {allFriendsReady
-                    ? 'Start Online Grand Prix'
+                    ? (room.seriesTotalRounds ?? 1) > 1
+                      ? `Start Series Round ${room.seriesRound ?? 1} of ${room.seriesTotalRounds}`
+                      : 'Start Online Grand Prix'
                     : 'Waiting for All Friends to Ready'}
                 </button>
               ) : (

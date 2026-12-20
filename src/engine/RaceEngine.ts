@@ -4487,7 +4487,20 @@ export class RaceEngine {
           }));
 
     let qualifyingGrid: QualifyingGridEntry[] | undefined;
+    let qualiStage: 'Q1' | 'Q2' | 'Q3' | undefined;
+    let qualiCutlinePos: number | undefined;
     if (this.config.mode === 'qualifying') {
+      const clampedLap = Math.min(Math.max(1, this.playerAgent.lap), Math.max(1, this.config.laps));
+      qualiStage =
+        this.config.laps >= 3
+          ? clampedLap === 1
+            ? 'Q1'
+            : clampedLap === 2
+              ? 'Q2'
+              : 'Q3'
+          : clampedLap === 1
+            ? 'Q1'
+            : 'Q3';
       const playerQualiEntry: QualifyingGridEntry = {
         id: 'player',
         name: this.playerAgent.name,
@@ -4505,10 +4518,24 @@ export class RaceEngine {
         if (b.lapTimeSec === null) return -1;
         return a.lapTimeSec - b.lapTimeSec;
       });
-      qualifyingGrid = combined.map((entry, idx) => ({
-        ...entry,
-        position: idx + 1,
-      }));
+      const fieldSize = combined.length;
+      const q1Cut = Math.max(2, Math.round(fieldSize * 0.75));
+      const q2Cut = Math.max(2, Math.round(fieldSize * 0.5));
+      qualiCutlinePos = qualiStage === 'Q1' ? q1Cut : qualiStage === 'Q2' ? q2Cut : 1;
+      qualifyingGrid = combined.map((entry, idx) => {
+        const pos = idx + 1;
+        const eliminated =
+          qualiStage === 'Q2'
+            ? pos > q1Cut
+            : qualiStage === 'Q3'
+              ? pos > q2Cut
+              : false;
+        return {
+          ...entry,
+          position: pos,
+          eliminated,
+        };
+      });
     }
 
     const playerStandingPos =
@@ -4660,6 +4687,8 @@ export class RaceEngine {
       stewardBanner: this.stewardBanner,
       incidentLog: [...this.incidentLog],
       qualifyingGrid,
+      qualiStage,
+      qualiCutlinePos,
       rivalDriverCode: this.config.rivalDriverCode ?? null,
       replayStatus: (() => {
         const bounds = this.getReplayBounds();

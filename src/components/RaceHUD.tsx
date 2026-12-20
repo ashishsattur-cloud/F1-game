@@ -687,47 +687,78 @@ export default function RaceHUD({
 
               {isQualifying && telemetry.qualifyingGrid ? (
                 <div className="divide-y divide-white/[0.04]">
+                  {telemetry.qualiStage && (
+                    <div className="px-2 py-1 bg-[#0B0D11]/90 flex items-center justify-between text-[9.5px] font-mono uppercase tracking-wider">
+                      <span className="text-cyan-300 font-bold">
+                        {telemetry.qualiStage} Knockout
+                      </span>
+                      <span className="text-slate-400">
+                        {telemetry.qualiStage === 'Q3'
+                          ? 'Pole Shootout'
+                          : `Top ${telemetry.qualiCutlinePos ?? 10} Advance`}
+                      </span>
+                    </div>
+                  )}
                   {telemetry.qualifyingGrid.map((q) => {
                     const poleTime = telemetry.qualifyingGrid?.[0]?.lapTimeSec ?? null;
                     const delta =
                       q.lapTimeSec !== null && poleTime !== null && q.position > 1
                         ? q.lapTimeSec - poleTime
                         : null;
+                    const isCutRow =
+                      telemetry.qualiStage !== 'Q3' &&
+                      telemetry.qualiCutlinePos !== undefined &&
+                      q.position === telemetry.qualiCutlinePos;
                     return (
-                      <div
-                        key={q.id}
-                        className={`flex items-center justify-between px-2 py-[3.5px] text-[10.5px] font-mono tabular-nums ${
-                          q.isPlayer ? 'bg-[#E10600]/28 text-white font-semibold' : 'text-slate-200'
-                        }`}
-                      >
-                        <div className="flex items-center gap-1.5 min-w-0">
-                          <span className="w-3.5 text-right text-slate-400 font-bold">
-                            {q.position}
-                          </span>
-                          <span
-                            className="w-[3px] h-3 shrink-0"
-                            style={{ backgroundColor: q.teamColor }}
-                          />
-                          <span className="font-bold tracking-tight w-8">{q.code}</span>
-                          {q.isPlayer && (
-                            <span className="text-[8px] font-bold text-amber-300 bg-amber-950/90 px-1 rounded-[2px]">
-                              YOU
+                      <div key={q.id}>
+                        <div
+                          className={`flex items-center justify-between px-2 py-[3.5px] text-[10.5px] font-mono tabular-nums ${
+                            q.isPlayer
+                              ? 'bg-[#E10600]/28 text-white font-semibold'
+                              : q.eliminated
+                                ? 'text-slate-500 opacity-75'
+                                : 'text-slate-200'
+                          }`}
+                        >
+                          <div className="flex items-center gap-1.5 min-w-0">
+                            <span className="w-3.5 text-right text-slate-400 font-bold">
+                              {q.position}
                             </span>
-                          )}
+                            <span
+                              className="w-[3px] h-3 shrink-0"
+                              style={{ backgroundColor: q.teamColor }}
+                            />
+                            <span className="font-bold tracking-tight w-8">{q.code}</span>
+                            {q.isPlayer && (
+                              <span className="text-[8px] font-bold text-amber-300 bg-amber-950/90 px-1 rounded-[2px]">
+                                YOU
+                              </span>
+                            )}
+                            {q.eliminated && !q.isPlayer && (
+                              <span className="text-[8px] font-bold text-red-300/80 uppercase">
+                                OUT
+                              </span>
+                            )}
+                          </div>
+                          <div className="text-right">
+                            {q.lapTimeSec === null ? (
+                              <span className="text-slate-500">NO TIME</span>
+                            ) : q.position === 1 ? (
+                              <span className="text-purple-300 font-bold">
+                                {formatClock(q.lapTimeSec)}
+                              </span>
+                            ) : (
+                              <span className={q.eliminated ? 'text-slate-500' : 'text-slate-300'}>
+                                {delta !== null ? `+${delta.toFixed(3)}` : formatClock(q.lapTimeSec)}
+                              </span>
+                            )}
+                          </div>
                         </div>
-                        <div className="text-right">
-                          {q.lapTimeSec === null ? (
-                            <span className="text-slate-500">NO TIME</span>
-                          ) : q.position === 1 ? (
-                            <span className="text-purple-300 font-bold">
-                              {formatClock(q.lapTimeSec)}
-                            </span>
-                          ) : (
-                            <span className="text-slate-300">
-                              {delta !== null ? `+${delta.toFixed(3)}` : formatClock(q.lapTimeSec)}
-                            </span>
-                          )}
-                        </div>
+                        {isCutRow && (
+                          <div className="px-2 py-[2px] bg-red-950/65 border-y border-red-500/45 text-[8.5px] font-mono uppercase tracking-wider text-red-300 text-center font-bold">
+                            Elimination Cutline
+                          </div>
+                        )}
                       </div>
                     );
                   })}
@@ -2838,6 +2869,11 @@ export default function RaceHUD({
                                 {q.code}
                               </span>
                               {q.name}
+                              {q.position === 1 && (
+                                <span className="ml-1.5 text-[9px] font-mono font-bold text-purple-300 uppercase">
+                                  Q3 POLE
+                                </span>
+                              )}
                             </td>
                             <td className="py-2 px-3 flex items-center gap-2">
                               <span

@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { type AuthContext, type Client, Room, ServerError } from 'colyseus';
+import { type AuthContext, type Client, matchMaker, Room, ServerError } from 'colyseus';
 import { getApp } from 'firebase-admin/app';
 import { getAuth } from 'firebase-admin/auth';
 import type {
@@ -10,7 +10,7 @@ import type {
   WeatherPhase,
   WeatherPreset,
 } from '../src/types/game.ts';
-import { CIRCUITS, TEAMS, TIRE_COMPOUND_SPECS } from '../src/data/teamsAndCircuits.ts';
+import { CIRCUIT_ORDER, CIRCUITS, TEAMS, TIRE_COMPOUND_SPECS } from '../src/data/teamsAndCircuits.ts';
 import {
   applyCollisionDamage,
   computeTireWeatherGripMetrics,
@@ -32,6 +32,7 @@ import type {
   MultiplayerGridEntry,
   MultiplayerRoomSettings,
   MultiplayerRoomState,
+  MultiplayerSeriesStandingEntry,
   MultiplayerStandingEntry,
   RoomChatMessage,
   VoiceSignalPayload,
@@ -133,7 +134,13 @@ const activeRoomsByCode = new Map<string, string>();
 export function resolveRoomIdByCode(rawCode: string): string | null {
   const code = (rawCode || '').trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
   if (code.length !== 6) return null;
-  return activeRoomsByCode.get(code) ?? null;
+  const roomId = activeRoomsByCode.get(code) ?? null;
+  if (!roomId) return null;
+  if (!matchMaker.getLocalRoomById(roomId)) {
+    activeRoomsByCode.delete(code);
+    return null;
+  }
+  return roomId;
 }
 
 function allocateRoomCode(): string {
@@ -251,6 +258,7 @@ export class ApexRaceRoom extends Room<{
 }> {
   maxClients = 10;
   patchRate = 50;
+  seatReservationTimeout = 60;
 
   private runtimePlayers = new Map<string, ServerPlayerRuntime>();
   private sessionToUid = new Map<string, string>();
@@ -270,6 +278,9 @@ export class ApexRaceRoom extends Room<{
   private chatHistory: RoomChatMessage[] = [];
   private chatRateBuckets = new Map<string, number[]>();
   private chatSeq = 1;
+  private seriesCircuits: CircuitId[] = [];
+  private seriesStandingsMap = new Map<string, MultiplayerSeriesStandingEntry>();
+  private seriesScoredRound = 0;
 
   async onAuth(
     _client: Client,
@@ -350,6 +361,16 @@ export class ApexRaceRoom extends Room<{
       settingsPatch.disablePlayerDnf !== undefined
         ? Boolean(settingsPatch.disablePlayerDnf)
         : false;
+    const rawTotal = Number(settingsPatch.seriesTotalRounds);
+    const seriesTotal = rawTotal === 3 || rawTotal === 5 ? rawTotal : 1;
+    state.settings.seriesTotalRounds = seriesTotal;
+    state.seriesRound = 1;
+    state.seriesComplete = false;
+    this.seriesCircuits = this.buildSeriesCalendar(circuitId, seriesTotal);
+    state.seriesCircuitsJson = JSON.stringify(this.seriesCircuits);
+    state.seriesStandingsJson = '[]';
+    this.seriesStandingsMap.clear();
+    this.seriesScoredRound = 0;
     state.countdownLights = 0;
     state.weatherPhase =
       state.settings.weatherPreset === 'dynamic' ? 'clear' : state.settings.weatherPreset;
@@ -398,6 +419,10 @@ export class ApexRaceRoom extends Room<{
 
     this.onMessage('room:return_lobby', (client) => {
       this.returnRoomToLobby(client);
+    });
+
+    this.onMessage('series:reset', (client) => {
+      this.resetSeriesState(client);
     });
 
     this.onMessage('watch:request', (client) => {
@@ -528,7 +553,7 @@ export class ApexRaceRoom extends Room<{
     }
 
     try {
-      await this.allowReconnection(client, 20);
+      await this.allowReconnection(client, 30);
     } catch {
       // Reconnection window expired -> onLeave will clean up player
     }
@@ -580,7 +605,7 @@ export class ApexRaceRoom extends Room<{
     // Explicitly wipe ephemeral room chat buffer when room ends
     this.chatHistory = [];
     this.chatRateBuckets.clear();
-    if (this.state?.roomCode) {
+    if (this.state?.roomCode && activeRoomsByCode.get(this.state.roomCode) === this.roomId) {
       activeRoomsByCode.delete(this.state.roomCode);
     }
   }
@@ -653,7 +678,114 @@ export class ApexRaceRoom extends Room<{
     if (patch.disablePlayerDnf !== undefined) {
       this.state.settings.disablePlayerDnf = Boolean(patch.disablePlayerDnf);
     }
+    if (patch.seriesTotalRounds !== undefined) {
+      const r = Number(patch.seriesTotalRounds);
+      const nextTotal = r === 3 || r === 5 ? r : 1;
+      if (nextTotal !== this.state.settings.seriesTotalRounds) {
+        this.state.settings.seriesTotalRounds = nextTotal;
+        this.state.seriesRound = 1;
+        this.state.seriesComplete = false;
+        this.seriesScoredRound = 0;
+        this.seriesStandingsMap.clear();
+        this.state.seriesStandingsJson = '[]';
+      }
+      this.seriesCircuits = this.buildSeriesCalendar(
+        this.state.settings.circuitId as CircuitId,
+        this.state.settings.seriesTotalRounds
+      );
+      this.state.seriesCircuitsJson = JSON.stringify(this.seriesCircuits);
+    } else if (patch.circuitId !== undefined && this.state.seriesRound === 1 && this.seriesScoredRound === 0) {
+      this.seriesCircuits = this.buildSeriesCalendar(
+        this.state.settings.circuitId as CircuitId,
+        this.state.settings.seriesTotalRounds
+      );
+      this.state.seriesCircuitsJson = JSON.stringify(this.seriesCircuits);
+    }
 
+    this.broadcastRoomState();
+  }
+
+  private buildSeriesCalendar(startCircuitId: CircuitId, totalRounds: number): CircuitId[] {
+    if (totalRounds <= 1) return [startCircuitId];
+    const startIdx = Math.max(0, CIRCUIT_ORDER.indexOf(startCircuitId));
+    const list: CircuitId[] = [];
+    for (let i = 0; i < totalRounds; i++) {
+      list.push(CIRCUIT_ORDER[(startIdx + i) % CIRCUIT_ORDER.length]);
+    }
+    return list;
+  }
+
+  private getSortedSeriesStandings(): MultiplayerSeriesStandingEntry[] {
+    return Array.from(this.seriesStandingsMap.values()).sort((a, b) => {
+      if (b.points !== a.points) return b.points - a.points;
+      if (b.wins !== a.wins) return b.wins - a.wins;
+      if (b.podiums !== a.podiums) return b.podiums - a.podiums;
+      return a.name.localeCompare(b.name);
+    });
+  }
+
+  private awardSeriesPointsForFinish(standings: MultiplayerStandingEntry[]) {
+    const total = this.state.settings.seriesTotalRounds;
+    if (total <= 1 || this.seriesScoredRound === this.state.seriesRound) return;
+    this.seriesScoredRound = this.state.seriesRound;
+
+    const F1_POINTS = [25, 18, 15, 12, 10, 8, 6, 4, 2, 1];
+    // Reset lastPoints for clean per-round delta display
+    for (const entry of this.seriesStandingsMap.values()) {
+      entry.lastPoints = 0;
+    }
+    const flId = this.state.fastestLapDriverId || null;
+
+    standings.forEach((row, idx) => {
+      const pos = idx + 1;
+      const basePts = !row.retired && pos <= F1_POINTS.length ? F1_POINTS[pos - 1] : 0;
+      const gotFl = Boolean(flId && row.id === flId && !row.retired && pos <= 10);
+      const earned = basePts + (gotFl ? 1 : 0);
+
+      const existing = this.seriesStandingsMap.get(row.id) ?? {
+        id: row.id,
+        uid: row.uid,
+        name: row.name,
+        code: row.code,
+        teamColor: row.teamColor,
+        isHuman: row.isHuman,
+        points: 0,
+        wins: 0,
+        podiums: 0,
+        fastestLaps: 0,
+        lastPoints: 0,
+      };
+      existing.name = row.name;
+      existing.code = row.code;
+      existing.teamColor = row.teamColor;
+      existing.points += earned;
+      existing.lastPoints = earned;
+      if (!row.retired && pos === 1) existing.wins += 1;
+      if (!row.retired && pos <= 3) existing.podiums += 1;
+      if (gotFl) existing.fastestLaps += 1;
+      this.seriesStandingsMap.set(row.id, existing);
+    });
+
+    const sorted = this.getSortedSeriesStandings();
+    this.state.seriesStandingsJson = JSON.stringify(sorted);
+    if (this.state.seriesRound >= total) {
+      this.state.seriesComplete = true;
+    }
+  }
+
+  private resetSeriesState(client: Client) {
+    const uid = this.sessionToUid.get(client.sessionId);
+    if (!uid || uid !== this.state.hostUid) return;
+    this.state.seriesRound = 1;
+    this.state.seriesComplete = false;
+    this.seriesScoredRound = 0;
+    this.seriesStandingsMap.clear();
+    this.state.seriesStandingsJson = '[]';
+    this.seriesCircuits = this.buildSeriesCalendar(
+      this.state.settings.circuitId as CircuitId,
+      this.state.settings.seriesTotalRounds
+    );
+    this.state.seriesCircuitsJson = JSON.stringify(this.seriesCircuits);
     this.broadcastRoomState();
   }
 
@@ -835,6 +967,7 @@ export class ApexRaceRoom extends Room<{
         weatherPreset: this.state.settings.weatherPreset as WeatherPreset,
         fillWithAi: this.state.settings.fillWithAi,
         disablePlayerDnf: this.state.settings.disablePlayerDnf,
+        seriesTotalRounds: this.state.settings.seriesTotalRounds,
       },
       players,
       countdownLights: this.state.countdownLights,
@@ -844,6 +977,11 @@ export class ApexRaceRoom extends Room<{
       fastestLapDriverCode: this.state.fastestLapDriverCode || null,
       fastestLapTime: this.state.fastestLapTime > 0 ? this.state.fastestLapTime : null,
       results: this.results,
+      seriesRound: this.state.seriesRound,
+      seriesTotalRounds: this.state.settings.seriesTotalRounds,
+      seriesCircuits: [...this.seriesCircuits],
+      seriesStandings: this.getSortedSeriesStandings(),
+      seriesComplete: this.state.seriesComplete,
     };
   }
 
@@ -1119,6 +1257,25 @@ export class ApexRaceRoom extends Room<{
     this.nextFinishOrder = 1;
     this.collisionCooldowns.clear();
 
+    // Advance multi-race series to the next circuit automatically once a round finishes
+    const totalRounds = this.state.settings.seriesTotalRounds;
+    if (totalRounds > 1) {
+      if (this.state.seriesComplete) {
+        this.state.seriesRound = 1;
+        this.state.seriesComplete = false;
+        this.seriesScoredRound = 0;
+        this.seriesStandingsMap.clear();
+        this.state.seriesStandingsJson = '[]';
+      } else if (this.seriesScoredRound === this.state.seriesRound && this.state.seriesRound < totalRounds) {
+        this.state.seriesRound += 1;
+        const nextCircuit = this.seriesCircuits[this.state.seriesRound - 1];
+        if (nextCircuit && nextCircuit in CIRCUITS) {
+          this.state.settings.circuitId = nextCircuit;
+          this.state.settings.laps = CIRCUITS[nextCircuit].defaultLaps;
+        }
+      }
+    }
+
     for (const p of this.state.players.values()) {
       p.ready = p.uid === this.state.hostUid;
       p.inRace = false;
@@ -1381,6 +1538,7 @@ export class ApexRaceRoom extends Room<{
         const standings = this.computeRoomStandings();
         this.results = standings;
         this.state.resultsJson = JSON.stringify(standings);
+        this.awardSeriesPointsForFinish(standings);
         this.broadcast('race:finished', {
           results: standings,
           fastestLapDriverId: this.state.fastestLapDriverId || null,

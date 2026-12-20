@@ -1294,7 +1294,7 @@ export default function PaddockHub({
                           mode: 'qualifying',
                           circuitId: quickCircuit,
                           teamId: quickTeamId,
-                          laps: 2,
+                          laps: 3,
                           weatherPreset: quickWeather,
                           startingCompound: quickCompound,
                           gridStartPosition: 1,
@@ -1307,7 +1307,7 @@ export default function PaddockHub({
                       }
                       className="py-2.5 px-4 bg-[#1B202C] hover:bg-[#252c3b] border border-cyan-500/40 text-cyan-200 text-xs font-semibold uppercase tracking-wide rounded-md transition-colors cursor-pointer whitespace-nowrap"
                     >
-                      Qualify (Sets Grid)
+                      Qualify (Q1–Q3)
                     </button>
                   </div>
                 </div>
@@ -1608,6 +1608,9 @@ export default function PaddockHub({
                           Qualified P{careerQualiGrid.gridPosition} for R{career.roundIndex + 1}
                         </span>
                         <span className="text-slate-300">{formatLapTime(careerQualiGrid.bestLapSec)}</span>
+                        {careerQualiGrid.gridPosition === 1 && (
+                          <span className="ml-2 text-purple-300 font-bold">POLE</span>
+                        )}
                       </div>
                     )}
 
@@ -1624,7 +1627,7 @@ export default function PaddockHub({
                             mode: 'qualifying',
                             circuitId: careerCircuitId,
                             teamId: career.teamId,
-                            laps: 2,
+                            laps: 3,
                             weatherPreset: careerWeather,
                             startingCompound: careerCompound,
                             gridStartPosition: 1,
@@ -1637,7 +1640,7 @@ export default function PaddockHub({
                         }
                         className="py-2.5 px-3 bg-[#1B202C] hover:bg-[#252c3b] border border-cyan-500/40 text-cyan-200 text-xs font-semibold uppercase tracking-wide rounded-md transition-colors cursor-pointer whitespace-nowrap"
                       >
-                        Qualify
+                        Qualify (Q1–Q3)
                       </button>
                       <button
                         onClick={onResetCareer}

@@ -12,6 +12,7 @@ export interface MultiplayerRoomSettings {
   weatherPreset: WeatherPreset;
   fillWithAi: boolean;
   disablePlayerDnf: boolean;
+  seriesTotalRounds?: number;
 }
 
 export interface MultiplayerLobbyPlayer {
@@ -51,6 +52,20 @@ export interface MultiplayerStandingEntry {
   finishOrder?: number | null;
 }
 
+export interface MultiplayerSeriesStandingEntry {
+  id: string;
+  uid?: string;
+  name: string;
+  code: string;
+  teamColor: string;
+  isHuman: boolean;
+  points: number;
+  wins: number;
+  podiums: number;
+  fastestLaps: number;
+  lastPoints: number;
+}
+
 export interface MultiplayerRoomState {
   roomCode: string;
   hostUid: string;
@@ -64,6 +79,11 @@ export interface MultiplayerRoomState {
   fastestLapDriverCode: string | null;
   fastestLapTime: number | null;
   results: MultiplayerStandingEntry[];
+  seriesRound?: number;
+  seriesTotalRounds?: number;
+  seriesCircuits?: CircuitId[];
+  seriesStandings?: MultiplayerSeriesStandingEntry[];
+  seriesComplete?: boolean;
 }
 
 export interface MultiplayerCarNetState {
@@ -243,6 +263,7 @@ export type MultiplayerClientMessage =
     }
   | { type: 'room:start' }
   | { type: 'room:return_lobby' }
+  | { type: 'series:reset' }
   | { type: 'race:telemetry'; frame: ClientTelemetryFrame }
   | { type: 'voice:signal'; targetUid: string; payload: VoiceSignalPayload }
   | { type: 'voice:mic_state'; micActive: boolean }

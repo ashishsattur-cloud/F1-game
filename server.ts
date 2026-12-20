@@ -36,7 +36,7 @@ const allowedOrigins = (process.env.CORS_ORIGIN || '')
 async function startServer() {
   const transport = new WebSocketTransport({
     maxPayload: 64 * 1024,
-    pingInterval: 3000,
+    pingInterval: 10000,
     pingMaxRetries: 3,
   });
 

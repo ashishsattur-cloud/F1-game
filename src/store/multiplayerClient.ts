@@ -8,6 +8,7 @@ import type {
   MultiplayerRaceLaunchPayload,
   MultiplayerRoomSettings,
   MultiplayerRoomState,
+  MultiplayerSeriesStandingEntry,
   MultiplayerServerMessage,
   MultiplayerStandingEntry,
   RoomChatMessage,
@@ -94,6 +95,28 @@ function mapSchemaToRoomState(state: ApexRoomSchemaType): MultiplayerRoomState {
     }
   }
 
+  let seriesCircuits: CircuitId[] = [];
+  if (state.seriesCircuitsJson && state.seriesCircuitsJson !== '[]') {
+    try {
+      const parsed = JSON.parse(state.seriesCircuitsJson);
+      if (Array.isArray(parsed)) seriesCircuits = parsed as CircuitId[];
+    } catch {
+      seriesCircuits = [];
+    }
+  }
+
+  let seriesStandings: MultiplayerSeriesStandingEntry[] = [];
+  if (state.seriesStandingsJson && state.seriesStandingsJson !== '[]') {
+    try {
+      const parsed = JSON.parse(state.seriesStandingsJson);
+      if (Array.isArray(parsed)) seriesStandings = parsed as MultiplayerSeriesStandingEntry[];
+    } catch {
+      seriesStandings = [];
+    }
+  }
+
+  const seriesTotalRounds = Math.max(1, Number(state.settings?.seriesTotalRounds) || 1);
+
   return {
     roomCode: state.roomCode,
     hostUid: state.hostUid,
@@ -104,6 +127,7 @@ function mapSchemaToRoomState(state: ApexRoomSchemaType): MultiplayerRoomState {
       weatherPreset: (state.settings?.weatherPreset as WeatherPreset) || 'dynamic',
       fillWithAi: Boolean(state.settings?.fillWithAi ?? true),
       disablePlayerDnf: Boolean(state.settings?.disablePlayerDnf ?? false),
+      seriesTotalRounds,
     },
     players,
     countdownLights: Number(state.countdownLights) || 0,
@@ -113,6 +137,11 @@ function mapSchemaToRoomState(state: ApexRoomSchemaType): MultiplayerRoomState {
     fastestLapDriverCode: state.fastestLapDriverCode || null,
     fastestLapTime: state.fastestLapTime > 0 ? state.fastestLapTime : null,
     results,
+    seriesRound: Math.max(1, Number(state.seriesRound) || 1),
+    seriesTotalRounds,
+    seriesCircuits,
+    seriesStandings,
+    seriesComplete: Boolean(state.seriesComplete),
   };
 }
 
@@ -140,6 +169,34 @@ class ColyseusMultiplayerClient {
   private chatMessages: RoomChatMessage[] = [];
   private listeners = new Set<MultiplayerClientListener>();
   private healthChecking = false;
+  private connectAttemptId = 0;
+
+  private isSeatExpiredError(err: unknown): boolean {
+    if (!err || typeof err !== 'object') return false;
+    const rec = err as { code?: unknown; message?: unknown };
+    if (rec.code === 524) return true;
+    return typeof rec.message === 'string' && /seat reservation expired/i.test(rec.message);
+  }
+
+  private isRoomGoneError(err: unknown): boolean {
+    if (!err || typeof err !== 'object') return false;
+    const rec = err as { code?: unknown; message?: unknown };
+    if (rec.code === 4004 || rec.code === 523) return true;
+    return (
+      typeof rec.message === 'string' &&
+      /has been disposed|not found|invalid room/i.test(rec.message)
+    );
+  }
+
+  private formatConnectionError(err: unknown, fallback: string): string {
+    if (this.isSeatExpiredError(err)) {
+      return 'Connection timed out while reserving your seat. Please try again.';
+    }
+    if (err instanceof Error && err.message) {
+      return err.message;
+    }
+    return fallback;
+  }
 
   private getClient(): Client {
     if (!this.client) {
@@ -229,24 +286,44 @@ class ColyseusMultiplayerClient {
         return;
       }
 
-      // Attempt automatic Colyseus session recovery if user refreshed within 20s window
+      // Attempt automatic Colyseus session recovery if user refreshed within 30s window
       const rawSaved = sessionStorage.getItem(RECONNECT_STORAGE_KEY);
       if (rawSaved && !this.room) {
         try {
           const saved = JSON.parse(rawSaved) as {
             uid?: string;
+            roomCode?: string;
             token?: string;
             savedAtMs?: number;
           };
+          const attemptId = ++this.connectAttemptId;
           if (
             saved.uid === this.user.uid &&
             typeof saved.token === 'string' &&
             typeof saved.savedAtMs === 'number' &&
-            Date.now() - saved.savedAtMs < 19_000
+            Date.now() - saved.savedAtMs < 29_000
           ) {
-            const reconnected = await this.getClient().reconnect<ApexRoomSchemaType>(saved.token);
-            this.bindRoom(reconnected);
-            return;
+            const roomCodeFromToken =
+              saved.roomCode || saved.token.split(':')[0] || '';
+            let roomStillAlive = false;
+            if (roomCodeFromToken.length === 6) {
+              const checkResp = await fetch(
+                `${getMultiplayerServerHttpUrl()}/api/rooms/resolve/${encodeURIComponent(roomCodeFromToken)}`
+              );
+              roomStillAlive = checkResp.ok;
+            }
+            if (!roomStillAlive) {
+              sessionStorage.removeItem(RECONNECT_STORAGE_KEY);
+            } else if (attemptId === this.connectAttemptId && !this.room && !this.intentionalLeave) {
+              const reconnected = await this.getClient().reconnect<ApexRoomSchemaType>(saved.token);
+              if (attemptId === this.connectAttemptId && !this.intentionalLeave) {
+                this.bindRoom(reconnected);
+                return;
+              }
+              void reconnected.leave(true).catch(() => {});
+            }
+          } else {
+            sessionStorage.removeItem(RECONNECT_STORAGE_KEY);
           }
         } catch {
           sessionStorage.removeItem(RECONNECT_STORAGE_KEY);
@@ -270,25 +347,51 @@ class ColyseusMultiplayerClient {
       return;
     }
 
+    const attemptId = ++this.connectAttemptId;
     await this.cleanupCurrentRoom(true);
+    if (attemptId !== this.connectAttemptId) return;
+
+    sessionStorage.removeItem(RECONNECT_STORAGE_KEY);
     this.setStatus('connecting', 0);
     this.intentionalLeave = false;
 
-    try {
-      const token = await this.user.getIdToken();
-      const room = await this.getClient().create<ApexRoomSchemaType>('apex_race', {
+    const tryCreate = async () => {
+      const token = await this.user!.getIdToken();
+      if (attemptId !== this.connectAttemptId || !this.profile) return null;
+      return this.getClient().create<ApexRoomSchemaType>('apex_race', {
         token,
         profile: this.profile,
         settings,
         startingCompound,
       });
+    };
+
+    try {
+      let room: Room<any, ApexRoomSchemaType> | null = null;
+      try {
+        room = await tryCreate();
+      } catch (err) {
+        if (attemptId === this.connectAttemptId && this.isSeatExpiredError(err)) {
+          room = await tryCreate();
+        } else {
+          throw err;
+        }
+      }
+      if (!room) return;
+      if (attemptId !== this.connectAttemptId || this.intentionalLeave) {
+        void room.leave(true).catch(() => {});
+        return;
+      }
       this.bindRoom(room);
     } catch (err) {
-      this.setStatus('disconnected', 0);
+      if (attemptId !== this.connectAttemptId) return;
+      sessionStorage.removeItem(RECONNECT_STORAGE_KEY);
+      this.setStatus(this.isSeatExpiredError(err) ? 'connected' : 'disconnected', 0);
       this.emitError(
-        err instanceof Error
-          ? err.message
-          : 'Unable to reach Colyseus multiplayer server. Check server connection and retry.'
+        this.formatConnectionError(
+          err,
+          'Unable to reach Colyseus multiplayer server. Check server connection and retry.'
+        )
       );
     }
   }
@@ -305,36 +408,78 @@ class ColyseusMultiplayerClient {
       return;
     }
 
+    const attemptId = ++this.connectAttemptId;
     await this.cleanupCurrentRoom(true);
+    if (attemptId !== this.connectAttemptId) return;
+
+    sessionStorage.removeItem(RECONNECT_STORAGE_KEY);
     this.setStatus('connecting', 0);
     this.intentionalLeave = false;
 
-    try {
+    const tryJoin = async () => {
       const resolveResp = await fetch(
         `${getMultiplayerServerHttpUrl()}/api/rooms/resolve/${encodeURIComponent(cleanCode)}`
       );
+      if (attemptId !== this.connectAttemptId) return { notFound: false, room: null as Room<any, ApexRoomSchemaType> | null };
       if (!resolveResp.ok) {
-        this.setStatus('connected', this.pingMs);
-        this.emitError(`Room ${cleanCode} was not found or has ended.`);
-        return;
+        return { notFound: true, room: null as Room<any, ApexRoomSchemaType> | null };
       }
       const resolved = (await resolveResp.json()) as { roomId: string };
-      const token = await this.user.getIdToken();
+      const token = await this.user!.getIdToken();
+      if (attemptId !== this.connectAttemptId || !this.profile) {
+        return { notFound: false, room: null as Room<any, ApexRoomSchemaType> | null };
+      }
       const room = await this.getClient().joinById<ApexRoomSchemaType>(resolved.roomId, {
         token,
         profile: this.profile,
         startingCompound,
       });
-      this.bindRoom(room);
+      return { notFound: false, room };
+    };
+
+    try {
+      let result: { notFound: boolean; room: Room<any, ApexRoomSchemaType> | null };
+      try {
+        result = await tryJoin();
+      } catch (err) {
+        if (attemptId === this.connectAttemptId && this.isSeatExpiredError(err)) {
+          result = await tryJoin();
+        } else {
+          throw err;
+        }
+      }
+      if (attemptId !== this.connectAttemptId) {
+        if (result.room) void result.room.leave(true).catch(() => {});
+        return;
+      }
+      if (result.notFound) {
+        this.setStatus('connected', this.pingMs);
+        this.emitError(`Room ${cleanCode} was not found or has ended.`);
+        return;
+      }
+      if (!result.room) return;
+      if (this.intentionalLeave) {
+        void result.room.leave(true).catch(() => {});
+        return;
+      }
+      this.bindRoom(result.room);
     } catch (err) {
-      this.setStatus('disconnected', 0);
+      if (attemptId !== this.connectAttemptId) return;
+      sessionStorage.removeItem(RECONNECT_STORAGE_KEY);
+      this.setStatus(
+        this.isSeatExpiredError(err) || this.isRoomGoneError(err) ? 'connected' : 'disconnected',
+        0
+      );
       this.emitError(
-        err instanceof Error ? err.message : `Unable to join room ${cleanCode}.`
+        this.isRoomGoneError(err)
+          ? `Room ${cleanCode} was not found or has ended.`
+          : this.formatConnectionError(err, `Unable to join room ${cleanCode}.`)
       );
     }
   }
 
   public leaveRoom() {
+    this.connectAttemptId += 1;
     this.intentionalLeave = true;
     sessionStorage.removeItem(RECONNECT_STORAGE_KEY);
     if (this.room) {
@@ -372,6 +517,10 @@ class ColyseusMultiplayerClient {
 
   public returnToLobby() {
     this.room?.send('room:return_lobby');
+  }
+
+  public resetSeries() {
+    this.room?.send('series:reset');
   }
 
   public requestWatchRace() {
@@ -431,6 +580,7 @@ class ColyseusMultiplayerClient {
   }
 
   public disconnect() {
+    this.connectAttemptId += 1;
     this.intentionalLeave = true;
     sessionStorage.removeItem(RECONNECT_STORAGE_KEY);
     if (this.reconnectTimer !== null) {
@@ -448,6 +598,7 @@ class ColyseusMultiplayerClient {
         RECONNECT_STORAGE_KEY,
         JSON.stringify({
           uid: this.user.uid,
+          roomCode: room.roomId || this.currentRoom?.roomCode || '',
           token: room.reconnectionToken,
           savedAtMs: Date.now(),
         })
@@ -592,15 +743,14 @@ class ColyseusMultiplayerClient {
     });
 
     room.onError((code, message) => {
+      if (this.room !== room) return;
       this.emitError(message || `Multiplayer connection error (${code}).`);
     });
 
     room.onLeave((code) => {
+      if (this.room !== room) return;
       this.stopPingTimer();
-      const wasActive = this.room === room;
-      if (wasActive) {
-        this.room = null;
-      }
+      this.room = null;
 
       if (this.intentionalLeave || code === 4000 || !this.user) {
         sessionStorage.removeItem(RECONNECT_STORAGE_KEY);
@@ -611,7 +761,7 @@ class ColyseusMultiplayerClient {
         return;
       }
 
-      // Unexpected drop: attempt exponential-backoff Colyseus reconnection inside the 20s server window
+      // Unexpected drop: attempt exponential-backoff Colyseus reconnection inside the 30s server window
       this.setStatus('connecting', this.pingMs);
       void this.attemptReconnectWithBackoff(room.reconnectionToken);
     });
@@ -627,27 +777,48 @@ class ColyseusMultiplayerClient {
       return;
     }
 
-    const delays = [350, 1000, 2200, 4000];
+    const attemptId = ++this.connectAttemptId;
+    const delays = [350, 1000, 2200, 4000, 6000];
+    let lastError: unknown = null;
     for (const delay of delays) {
       await new Promise((r) => {
         this.reconnectTimer = window.setTimeout(r, delay);
       });
       this.reconnectTimer = null;
-      if (this.intentionalLeave || !this.user) return;
+      if (attemptId !== this.connectAttemptId || this.intentionalLeave || !this.user) return;
       try {
         const reconnected = await this.getClient().reconnect<ApexRoomSchemaType>(token);
+        if (attemptId !== this.connectAttemptId || this.intentionalLeave) {
+          void reconnected.leave(true).catch(() => {});
+          return;
+        }
         this.bindRoom(reconnected);
         return;
-      } catch {
-        // Retry next backoff window
+      } catch (err) {
+        lastError = err;
+        // Stop immediately if room was disposed or the seat/reconnection token expired
+        if (this.isRoomGoneError(err) || this.isSeatExpiredError(err)) {
+          break;
+        }
       }
     }
 
+    if (attemptId !== this.connectAttemptId) return;
     sessionStorage.removeItem(RECONNECT_STORAGE_KEY);
     this.currentRoom = null;
+    this.clearChatMessages();
     this.emitRoomState(null);
-    this.setStatus('disconnected', 0);
-    this.emitError('Lost connection to the multiplayer room for over 20s.');
+    this.setStatus(
+      this.isRoomGoneError(lastError) || this.isSeatExpiredError(lastError)
+        ? 'connected'
+        : 'disconnected',
+      0
+    );
+    this.emitError(
+      this.isRoomGoneError(lastError) || this.isSeatExpiredError(lastError)
+        ? 'Your room session expired. Please create or rejoin a room.'
+        : 'Lost connection to the multiplayer room for over 30s.'
+    );
   }
 
   private startPingTimer() {

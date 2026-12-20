@@ -7,6 +7,7 @@ export const RoomSettingsSchema = schema(
     weatherPreset: t.string().default('dynamic'),
     fillWithAi: t.boolean().default(true),
     disablePlayerDnf: t.boolean().default(false),
+    seriesTotalRounds: t.uint8().default(1),
   },
   'RoomSettingsSchema'
 );
@@ -45,6 +46,10 @@ export const ApexRoomSchema = schema(
     fastestLapDriverCode: t.string().default(''),
     fastestLapTime: t.float32().default(0),
     resultsJson: t.string().default('[]'),
+    seriesRound: t.uint8().default(1),
+    seriesCircuitsJson: t.string().default('[]'),
+    seriesStandingsJson: t.string().default('[]'),
+    seriesComplete: t.boolean().default(false),
     players: t.map(PlayerSchema),
   },
   'ApexRoomSchema'

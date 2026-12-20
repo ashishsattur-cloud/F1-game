@@ -993,38 +993,48 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
     const s0 = samples[i];
     const s1 = samples[(i + 1) % sampleCount];
     const aheadCurv = Math.max(
-      samples[(i + 8) % sampleCount].curvature,
-      samples[(i + 16) % sampleCount].curvature,
-      s0.curvature
+      samples[(i + 4) % sampleCount].curvature * 0.95,
+      samples[(i + 10) % sampleCount].curvature,
+      samples[(i + 18) % sampleCount].curvature * 0.88,
+      s0.curvature * 0.8
     );
-    if (aheadCurv > 0.14) {
-      cTmp.copy(cRed);
-    } else if (aheadCurv > 0.065) {
-      cTmp.copy(cAmber);
+    const brakeIntensity = THREE.MathUtils.clamp((aheadCurv - 0.042) / 0.11, 0, 1);
+    if (brakeIntensity < 0.45) {
+      cTmp.copy(cGreen).lerp(cAmber, brakeIntensity / 0.45);
     } else {
-      cTmp.copy(cGreen);
+      cTmp.copy(cAmber).lerp(cRed, (brakeIntensity - 0.45) / 0.55);
     }
 
+    // Subtle chevron pulsing & slightly wider ribbon inside heavy braking zones for clear visual cue
+    const halfLineW = 0.46 + brakeIntensity * 0.28;
+    const isChevronBand = brakeIntensity > 0.3 && i % 3 === 0;
+    const bandBoost = isChevronBand ? 1.18 : 0.92;
     const l0 = s0.point
       .clone()
-      .addScaledVector(s0.right, s0.racingLineOffset - 0.5)
-      .addScaledVector(s0.normal, 0.05);
+      .addScaledVector(s0.right, s0.racingLineOffset - halfLineW)
+      .addScaledVector(s0.normal, 0.052);
     const r0 = s0.point
       .clone()
-      .addScaledVector(s0.right, s0.racingLineOffset + 0.5)
-      .addScaledVector(s0.normal, 0.05);
+      .addScaledVector(s0.right, s0.racingLineOffset + halfLineW)
+      .addScaledVector(s0.normal, 0.052);
     const l1 = s1.point
       .clone()
-      .addScaledVector(s1.right, s1.racingLineOffset - 0.5)
-      .addScaledVector(s1.normal, 0.05);
+      .addScaledVector(s1.right, s1.racingLineOffset - halfLineW)
+      .addScaledVector(s1.normal, 0.052);
     const r1 = s1.point
       .clone()
-      .addScaledVector(s1.right, s1.racingLineOffset + 0.5)
-      .addScaledVector(s1.normal, 0.05);
+      .addScaledVector(s1.right, s1.racingLineOffset + halfLineW)
+      .addScaledVector(s1.normal, 0.052);
 
     const base = i * 4;
     rlPositions.push(l0.x, l0.y, l0.z, r0.x, r0.y, r0.z, l1.x, l1.y, l1.z, r1.x, r1.y, r1.z);
-    for (let k = 0; k < 4; k++) rlColors.push(cTmp.r, cTmp.g, cTmp.b);
+    for (let k = 0; k < 4; k++) {
+      rlColors.push(
+        Math.min(1, cTmp.r * bandBoost),
+        Math.min(1, cTmp.g * bandBoost),
+        Math.min(1, cTmp.b * bandBoost)
+      );
+    }
     rlIndices.push(base, base + 1, base + 2, base + 1, base + 3, base + 2);
   }
   const rlGeo = trackGeo(new THREE.BufferGeometry());
@@ -1035,7 +1045,7 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
     new THREE.MeshBasicMaterial({
       vertexColors: true,
       transparent: true,
-      opacity: 0.72,
+      opacity: 0.78,
       depthWrite: false,
       side: THREE.DoubleSide,
     })
@@ -1043,6 +1053,122 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
   const racingLineMesh = new THREE.Mesh(rlGeo, rlMat);
   racingLineMesh.renderOrder = 2;
   group.add(racingLineMesh);
+
+  // 7b. Corner Braking Distance Boards (150m / 100m / 50m) & Apex Turn-In Chevron Markers
+  const makeBoardTexture = (label: string, accent: string, isChevron = false): THREE.CanvasTexture => {
+    const cv = document.createElement('canvas');
+    cv.width = 256;
+    cv.height = 128;
+    const ctx = cv.getContext('2d')!;
+    if (isChevron) {
+      ctx.fillStyle = '#0B0D11';
+      ctx.fillRect(0, 0, 256, 128);
+      ctx.fillStyle = '#FACC15';
+      for (let x = -40; x < 260; x += 68) {
+        ctx.beginPath();
+        ctx.moveTo(x, 0);
+        ctx.lineTo(x + 38, 0);
+        ctx.lineTo(x + 74, 64);
+        ctx.lineTo(x + 38, 128);
+        ctx.lineTo(x, 128);
+        ctx.lineTo(x + 36, 64);
+        ctx.closePath();
+        ctx.fill();
+      }
+    } else {
+      ctx.fillStyle = '#F8FAFC';
+      ctx.fillRect(0, 0, 256, 128);
+      ctx.fillStyle = accent;
+      ctx.fillRect(0, 0, 256, 22);
+      ctx.fillStyle = '#0F172A';
+      ctx.font = 'bold 82px monospace';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(label, 128, 78);
+    }
+    const tex = new THREE.CanvasTexture(cv);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    extraTextures.push(tex);
+    return tex;
+  };
+
+  const boardTex150 = makeBoardTexture('150', '#16A34A');
+  const boardTex100 = makeBoardTexture('100', '#F59E0B');
+  const boardTex50 = makeBoardTexture('50', '#E10600');
+  const chevronTex = makeBoardTexture('', '#FACC15', true);
+
+  const boardMat150 = trackMat(new THREE.MeshBasicMaterial({ map: boardTex150, side: THREE.DoubleSide }));
+  const boardMat100 = trackMat(new THREE.MeshBasicMaterial({ map: boardTex100, side: THREE.DoubleSide }));
+  const boardMat50 = trackMat(new THREE.MeshBasicMaterial({ map: boardTex50, side: THREE.DoubleSide }));
+  const chevronMat = trackMat(new THREE.MeshBasicMaterial({ map: chevronTex, side: THREE.DoubleSide }));
+  const brakeBoardGeo = trackGeo(new THREE.PlaneGeometry(2.1, 1.05));
+  const turnChevronGeo = trackGeo(new THREE.PlaneGeometry(2.6, 0.95));
+  const brakePostMat = trackMat(new THREE.MeshStandardMaterial({ color: 0x475569, roughness: 0.7, metalness: 0.4 }));
+  const brakePostGeo = trackGeo(new THREE.CylinderGeometry(0.055, 0.055, 1.5, 6));
+
+  const placeTracksideBoard = (
+    sp: TrackSample,
+    side: -1 | 1,
+    mat: THREE.Material,
+    geo: THREE.BufferGeometry,
+    heightY: number,
+    flipChevron = false
+  ) => {
+    if (sp.inPitZone && Math.sign(sp.pitOffset) === side && Math.abs(sp.pitOffset) > 0.5) return;
+    const lat = side * (sp.halfWidth + 2.3);
+    const bx = sp.point.x + sp.right.x * lat;
+    const bz = sp.point.z + sp.right.z * lat;
+    const by = sp.point.y + sp.normal.y * 0.2;
+
+    const panel = new THREE.Mesh(geo, mat);
+    panel.position.set(bx, by + heightY, bz);
+    panel.lookAt(bx - sp.tangent.x * 8, by + heightY, bz - sp.tangent.z * 8);
+    if (flipChevron) panel.rotateZ(Math.PI);
+    group.add(panel);
+
+    const post = new THREE.Mesh(brakePostGeo, brakePostMat);
+    post.position.set(bx, by + 0.65, bz);
+    group.add(post);
+  };
+
+  // Detect distinct braking corner peaks and step backward by real arc-length meters for 150/100/50 boards
+  const stepDist = samples.length > 1 ? samples[0].point.distanceTo(samples[1].point) : 6;
+  const placedCornerIndices: number[] = [];
+  for (let i = 0; i < sampleCount; i++) {
+    const curv = samples[i].curvature;
+    if (curv < 0.075) continue;
+    const prevC = samples[(i - 1 + sampleCount) % sampleCount].curvature;
+    const nextC = samples[(i + 1) % sampleCount].curvature;
+    if (curv < prevC || curv < nextC) continue;
+    const tooClose = placedCornerIndices.some((pi) => {
+      const d = Math.abs(pi - i);
+      return Math.min(d, sampleCount - d) < Math.max(14, Math.round(115 / Math.max(1, stepDist)));
+    });
+    if (tooClose) continue;
+    placedCornerIndices.push(i);
+
+    // Determine corner turn direction from tangent cross product to place boards on OUTSIDE of corner
+    const tPrev = samples[(i - 3 + sampleCount) % sampleCount].tangent;
+    const tNext = samples[(i + 3) % sampleCount].tangent;
+    const crossY = tPrev.x * tNext.z - tPrev.z * tNext.x;
+    const outsideSide: -1 | 1 = crossY >= 0 ? -1 : 1;
+    const flipChevron = outsideSide < 0;
+
+    // 3 chevron turn-in / apex boards spaced around the corner peak
+    for (const off of [-3, 0, 3]) {
+      const sp = samples[(i + off + sampleCount) % sampleCount];
+      placeTracksideBoard(sp, outsideSide, chevronMat, turnChevronGeo, 1.35, flipChevron);
+    }
+
+    // 50m / 100m / 150m braking boards for medium-heavy braking zones
+    const distances = curv > 0.11 ? [50, 100, 150] : [50, 100];
+    for (const distM of distances) {
+      const stepBack = Math.round(distM / Math.max(1, stepDist));
+      const sp = samples[(i - stepBack + sampleCount) % sampleCount];
+      const mat = distM === 150 ? boardMat150 : distM === 100 ? boardMat100 : boardMat50;
+      placeTracksideBoard(sp, outsideSide, mat, brakeBoardGeo, 1.55, false);
+    }
+  }
 
   // 8. Continuous Perimeter Barriers (Armco / Street Walls aligned to per-sample wallDist & banking)
   const buildBarrierWall = (side: -1 | 1, height: number) => {

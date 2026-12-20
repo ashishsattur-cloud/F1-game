@@ -294,6 +294,7 @@ export interface QualifyingGridEntry {
   lapTimeSec: number | null;
   position: number;
   isPlayer: boolean;
+  eliminated?: boolean;
 }
 
 export interface ReplayHighlightBookmark {
@@ -360,6 +361,8 @@ export interface TelemetrySnapshot {
   stewardBanner?: StewardBanner | null;
   incidentLog?: RaceIncidentEntry[];
   qualifyingGrid?: QualifyingGridEntry[];
+  qualiStage?: 'Q1' | 'Q2' | 'Q3';
+  qualiCutlinePos?: number;
   replayStatus?: ReplayStatusSnapshot;
   rivalDriverCode?: string | null;
   lap: number;
