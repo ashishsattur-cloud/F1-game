@@ -117,6 +117,7 @@ interface RacerAgent {
   visualOffset?: THREE.Vector3;
   hasRemotePacket?: boolean;
   wasExtrapolating?: boolean;
+  exhaustFlame?: number;
   rxBuffer?: Array<{
     timeMs: number;
     x: number;
@@ -299,6 +300,16 @@ export class RaceEngine {
   private damageSmokeLife: Float32Array = new Float32Array(180);
   private damageSmokeCursor = 0;
   private smokeTexture?: THREE.CanvasTexture;
+  private gravelDustPoints!: THREE.Points;
+  private gravelDustPositions!: Float32Array;
+  private gravelDustVelocities: Float32Array = new Float32Array(220 * 3);
+  private gravelDustLife: Float32Array = new Float32Array(220);
+  private gravelDustCursor = 0;
+  private gravelDustTexture?: THREE.CanvasTexture;
+  private gravelPebblePoints!: THREE.Points;
+  private gravelPebblePositions!: Float32Array;
+  private gravelPebbleVelocities: Float32Array = new Float32Array(200 * 3);
+  private gravelPebbleCursor = 0;
   private resizeObserver?: ResizeObserver;
   private debrisPool: DebrisParticle[] = [];
   private debrisCursor = 0;
@@ -898,6 +909,54 @@ export class RaceEngine {
     this.damageSmokePoints = new THREE.Points(smokeGeo, smokeMat);
     this.damageSmokePoints.frustumCulled = false;
     this.scene.add(this.damageSmokePoints);
+
+    // Pre-allocated Gravel Trap Dust Plume Buffer (golden-tan billowing clouds)
+    const dustCanvas = document.createElement('canvas');
+    dustCanvas.width = 64;
+    dustCanvas.height = 64;
+    const dCtx = dustCanvas.getContext('2d')!;
+    const dGrad = dCtx.createRadialGradient(32, 32, 4, 32, 32, 30);
+    dGrad.addColorStop(0, 'rgba(218, 194, 152, 0.88)');
+    dGrad.addColorStop(0.55, 'rgba(186, 158, 114, 0.48)');
+    dGrad.addColorStop(1, 'rgba(164, 134, 92, 0)');
+    dCtx.fillStyle = dGrad;
+    dCtx.fillRect(0, 0, 64, 64);
+    this.gravelDustTexture = new THREE.CanvasTexture(dustCanvas);
+    this.gravelDustTexture.colorSpace = THREE.SRGBColorSpace;
+
+    const dustCount = 220;
+    this.gravelDustPositions = new Float32Array(dustCount * 3);
+    for (let i = 0; i < dustCount * 3; i++) this.gravelDustPositions[i] = -9999;
+    const dustGeo = new THREE.BufferGeometry();
+    dustGeo.setAttribute('position', new THREE.BufferAttribute(this.gravelDustPositions, 3));
+    const dustMat = new THREE.PointsMaterial({
+      map: this.gravelDustTexture,
+      color: 0xdcc49a,
+      size: 1.55,
+      transparent: true,
+      opacity: 0.72,
+      depthWrite: false,
+    });
+    this.gravelDustPoints = new THREE.Points(dustGeo, dustMat);
+    this.gravelDustPoints.frustumCulled = false;
+    this.scene.add(this.gravelDustPoints);
+
+    // Pre-allocated Flying Gravel Pebbles Buffer (crisp bouncing stones kicked up behind tires)
+    const pebbleCount = 200;
+    this.gravelPebblePositions = new Float32Array(pebbleCount * 3);
+    for (let i = 0; i < pebbleCount * 3; i++) this.gravelPebblePositions[i] = -9999;
+    const pebbleGeo = new THREE.BufferGeometry();
+    pebbleGeo.setAttribute('position', new THREE.BufferAttribute(this.gravelPebblePositions, 3));
+    const pebbleMat = new THREE.PointsMaterial({
+      color: 0xc9ab7c,
+      size: 0.24,
+      transparent: true,
+      opacity: 0.92,
+      depthWrite: false,
+    });
+    this.gravelPebblePoints = new THREE.Points(pebbleGeo, pebbleMat);
+    this.gravelPebblePoints.frustumCulled = false;
+    this.scene.add(this.gravelPebblePoints);
   }
 
   private buildDriverTagSprite(code: string, num: number, accentColor: string): THREE.Sprite {
@@ -1935,7 +1994,7 @@ export class RaceEngine {
     const mountedComp = this.playerAgent.pitTargetCompound;
     pCar.tires.compound = mountedComp;
     pCar.tires.wear = 0;
-    pCar.tires.temp = TIRE_COMPOUND_SPECS[mountedComp].optimalTemp - 8;
+    pCar.tires.temp = TIRE_COMPOUND_SPECS[mountedComp].optimalTemp - 18;
     this.playerAgent.rig.setTireCompound(mountedComp);
     this.overheatRadioSent = false;
     this.wearRadioSent = false;
@@ -2440,6 +2499,38 @@ export class RaceEngine {
     }
   }
 
+  private emitGravelSpray(pos: THREE.Vector3, heading: number, vel: THREE.Vector3, speedMs: number) {
+    const sinH = Math.sin(heading);
+    const cosH = Math.cos(heading);
+    const intensity = THREE.MathUtils.clamp(speedMs / 35, 0.25, 1.0);
+    // Billowing tan dust from rear wheels
+    for (let s = -1; s <= 1; s += 2) {
+      const idx = this.gravelDustCursor * 3;
+      const sideX = s * 0.95;
+      this.gravelDustPositions[idx] = pos.x + sinH * 1.55 + cosH * sideX + (Math.random() - 0.5) * 0.35;
+      this.gravelDustPositions[idx + 1] = pos.y + 0.22 + Math.random() * 0.16;
+      this.gravelDustPositions[idx + 2] = pos.z + cosH * 1.55 - sinH * sideX + (Math.random() - 0.5) * 0.35;
+      this.gravelDustVelocities[idx] = vel.x * 0.12 + (Math.random() - 0.5) * 3.4;
+      this.gravelDustVelocities[idx + 1] = 1.6 + Math.random() * 2.2 * intensity;
+      this.gravelDustVelocities[idx + 2] = vel.z * 0.12 + (Math.random() - 0.5) * 3.4;
+      this.gravelDustLife[this.gravelDustCursor] = 0.9 + Math.random() * 0.55;
+      this.gravelDustCursor = (this.gravelDustCursor + 1) % 220;
+    }
+    // Bouncing stones kicked backward
+    const pebbleBurst = Math.round(2 + intensity * 3);
+    for (let i = 0; i < pebbleBurst; i++) {
+      const idx = this.gravelPebbleCursor * 3;
+      const sideX = (Math.random() > 0.5 ? 1 : -1) * (0.75 + Math.random() * 0.45);
+      this.gravelPebblePositions[idx] = pos.x + sinH * 1.4 + cosH * sideX + (Math.random() - 0.5) * 0.28;
+      this.gravelPebblePositions[idx + 1] = pos.y + 0.12 + Math.random() * 0.1;
+      this.gravelPebblePositions[idx + 2] = pos.z + cosH * 1.4 - sinH * sideX + (Math.random() - 0.5) * 0.28;
+      this.gravelPebbleVelocities[idx] = vel.x * 0.18 + sinH * (3.5 + Math.random() * 4.5) + (Math.random() - 0.5) * 5.2;
+      this.gravelPebbleVelocities[idx + 1] = 2.0 + Math.random() * 3.8 * intensity;
+      this.gravelPebbleVelocities[idx + 2] = vel.z * 0.18 + cosH * (3.5 + Math.random() * 4.5) + (Math.random() - 0.5) * 5.2;
+      this.gravelPebbleCursor = (this.gravelPebbleCursor + 1) % 200;
+    }
+  }
+
   private updateWeather(dt: number) {
     if (!this.isMultiplayer) {
       if (
@@ -2591,6 +2682,54 @@ export class RaceEngine {
     }
     if (sparkMoved) {
       this.sparkPoints.geometry.attributes.position.needsUpdate = true;
+    }
+
+    // Update billowing gravel trap dust plumes
+    let dustMoved = false;
+    for (let i = 0; i < 220; i++) {
+      if (this.gravelDustLife[i] > 0) {
+        dustMoved = true;
+        this.gravelDustLife[i] -= dt;
+        const idx = i * 3;
+        if (this.gravelDustLife[i] <= 0) {
+          this.gravelDustPositions[idx + 1] = -9999;
+        } else {
+          this.gravelDustPositions[idx] += this.gravelDustVelocities[idx] * dt;
+          this.gravelDustPositions[idx + 1] += this.gravelDustVelocities[idx + 1] * dt;
+          this.gravelDustPositions[idx + 2] += this.gravelDustVelocities[idx + 2] * dt;
+          this.gravelDustVelocities[idx] *= 1 - 1.5 * dt;
+          this.gravelDustVelocities[idx + 2] *= 1 - 1.5 * dt;
+          this.gravelDustVelocities[idx + 1] = Math.max(0.25, this.gravelDustVelocities[idx + 1] - 1.4 * dt);
+        }
+      }
+    }
+    if (dustMoved) {
+      this.gravelDustPoints.geometry.attributes.position.needsUpdate = true;
+    }
+
+    // Update bouncing gravel pebbles
+    let pebbleMoved = false;
+    for (let i = 0; i < 200; i++) {
+      const idx = i * 3;
+      if (this.gravelPebblePositions[idx + 1] > -100) {
+        pebbleMoved = true;
+        this.gravelPebblePositions[idx] += this.gravelPebbleVelocities[idx] * dt;
+        this.gravelPebblePositions[idx + 1] += this.gravelPebbleVelocities[idx + 1] * dt;
+        this.gravelPebblePositions[idx + 2] += this.gravelPebbleVelocities[idx + 2] * dt;
+        this.gravelPebbleVelocities[idx + 1] -= 15.0 * dt;
+        if (this.gravelPebblePositions[idx + 1] < 0.04 && this.gravelPebbleVelocities[idx + 1] < 0) {
+          this.gravelPebblePositions[idx + 1] = 0.04;
+          this.gravelPebbleVelocities[idx + 1] *= -0.32;
+          this.gravelPebbleVelocities[idx] *= 0.65;
+          this.gravelPebbleVelocities[idx + 2] *= 0.65;
+          if (Math.abs(this.gravelPebbleVelocities[idx + 1]) < 0.5) {
+            this.gravelPebblePositions[idx + 1] = -9999;
+          }
+        }
+      }
+    }
+    if (pebbleMoved) {
+      this.gravelPebblePoints.geometry.attributes.position.needsUpdate = true;
     }
 
     // Update dark engine/crash damage smoke plumes
@@ -2838,7 +2977,7 @@ export class RaceEngine {
         agent.pitMountedInBox = true;
         car.tires.compound = agent.pitTargetCompound;
         car.tires.wear = 0;
-        car.tires.temp = TIRE_COMPOUND_SPECS[agent.pitTargetCompound].optimalTemp - 8;
+        car.tires.temp = TIRE_COMPOUND_SPECS[agent.pitTargetCompound].optimalTemp - 18;
         agent.rig.setTireCompound(agent.pitTargetCompound);
       }
       if (agent.pitBoxTimer <= 0) {
@@ -4203,7 +4342,12 @@ export class RaceEngine {
     if (!this.paused && !pCar.retired && this.cameraMode !== 'broadcast' && speedKmh > 22) {
       const spd01 = THREE.MathUtils.clamp(speedKmh / 310, 0, 1);
       const t = performance.now() * 0.001;
-      if (pCar.offTrack) {
+      if (pCar.inGravel) {
+        const amp = 0.082 * spd01;
+        shakeX = Math.sin(t * 53) * amp;
+        shakeY = Math.cos(t * 67) * amp * 1.25;
+        shakeRoll = Math.sin(t * 41) * 0.014 * spd01;
+      } else if (pCar.offTrack) {
         const amp = 0.052 * spd01;
         shakeX = Math.sin(t * 47) * amp;
         shakeY = Math.cos(t * 59) * amp * 1.15;
@@ -4585,9 +4729,20 @@ export class RaceEngine {
         ? 'aquaplaning'
         : pTireMetrics.isOverheating
           ? 'overheating'
-          : pCar.tires.temp < pOptTemp - 18
+          : pCar.tires.temp < pOptTemp - 14
             ? 'cold'
             : null;
+    const tireThermalState: TelemetrySnapshot['tireThermalState'] =
+      pCar.tires.temp < pOptTemp - 14
+        ? 'cold'
+        : pCar.tires.temp < pOptTemp - 6
+          ? 'warming'
+          : pCar.tires.temp <= pOptTemp + 9
+            ? 'optimal'
+            : pCar.tires.temp <= pOptTemp + 17
+              ? 'hot'
+              : 'blister';
+    const tireGripBonusPct = Math.round((pTireMetrics.tempPenalty - 1) * 100);
 
     let spectateTarget: SpectateTargetInfo | null = null;
     if (this.isSpectatingMode()) {
@@ -4770,7 +4925,10 @@ export class RaceEngine {
       })),
       penaltiesSec: Math.round(this.penaltiesSec),
       offTrackWarning: pCar.offTrack,
+      inGravelWarning: pCar.inGravel,
       tireConditionWarning,
+      tireThermalState,
+      tireGripBonusPct,
       activeRadio: this.activeRadio,
       playerTeamShortName: this.playerAgent.team.shortName,
       playerTeamColor: this.playerAgent.team.primaryColor,
@@ -5163,6 +5321,18 @@ export class RaceEngine {
               );
             }
 
+            if (events.gearChanged && events.upshifted && activeInputs.throttle > 0.35) {
+              agent.exhaustFlame = 1.0;
+            }
+            if (agent.car.inGravel && s === subSteps - 1 && agent.car.velocity.length() > 4.5) {
+              this.emitGravelSpray(
+                agent.car.position,
+                agent.car.heading,
+                agent.car.velocity,
+                agent.car.velocity.length()
+              );
+            }
+
             if (agent.isPlayer) {
               if (events.gearChanged) {
                 this.audio.playGearShift(events.upshifted);
@@ -5184,7 +5354,10 @@ export class RaceEngine {
                 if (speedMs > 8) {
                   let hStrong = 0;
                   let hWeak = 0;
-                  if (agent.car.offTrack) {
+                  if (agent.car.inGravel) {
+                    hStrong = Math.max(hStrong, 0.72);
+                    hWeak = Math.max(hWeak, 0.6);
+                  } else if (agent.car.offTrack) {
                     hStrong = Math.max(hStrong, 0.45);
                     hWeak = Math.max(hWeak, 0.35);
                   } else if (agent.car.onCurb) {
@@ -5635,6 +5808,10 @@ export class RaceEngine {
           );
           agent.rig.setDrsOpen(agent.car.drsActive, dt);
           agent.rig.setBrakeGlow(agent.car.brakeHeat);
+          if (agent.exhaustFlame && agent.exhaustFlame > 0) {
+            agent.exhaustFlame = Math.max(0, agent.exhaustFlame - dt * 6.5);
+          }
+          agent.rig.setExhaustFlame(agent.exhaustFlame ?? 0);
           agent.rig.applyDamageVisuals(agent.car.damage, this.raceElapsed);
 
           const inBox = agent.isPlayer ? this.pitGuidedStage === 'box' : agent.pitStage === 'box';
@@ -5928,6 +6105,11 @@ export class RaceEngine {
     this.damageSmokePoints.geometry.dispose();
     (this.damageSmokePoints.material as THREE.Material).dispose();
     this.smokeTexture?.dispose();
+    this.gravelDustPoints.geometry.dispose();
+    (this.gravelDustPoints.material as THREE.Material).dispose();
+    this.gravelDustTexture?.dispose();
+    this.gravelPebblePoints.geometry.dispose();
+    (this.gravelPebblePoints.material as THREE.Material).dispose();
     this.debrisGeo?.dispose();
     this.debrisMat?.dispose();
     this.debrisPool.length = 0;

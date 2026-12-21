@@ -516,9 +516,9 @@ export default function RaceHUD({
       {/* Top-Left (Desktop Only): Compact Position/Lap/Sectors, Weather, Mandatory Pit & Left-Side F1 Broadcast Timing Tower */}
       {!deviceMode.isTouchDevice && telemetry && telemetry.podiumCeremonyMode === 'none' && !replayActive && (
         <div className="pointer-events-none absolute top-3 left-3 z-10 flex flex-col gap-1.5">
-          <div className="bg-[#0B0D11]/92 border border-white/12 rounded-md px-3.5 py-2 flex items-center gap-4">
+          <div className="bg-[#090B10]/94 border border-[#D4AF37]/30 border-l-2 border-l-[#E10600] rounded-md px-3.5 py-2 flex items-center gap-4 shadow-[0_8px_28px_rgba(0,0,0,0.55)]">
             <div>
-              <div className="text-[9px] uppercase tracking-wider text-slate-400">
+              <div className="text-[9px] uppercase tracking-[0.16em] text-[#D4AF37]/90 font-semibold">
                 {isTestDrive ? 'Mode' : 'Pos'}
               </div>
               <div className="font-display text-xl font-bold text-white tabular-nums leading-tight">
@@ -532,9 +532,9 @@ export default function RaceHUD({
                 )}
               </div>
             </div>
-            <div className="h-7 w-px bg-white/10" />
+            <div className="h-7 w-px bg-[#D4AF37]/20" />
             <div>
-              <div className="text-[9px] uppercase tracking-wider text-slate-400">Lap</div>
+              <div className="text-[9px] uppercase tracking-[0.16em] text-[#D4AF37]/90 font-semibold">Lap</div>
               <div className="font-display text-xl font-bold text-white tabular-nums leading-tight">
                 {telemetry.lap}
                 {!isTestDrive && (
@@ -542,13 +542,13 @@ export default function RaceHUD({
                 )}
               </div>
             </div>
-            <div className="h-7 w-px bg-white/10" />
+            <div className="h-7 w-px bg-[#D4AF37]/20" />
             <div className="font-mono text-[11px] tabular-nums space-y-0.5">
               <div className="text-white font-semibold">
                 LAP {formatClock(telemetry.currentLapTime)}
               </div>
               <div className="flex items-center gap-2">
-                <span className="text-emerald-400">BEST {formatClock(telemetry.bestLapTime)}</span>
+                <span className="text-[#D4AF37]">BEST {formatClock(telemetry.bestLapTime)}</span>
                 <div className="flex items-center gap-1">
                   {([0, 1, 2] as const).map((sIdx) => {
                     const st: SectorStatus = telemetry.playerSectorStates[sIdx] ?? 'none';
@@ -659,25 +659,25 @@ export default function RaceHUD({
             !finishSummary &&
             !showDnfClassification &&
             !showPostRaceAnalytics && (
-            <div className="pointer-events-auto w-[278px] bg-[#0B0D11]/94 border border-white/15 rounded-md overflow-hidden shadow-xl">
-              <div className="flex items-center justify-between px-2.5 py-1.5 bg-[#131720] border-b border-white/10">
+            <div className="pointer-events-auto w-[278px] bg-[#090B10]/94 border border-[#D4AF37]/25 rounded-md overflow-hidden shadow-[0_12px_32px_rgba(0,0,0,0.6)]">
+              <div className="flex items-center justify-between px-2.5 py-1.5 bg-gradient-to-r from-[#14171F] via-[#11141B] to-[#1A1013] border-b border-[#D4AF37]/25">
                 <div className="flex items-center gap-2">
-                  <span className="w-1 h-3 bg-[#E10600] inline-block" />
-                  <span className="font-display text-[10px] font-bold uppercase tracking-wider text-white">
+                  <span className="w-1 h-3.5 bg-[#E10600] shadow-[0_0_8px_rgba(225,6,0,0.65)] inline-block" />
+                  <span className="font-display text-[10px] font-bold uppercase tracking-[0.14em] text-white">
                     {isQualifying
                       ? 'Qualifying Grid'
                       : telemetry.racePhase === 'dnf'
                         ? 'Spectate Grid'
                         : 'Race Order'}
                   </span>
-                  <span className="font-mono text-[9px] text-slate-400 tabular-nums">
+                  <span className="font-mono text-[9px] text-[#D4AF37] tabular-nums">
                     L{telemetry.lap}/{telemetry.totalLaps}
                   </span>
                 </div>
                 {!isQualifying && (
                   <button
                     onClick={() => setTowerGapMode((m) => (m === 'interval' ? 'leader' : 'interval'))}
-                    className="px-1.5 py-0.5 rounded-[3px] bg-[#0B0D11] border border-white/15 text-[9px] font-mono font-bold text-cyan-300 hover:border-white/40 cursor-pointer"
+                    className="px-1.5 py-0.5 rounded-[3px] bg-[#090B10] border border-[#D4AF37]/35 text-[9px] font-mono font-bold text-[#D4AF37] hover:border-[#D4AF37] cursor-pointer"
                     title="Toggle Interval vs Gap to Leader"
                   >
                     {towerGapMode === 'interval' ? 'INT' : 'LDR'}
@@ -1037,11 +1037,15 @@ export default function RaceHUD({
                 DRS AVAILABLE (V / Y)
               </div>
             ) : null}
-            {telemetry.offTrackWarning && (
+            {telemetry.inGravelWarning ? (
+              <div className="bg-[#2a1d0c]/95 border border-[#D4AF37] text-[#F5D782] font-mono text-xs font-bold px-3 py-1 rounded tracking-wider shadow-[0_0_16px_rgba(212,175,55,0.35)]">
+                GRAVEL TRAP · HIGH DRAG
+              </div>
+            ) : telemetry.offTrackWarning ? (
               <div className="bg-amber-950/90 border border-amber-400 text-amber-300 font-mono text-xs font-semibold px-3 py-1 rounded">
                 TRACK LIMITS · +{telemetry.penaltiesSec}s
               </div>
-            )}
+            ) : null}
             {telemetry.tireConditionWarning === 'aquaplaning' && (
               <div className="bg-cyan-950/95 border border-cyan-400 text-cyan-200 font-mono text-xs font-bold px-3 py-1 rounded">
                 AQUAPLANING · SLICKS ON WET TRACK
@@ -1861,7 +1865,7 @@ export default function RaceHUD({
           </div>
 
           {/* Car Damage & Tire Wear Telemetry */}
-          <div className="bg-[#0B0D11]/88 border border-white/12 rounded-lg p-3 flex items-center gap-4">
+          <div className="bg-[#090B10]/94 border border-[#D4AF37]/25 border-b-2 border-b-[#D4AF37]/45 rounded-lg p-3 flex items-center gap-4 shadow-[0_10px_28px_rgba(0,0,0,0.58)]">
             {/* SVG F1 Damage Schematic */}
             <div className="flex flex-col items-center">
               <svg width="64" height="96" viewBox="0 0 64 96" aria-label="Car Damage Schematic">
@@ -1948,8 +1952,8 @@ export default function RaceHUD({
                   {Math.round(telemetry.damage.powerUnit)}/{Math.round(telemetry.damage.suspension)}%
                 </span>
               </div>
-              <div className="h-px bg-white/10 my-1" />
-              <div className="flex items-center justify-between">
+              <div className="h-px bg-[#D4AF37]/20 my-1" />
+              <div className="flex items-center justify-between gap-2">
                 <span
                   className="font-bold"
                   style={{ color: TIRE_COMPOUND_SPECS[telemetry.tires.compound].color }}
@@ -1958,33 +1962,72 @@ export default function RaceHUD({
                 </span>
                 <span
                   className={
-                    telemetry.tireConditionWarning === 'overheating'
-                      ? 'text-red-400 font-bold'
-                      : telemetry.tireConditionWarning === 'aquaplaning'
-                        ? 'text-cyan-300 font-bold'
-                        : 'text-white'
+                    telemetry.tireThermalState === 'optimal'
+                      ? 'text-[#D4AF37] font-bold'
+                      : telemetry.tireThermalState === 'blister' || telemetry.tireConditionWarning === 'overheating'
+                        ? 'text-red-400 font-bold'
+                        : telemetry.tireConditionWarning === 'aquaplaning'
+                          ? 'text-cyan-300 font-bold'
+                          : telemetry.tireThermalState === 'cold'
+                            ? 'text-sky-300'
+                            : 'text-white'
                   }
                 >
                   {Math.round(100 - telemetry.tires.wear)}% · {Math.round(telemetry.tires.temp)}°C
                 </span>
               </div>
-              {telemetry.tireConditionWarning && (
-                <div
-                  className={`text-[9.5px] font-bold tracking-wider uppercase ${
-                    telemetry.tireConditionWarning === 'aquaplaning'
-                      ? 'text-cyan-300'
-                      : telemetry.tireConditionWarning === 'overheating'
-                        ? 'text-red-400'
-                        : 'text-sky-300'
-                  }`}
-                >
-                  {telemetry.tireConditionWarning === 'aquaplaning'
-                    ? 'AQUAPLANING RISK'
-                    : telemetry.tireConditionWarning === 'overheating'
-                      ? 'BLISTERING · TOO HOT'
-                      : 'COLD RUBBER'}
-                </div>
-              )}
+              {(() => {
+                const state = telemetry.tireThermalState ?? 'warming';
+                const optTemp = TIRE_COMPOUND_SPECS[telemetry.tires.compound].optimalTemp;
+                const fillPct = Math.max(8, Math.min(100, ((telemetry.tires.temp - (optTemp - 32)) / 56) * 100));
+                const barColor =
+                  state === 'optimal'
+                    ? 'bg-gradient-to-r from-[#D4AF37] to-[#f6de86]'
+                    : state === 'warming'
+                      ? 'bg-emerald-400'
+                      : state === 'hot'
+                        ? 'bg-amber-400'
+                        : state === 'blister'
+                          ? 'bg-[#E10600]'
+                          : 'bg-sky-400';
+                const bonus = telemetry.tireGripBonusPct ?? 0;
+                const label =
+                  state === 'optimal'
+                    ? `PEAK GRIP ${bonus >= 0 ? `+${bonus}%` : `${bonus}%`}`
+                    : state === 'warming'
+                      ? `WARMING ${bonus >= 0 ? `+${bonus}%` : `${bonus}%`}`
+                      : state === 'hot'
+                        ? `HOT ${bonus}%`
+                        : state === 'blister'
+                          ? `BLISTER ${bonus}%`
+                          : `COLD ${bonus}%`;
+                return (
+                  <div className="space-y-1 pt-0.5">
+                    <div className="h-1.5 w-full rounded-full bg-white/10 overflow-hidden relative">
+                      <div className="absolute top-0 bottom-0 left-[46%] w-[27%] border-x border-[#D4AF37]/50 pointer-events-none" />
+                      <div className={`h-full transition-all duration-150 ${barColor}`} style={{ width: `${fillPct}%` }} />
+                    </div>
+                    <div
+                      className={`text-[9.5px] font-bold tracking-[0.12em] uppercase flex items-center justify-between ${
+                        telemetry.tireConditionWarning === 'aquaplaning'
+                          ? 'text-cyan-300'
+                          : state === 'optimal'
+                            ? 'text-[#D4AF37]'
+                            : state === 'blister'
+                              ? 'text-red-400'
+                              : state === 'hot'
+                                ? 'text-amber-300'
+                                : state === 'cold'
+                                  ? 'text-sky-300'
+                                  : 'text-emerald-300'
+                      }`}
+                    >
+                      <span>{telemetry.tireConditionWarning === 'aquaplaning' ? 'AQUAPLANING RISK' : label}</span>
+                      <span className="text-[8.5px] text-slate-500">OPT {optTemp}°</span>
+                    </div>
+                  </div>
+                );
+              })()}
             </div>
           </div>
         </div>
@@ -1996,28 +2039,28 @@ export default function RaceHUD({
         telemetry.podiumCeremonyMode === 'none' &&
         telemetry.racePhase !== 'dnf' &&
         !replayActive && (
-        <div className="pointer-events-none absolute bottom-4 right-4 z-10 bg-[#0B0D11]/90 border border-white/12 rounded-xl px-5 py-3.5 w-80 space-y-2.5">
+        <div className="pointer-events-none absolute bottom-4 right-4 z-10 bg-[#090B10]/94 border border-[#D4AF37]/30 border-t-2 border-t-[#E10600]/90 rounded-xl px-5 py-3.5 w-80 space-y-2.5 shadow-[0_14px_36px_rgba(0,0,0,0.65)]">
           {/* 15-LED Shift Light Bar */}
           <div className="flex items-center gap-1">
             {Array.from({ length: 15 }).map((_, idx) => {
               const lit = idx < litLeds;
               const bg = !lit
-                ? 'bg-slate-800'
+                ? 'bg-slate-800/80'
                 : idx < 5
-                  ? 'bg-emerald-400'
+                  ? 'bg-[#D4AF37]'
                   : idx < 10
                     ? 'bg-[#E10600]'
-                    : 'bg-cyan-400';
+                    : 'bg-cyan-300 shadow-[0_0_8px_rgba(103,232,249,0.75)]';
               return <div key={idx} className={`flex-1 h-2 rounded-xs ${bg}`} />;
             })}
           </div>
 
           <div className="flex items-baseline justify-between">
             <div className="flex items-baseline gap-2">
-              <span className="font-display text-5xl font-bold text-white leading-none tabular-nums">
+              <span className="font-display text-5xl font-bold text-[#D4AF37] leading-none tabular-nums drop-shadow-[0_0_12px_rgba(212,175,55,0.28)]">
                 {gearLabel}
               </span>
-              <span className="text-[11px] font-mono text-slate-400">
+              <span className="text-[11px] font-mono text-slate-400 tracking-wider">
                 {assists.autoGearbox ? 'AUTO' : 'MAN'}
               </span>
             </div>
@@ -2026,7 +2069,7 @@ export default function RaceHUD({
               <div className="font-mono text-4xl font-bold text-white leading-none tabular-nums">
                 {telemetry.speedKmh}
               </div>
-              <div className="text-[10px] font-mono text-slate-400 tracking-wider">
+              <div className="text-[10px] font-mono text-[#D4AF37]/85 tracking-[0.12em]">
                 KM/H · {telemetry.rpm.toLocaleString()} RPM
               </div>
             </div>
@@ -2035,12 +2078,16 @@ export default function RaceHUD({
           {/* ERS Battery + Throttle/Brake Bars */}
           <div className="space-y-1.5">
             <div className="flex items-center gap-2 text-[11px] font-mono tabular-nums">
-              <span className={telemetry.ersActive ? 'text-cyan-300 font-bold' : 'text-slate-400'}>
+              <span className={telemetry.ersActive ? 'text-[#D4AF37] font-bold' : 'text-slate-400'}>
                 ERS
               </span>
-              <div className="flex-1 h-2 bg-slate-800 rounded overflow-hidden">
+              <div className="flex-1 h-2 bg-white/10 rounded overflow-hidden">
                 <div
-                  className="h-full bg-cyan-400 transition-all"
+                  className={
+                    telemetry.ersActive
+                      ? 'h-full bg-gradient-to-r from-[#D4AF37] to-[#fff0b0] transition-all'
+                      : 'h-full bg-cyan-400 transition-all'
+                  }
                   style={{ width: `${telemetry.ersBattery}%` }}
                 />
               </div>

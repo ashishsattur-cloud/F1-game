@@ -14,6 +14,8 @@ export interface TrackSample {
   inDrs: boolean;
   hasLeftCurb: boolean;
   hasRightCurb: boolean;
+  gravelLeft: boolean;
+  gravelRight: boolean;
   inPitZone: boolean;
   pitOffset: number;
   halfWidth: number;
@@ -377,6 +379,8 @@ export function buildTrackSpline(circuit: CircuitDefinition): TrackSplineData {
       inDrs,
       hasLeftCurb,
       hasRightCurb,
+      gravelLeft: false,
+      gravelRight: false,
       inPitZone,
       pitOffset,
       halfWidth: localHalfWidth,
@@ -407,6 +411,21 @@ export function buildTrackSpline(circuit: CircuitDefinition): TrackSplineData {
           if (!(sp.inPitZone && sp.pitOffset < -0.4)) sp.hasLeftCurb = true;
         } else {
           if (!(sp.inPitZone && sp.pitOffset > 0.4)) sp.hasRightCurb = true;
+        }
+      }
+    }
+    // Outside gravel traps on medium/heavy braking corners (skip pit-lane side so bays stay clear)
+    if (c.peakCurvature >= 0.048 || c.isHeavyBraking) {
+      const apexSpan = (c.apexIdx - c.entryIdx + sampleCount) % sampleCount;
+      const startK = Math.max(1, Math.floor(apexSpan * 0.35));
+      const endK = span + (c.isHeavyBraking ? 14 : 9);
+      const outsideIsLeft = c.turnDir > 0;
+      for (let k = startK; k <= endK; k++) {
+        const sp = samples[(c.entryIdx + k + sampleCount) % sampleCount];
+        if (outsideIsLeft) {
+          if (!(sp.inPitZone && sp.pitOffset < -0.3)) sp.gravelLeft = true;
+        } else {
+          if (!(sp.inPitZone && sp.pitOffset > 0.3)) sp.gravelRight = true;
         }
       }
     }

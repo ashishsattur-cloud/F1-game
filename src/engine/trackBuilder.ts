@@ -210,8 +210,8 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
     new THREE.MeshStandardMaterial({
       map: asphaltTex,
       color: 0xffffff,
-      roughness: 0.84,
-      metalness: 0.08,
+      roughness: 0.72,
+      metalness: 0.14,
       side: THREE.DoubleSide,
     })
   );
@@ -274,6 +274,76 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
   );
   rightShoulder.receiveShadow = true;
   group.add(leftShoulder, rightShoulder);
+
+  // 3b. Procedural Raked Corner Gravel Traps (outside of medium/heavy braking turns)
+  const gravelTex = textures.gravel.clone();
+  gravelTex.needsUpdate = true;
+  const gravelMat = trackMat(
+    new THREE.MeshStandardMaterial({
+      map: gravelTex,
+      color: 0xe6d3b1,
+      roughness: 0.96,
+      metalness: 0.02,
+      side: THREE.DoubleSide,
+      polygonOffset: true,
+      polygonOffsetFactor: -1,
+      polygonOffsetUnits: -1,
+    })
+  );
+  const gravelLipMat = trackMat(
+    new THREE.MeshStandardMaterial({
+      color: 0x161920,
+      roughness: 0.85,
+      metalness: 0.15,
+      side: THREE.DoubleSide,
+      polygonOffset: true,
+      polygonOffsetFactor: -1,
+      polygonOffsetUnits: -1,
+    })
+  );
+  const leftGravelTrap = new THREE.Mesh(
+    buildRibbon(
+      (s) => -(s.wallDist - 0.15),
+      (s) => -(s.halfWidth + 1.55),
+      0.014,
+      0.16,
+      (s) => s.gravelLeft
+    ),
+    gravelMat
+  );
+  leftGravelTrap.receiveShadow = true;
+  const rightGravelTrap = new THREE.Mesh(
+    buildRibbon(
+      (s) => s.halfWidth + 1.55,
+      (s) => s.wallDist - 0.15,
+      0.014,
+      0.16,
+      (s) => s.gravelRight
+    ),
+    gravelMat
+  );
+  rightGravelTrap.receiveShadow = true;
+  const leftGravelLip = new THREE.Mesh(
+    buildRibbon(
+      (s) => -(s.halfWidth + 1.62),
+      (s) => -(s.halfWidth + 1.44),
+      0.026,
+      0.12,
+      (s) => s.gravelLeft
+    ),
+    gravelLipMat
+  );
+  const rightGravelLip = new THREE.Mesh(
+    buildRibbon(
+      (s) => s.halfWidth + 1.44,
+      (s) => s.halfWidth + 1.62,
+      0.026,
+      0.12,
+      (s) => s.gravelRight
+    ),
+    gravelLipMat
+  );
+  group.add(leftGravelTrap, rightGravelTrap, leftGravelLip, rightGravelLip);
 
   // 4. FIA Country-Themed / Signature Apex & Exit Curbs
   const sig = circuit.signatureFeatures;
@@ -1395,21 +1465,55 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
   gantryGroup.rotation.y = Math.atan2(-s0.tangent.x, -s0.tangent.z);
 
   const gantrySteelMat = trackMat(
-    new THREE.MeshStandardMaterial({ color: 0x1e293b, metalness: 0.85, roughness: 0.3 })
+    new THREE.MeshStandardMaterial({ color: 0x0b0e14, metalness: 0.88, roughness: 0.24 })
+  );
+  const gantryGoldMat = trackMat(
+    new THREE.MeshStandardMaterial({
+      color: 0xd4af37,
+      metalness: 0.92,
+      roughness: 0.2,
+      emissive: new THREE.Color(0x523e08),
+      emissiveIntensity: 0.35,
+    })
+  );
+  const gantryCrimsonMat = trackMat(
+    new THREE.MeshStandardMaterial({
+      color: 0xe10600,
+      metalness: 0.4,
+      roughness: 0.28,
+      emissive: new THREE.Color(0x6e0300),
+      emissiveIntensity: 0.45,
+    })
   );
   [-halfWidth - 1.5, halfWidth + 1.5].forEach((px) => {
     const pillar = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.7, 7.2, 0.7)), gantrySteelMat);
     pillar.position.set(px, 3.6, 0);
     pillar.castShadow = true;
     gantryGroup.add(pillar);
+
+    const goldStripe = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.76, 0.16, 0.76)), gantryGoldMat);
+    goldStripe.position.set(px, 5.65, 0);
+    gantryGroup.add(goldStripe);
   });
 
   const bannerBoard = new THREE.Mesh(
     trackGeo(new THREE.BoxGeometry(circuit.trackWidth + 3.8, 1.5, 0.45)),
-    trackMat(new THREE.MeshStandardMaterial({ map: textures.pitGantry, roughness: 0.4 }))
+    trackMat(new THREE.MeshStandardMaterial({ map: textures.pitGantry, roughness: 0.32, metalness: 0.3 }))
   );
   bannerBoard.position.set(0, 6.4, 0);
   gantryGroup.add(bannerBoard);
+
+  const bannerGoldTrim = new THREE.Mesh(
+    trackGeo(new THREE.BoxGeometry(circuit.trackWidth + 3.9, 0.09, 0.52)),
+    gantryGoldMat
+  );
+  bannerGoldTrim.position.set(0, 7.18, 0);
+  const bannerCrimsonTrim = new THREE.Mesh(
+    trackGeo(new THREE.BoxGeometry(circuit.trackWidth + 3.9, 0.09, 0.52)),
+    gantryCrimsonMat
+  );
+  bannerCrimsonTrim.position.set(0, 5.62, 0);
+  gantryGroup.add(bannerGoldTrim, bannerCrimsonTrim);
 
   const startLights: THREE.Mesh[] = [];
   const lightGeo = trackGeo(new THREE.SphereGeometry(0.26, 12, 12));

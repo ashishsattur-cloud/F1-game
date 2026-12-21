@@ -34,6 +34,7 @@ export interface F1CarRig {
   applyDamageVisuals: (damage: DamageState, timeSec: number) => void;
   setDrsOpen: (open: boolean, dt: number) => void;
   setBrakeGlow: (heat01: number) => void;
+  setExhaustFlame: (intensity01: number) => void;
   setPitServiceState: (activeStop: boolean, progress01: number, dt: number) => void;
   setSteerAndSpin: (
     steerAngle: number,
@@ -1209,6 +1210,40 @@ export function buildF1CarModel(
   });
   wastegateGeo.dispose();
 
+  // Upshift additive exhaust flame pop (outer amber-orange cone + inner blue-white core)
+  const exhaustFlameGroup = new THREE.Group();
+  exhaustFlameGroup.position.set(0, 0.34, 2.15);
+  exhaustFlameGroup.visible = false;
+  const flameOuterMat = trackMat(
+    new THREE.MeshBasicMaterial({
+      color: 0xff7a1a,
+      transparent: true,
+      opacity: 0,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+    })
+  );
+  const flameInnerMat = trackMat(
+    new THREE.MeshBasicMaterial({
+      color: 0x7fd8ff,
+      transparent: true,
+      opacity: 0,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+    })
+  );
+  const outerConeGeo = trackGeo(new THREE.ConeGeometry(0.09, 0.62, 12, 1, true));
+  outerConeGeo.rotateX(Math.PI / 2);
+  outerConeGeo.translate(0, 0, 0.31);
+  const innerConeGeo = trackGeo(new THREE.ConeGeometry(0.048, 0.36, 10, 1, true));
+  innerConeGeo.rotateX(Math.PI / 2);
+  innerConeGeo.translate(0, 0, 0.18);
+  exhaustFlameGroup.add(new THREE.Mesh(outerConeGeo, flameOuterMat));
+  exhaustFlameGroup.add(new THREE.Mesh(innerConeGeo, flameInnerMat));
+  chassisBodyAnchor.add(exhaustFlameGroup);
+
   const rainLight = new THREE.Mesh(
     trackGeo(new THREE.CapsuleGeometry(0.032, 0.068, 6, 12)),
     rainLightMat
@@ -1366,6 +1401,9 @@ export function buildF1CarModel(
   const suspArmsMesh = new THREE.Mesh(mergeNormalized(suspArmGeos), carbonMat);
   root.add(suspArmsMesh);
 
+  // Subtle +10% visual car presence boost while keeping tire bottoms flush at y = 0
+  root.scale.setScalar(1.1);
+
   let currentDrsAngle = closedDrsAngle;
   let currentJackLift = 0;
   let flToeOffset = 0;
@@ -1503,15 +1541,27 @@ export function buildF1CarModel(
       const h = THREE.MathUtils.clamp(heat01, 0, 1);
       brakeRotorMat.color.setRGB(
         0.14 + h * 0.86,
-        0.16 + Math.max(0, h - 0.15) * 0.32,
-        0.19 - h * 0.15
+        0.16 + Math.max(0, h - 0.12) * 0.42,
+        0.19 - h * 0.16
       );
       brakeRotorMat.emissive.setRGB(
         h,
-        Math.max(0, (h - 0.3) * 0.68),
-        Math.max(0, (h - 0.78) * 0.32)
+        Math.max(0, (h - 0.22) * 0.76),
+        Math.max(0, (h - 0.72) * 0.38)
       );
-      brakeRotorMat.emissiveIntensity = h > 0.07 ? h * h * 3.4 : 0;
+      brakeRotorMat.emissiveIntensity = h > 0.05 ? h * h * 4.4 : 0;
+    },
+    setExhaustFlame: (intensity01: number) => {
+      const f = THREE.MathUtils.clamp(intensity01, 0, 1);
+      if (f <= 0.02) {
+        exhaustFlameGroup.visible = false;
+        return;
+      }
+      exhaustFlameGroup.visible = true;
+      const flicker = 0.88 + Math.sin(performance.now() * 0.095) * 0.16;
+      exhaustFlameGroup.scale.set(0.8 + f * 0.45, 0.8 + f * 0.45, (0.45 + f * 1.15) * flicker);
+      flameOuterMat.opacity = f * 0.82;
+      flameInnerMat.opacity = f * 0.95;
     },
     setPitServiceState: (activeStop: boolean, progress01: number, dt: number) => {
       let targetLift = 0;

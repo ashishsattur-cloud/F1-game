@@ -430,7 +430,10 @@ export interface TelemetrySnapshot {
   }>;
   penaltiesSec: number;
   offTrackWarning: boolean;
+  inGravelWarning?: boolean;
   tireConditionWarning?: 'aquaplaning' | 'overheating' | 'cold' | null;
+  tireThermalState?: 'cold' | 'warming' | 'optimal' | 'hot' | 'blister';
+  tireGripBonusPct?: number;
   activeRadio: RadioTransmission | null;
   playerTeamShortName: string;
   playerTeamColor: string;

@@ -4,6 +4,7 @@ import { TIRE_COMPOUND_SPECS } from '../data/teamsAndCircuits';
 
 export interface TextureBundle {
   asphalt: THREE.CanvasTexture;
+  gravel: THREE.CanvasTexture;
   curb: THREE.CanvasTexture;
   carbon: THREE.CanvasTexture;
   startFinish: THREE.CanvasTexture;
@@ -80,6 +81,35 @@ export function createProceduralTextures(maxAnisotropy: number): TextureBundle {
   asphCtx.fillRect(486, 0, 12, 512);
 
   const asphalt = finishTexture(asphC, aniso, 1, 1);
+
+  // 1b. Raked Golden-Tan F1 Gravel Trap with pebble aggregate & grooming ridges
+  const [gravC, gravCtx] = makeCanvas(256, 256);
+  gravCtx.fillStyle = '#c4a97d';
+  gravCtx.fillRect(0, 0, 256, 256);
+  // Subtle parallel FIA rake grooves running along the trap
+  for (let x = 0; x < 256; x += 16) {
+    gravCtx.fillStyle = 'rgba(130, 102, 62, 0.28)';
+    gravCtx.fillRect(x, 0, 6, 256);
+    gravCtx.fillStyle = 'rgba(232, 214, 178, 0.22)';
+    gravCtx.fillRect(x + 6, 0, 5, 256);
+  }
+  // Multi-tone pebble grain
+  for (let i = 0; i < 6500; i++) {
+    const px = Math.random() * 256;
+    const py = Math.random() * 256;
+    const pr = 1 + Math.random() * 2.1;
+    const tone = Math.random();
+    gravCtx.fillStyle =
+      tone < 0.3
+        ? `rgba(110, 88, 56, ${(0.55 + Math.random() * 0.35).toFixed(2)})`
+        : tone < 0.7
+          ? `rgba(218, 198, 160, ${(0.55 + Math.random() * 0.35).toFixed(2)})`
+          : `rgba(168, 142, 100, ${(0.5 + Math.random() * 0.4).toFixed(2)})`;
+    gravCtx.beginPath();
+    gravCtx.arc(px, py, pr, 0, Math.PI * 2);
+    gravCtx.fill();
+  }
+  const gravel = finishTexture(gravC, aniso, 1, 1);
 
   // 2. Red & White FIA Curbs
   const [curbC, curbCtx] = makeCanvas(128, 256);
@@ -306,6 +336,7 @@ export function createProceduralTextures(maxAnisotropy: number): TextureBundle {
 
   return {
     asphalt,
+    gravel,
     curb,
     carbon,
     startFinish,
@@ -321,6 +352,7 @@ export function createProceduralTextures(maxAnisotropy: number): TextureBundle {
     tireSidewalls,
     dispose: () => {
       asphalt.dispose();
+      gravel.dispose();
       curb.dispose();
       carbon.dispose();
       startFinish.dispose();
