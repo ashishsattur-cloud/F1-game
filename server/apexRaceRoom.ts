@@ -1891,7 +1891,7 @@ export class ApexRaceRoom extends Room<{
     const compGrip = THREE.MathUtils.lerp(spec.dryGrip, spec.wetGrip, this.trackWetness);
     const wearGrip = car.tires.wear < 72 ? 1 - (car.tires.wear / 100) * 0.14 : 0.74;
     const brakeDecelCap =
-      21.8 *
+      26.8 *
       compGrip *
       wearGrip *
       (1 - this.trackWetness * 0.18) *
@@ -1903,7 +1903,7 @@ export class ApexRaceRoom extends Room<{
       sampleDist,
       curSample.bankAngle
     );
-    for (let k = 1; k <= 36; k++) {
+    for (let k = 1; k <= 44; k++) {
       const sAhead = samples[(curIdx + k) % total];
       const vLimitK = this.computeAiCornerLimitMs(
         agent,

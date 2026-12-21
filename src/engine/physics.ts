@@ -572,7 +572,7 @@ export function stepVehiclePhysics(
   // Calculate RPM from wheel speed & active gear ratio (custom Team Admin ratios if supplied)
   const activeRatios = setupPhysics?.gearRatios ?? GEAR_RATIOS;
   const gearRatio = car.gear === -1 ? -3.1 : car.gear === 0 ? 0 : activeRatios[car.gear - 1];
-  const wheelRpmFactor = 132; // calibrates 8th gear @ 12200 RPM ~ 345 km/h
+  const wheelRpmFactor = 148; // calibrates 7th @ ~265 km/h & 8th @ ~310 km/h near powerband
   const drivenRpm =
     car.gear === 0
       ? IDLE_RPM + inputs.throttle * 6800
@@ -647,10 +647,10 @@ export function stepVehiclePhysics(
 
   // Powertrain Propulsion Force (mass-weighted + diff on-throttle lock & TC-off sharp oversteer)
   const powerRating = team.basePower * upgrades.power * puHealthFactor * (setupPhysics?.powerPeakMult ?? 1.0);
-  const ersMult = car.ersActive ? 1.15 : 1.0;
+  const ersMult = car.ersActive ? 1.12 : 1.0;
   const diffOnLock = setupPhysics?.diffOnLock ?? 0.72;
   const torqueBand =
-    0.72 + 0.34 * Math.sin(THREE.MathUtils.clamp((car.rpm - 3500) / 8800, 0, 1) * Math.PI * 0.85);
+    0.74 + 0.32 * Math.sin(THREE.MathUtils.clamp((car.rpm - 3500) / 9400, 0, 1) * Math.PI * 0.72);
   const revLimiterCut = car.rpm >= effectiveMaxRpm * 0.992 ? 0.25 : 1.0;
 
   let nextRearSlip = 0;
@@ -658,9 +658,9 @@ export function stepVehiclePhysics(
   if (car.gear === -1) {
     driveAccel = (-inputs.throttle * 14.5 * powerRating) / Math.pow(massRatio, 0.9);
   } else if (car.gear >= 1) {
-    // Low gears deliver high torque; higher gears deliver top-end pull; divided by mass inertia
+    // Low gears deliver strong launch pull; higher gears taper smoothly like real power curve so 6th-8th pull to 265-310 km/h
     const diffExitTraction = 0.97 + diffOnLock * 0.045;
-    const gearAccelScale = 19.5 * (gearRatio / 2.2) * torqueBand * revLimiterCut;
+    const gearAccelScale = 19.5 * Math.pow(gearRatio / 2.2, 0.5) * torqueBand * revLimiterCut;
     driveAccel =
       (inputs.throttle * gearAccelScale * powerRating * ersMult * (0.96 + 0.04 * rearAxleLoad) * diffExitTraction) /
       Math.pow(massRatio, 0.92);
@@ -743,7 +743,7 @@ export function stepVehiclePhysics(
       const biasDev = Math.abs(brakeBiasFront - 0.57);
       const biasEff = 1 - biasDev * 1.25;
       const thermalFade = car.brakeHeat > 0.88 ? 1 - (car.brakeHeat - 0.88) * 1.2 : 1.0;
-      const maxBrake = (36 * Math.min(1.85, totalGrip) * biasEff * thermalFade) / Math.pow(massRatio, 0.85);
+      const maxBrake = (44 * Math.min(1.85, totalGrip) * biasEff * thermalFade) / Math.pow(massRatio, 0.85);
       const slickWaterBrakeMult = isSlickTire ? 1 - standingWater * 0.34 : 1.0;
 
       if (!assists.abs && forwardSpeed > 13 && inputs.brake > 0.55) {
@@ -766,12 +766,12 @@ export function stepVehiclePhysics(
   events.frontLockup = car.frontLockupFactor > 0.14;
 
   // Aerodynamic Drag + Slipstream Tow + Rolling Resistance + Aquaplaning Water Drag
-  const drsDragMult = car.drsActive ? 0.74 : 1.0;
+  const drsDragMult = car.drsActive ? 0.79 : 1.0;
   const slipstreamDragMult = 1 - THREE.MathUtils.clamp(inputs.slipstream ?? 0, 0, 1) * 0.19;
   const wingDamageDrag = 1 + (1 - floorAeroFactor) * 0.32 + (1 - frontAeroFactor) * 0.14;
   const setupDragMult = setupPhysics?.dragMult ?? 1.0;
   const aeroDrag =
-    0.00295 *
+    0.00162 *
     speedMs *
     Math.abs(forwardSpeed) *
     drsDragMult *
@@ -796,9 +796,9 @@ export function stepVehiclePhysics(
   const nextForwardSpeed = forwardSpeed + netLongAccel * dt;
 
   // Steering & Weighted Lateral Slip Dynamics
-  // Speed-sensitive steering lock + tight <90 km/h hairpin lock allowance + heavier rack weight
-  const speedSteeringDamp = 1 / (1 + speedMs * 0.036);
-  const hairpinLockBoost = 1 + 0.34 * THREE.MathUtils.clamp(1 - speedKmh / 90, 0, 1);
+  // Speed-sensitive steering lock + tight <90 km/h hairpin lock allowance + calmer high-speed stability
+  const speedSteeringDamp = 1 / (1 + speedMs * 0.044);
+  const hairpinLockBoost = 1 + 0.36 * THREE.MathUtils.clamp(1 - speedKmh / 90, 0, 1);
   const maxSteerAngle = 0.44 * speedSteeringDamp * hairpinLockBoost;
   const damagePull =
     ((car.damage.frontWingLeft - car.damage.frontWingRight) * 0.00055 +
@@ -807,7 +807,7 @@ export function stepVehiclePhysics(
 
   const targetSteerAngle =
     -inputs.steer * maxSteerAngle * assists.steeringSensitivity + damagePull;
-  const steerSlewRate = THREE.MathUtils.lerp(8.4, 4.4, THREE.MathUtils.clamp(speedKmh / 310, 0, 1));
+  const steerSlewRate = THREE.MathUtils.lerp(8.4, 3.8, THREE.MathUtils.clamp(speedKmh / 310, 0, 1));
   car.steerAngle = THREE.MathUtils.damp(car.steerAngle, targetSteerAngle, steerSlewRate, dt);
 
   // Desired yaw rate from bicycle kinematics modulated by front axle load transfer, lockup wash-out & diff

@@ -1766,11 +1766,11 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
   const chevronGeo = trackGeo(new THREE.BoxGeometry(2.65, 1.18, 0.14));
   const stepMeters = totalLength / sampleCount;
 
-  // World distances corresponding to 150m / 100m / 50m visual braking rhythm
+  // World distances corresponding to 150m / 100m / 50m visual braking rhythm (calibrated for 265-310 km/h)
   const brakingMarkers: Array<{ distWorld: number; idx: 0 | 1 | 2 }> = [
-    { distWorld: 58, idx: 0 },
-    { distWorld: 38, idx: 1 },
-    { distWorld: 19, idx: 2 },
+    { distWorld: 72, idx: 0 },
+    { distWorld: 48, idx: 1 },
+    { distWorld: 24, idx: 2 },
   ];
 
   const brakeTransforms: [THREE.Matrix4[], THREE.Matrix4[], THREE.Matrix4[]] = [[], [], []];

@@ -3325,7 +3325,7 @@ export class RaceEngine {
       ? THREE.MathUtils.clamp((this.trackWetness - 0.22) / 0.78, 0, 1)
       : 0;
     const brakeDecelCap =
-      21.8 *
+      26.8 *
       aiTireMetrics.effectiveCompoundGrip *
       aiTireMetrics.wearPenalty *
       aiTireMetrics.tempPenalty *
@@ -3339,7 +3339,7 @@ export class RaceEngine {
       sampleDist,
       curSample.bankAngle
     );
-    for (let k = 1; k <= 36; k++) {
+    for (let k = 1; k <= 44; k++) {
       const sAhead = samples[(curIdx + k) % total];
       const vLimitK = this.computeAiCornerLimitMs(
         agent,
