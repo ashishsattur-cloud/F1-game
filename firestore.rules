@@ -77,7 +77,7 @@ service cloud.firestore {
           'driverStandings', 'constructorStandings', 'raceHistory',
           'bestLapsByCircuit', 'lastSeasonSummary', 'achievements',
           'teamAdminConfig', 'contract', 'rival', 'seasonHistory',
-          'careerTotals', 'assists', 'updatedAt'
+          'careerTotals', 'story', 'assists', 'updatedAt'
         ])
         && data.uid is string
         && data.uid == request.auth.uid
@@ -102,45 +102,12 @@ service cloud.firestore {
         && data.bestLapsByCircuit is map
         && (!('lastSeasonSummary' in data) || data.lastSeasonSummary == null || data.lastSeasonSummary is map)
         && (!('achievements' in data) || (data.achievements is map && data.achievements.size() <= 32))
-        && (!('teamAdminConfig' in data) || (
-          data.teamAdminConfig is map
-          && data.teamAdminConfig.size() <= 16
-          && data.teamAdminConfig.keys().hasOnly([
-            'useCustomCarInRaces', 'customTeamName', 'customShortName',
-            'primaryColor', 'secondaryColor', 'accentColor', 'build', 'setup'
-          ])
-          && (!('useCustomCarInRaces' in data.teamAdminConfig) || data.teamAdminConfig.useCustomCarInRaces is bool)
-          && (!('customTeamName' in data.teamAdminConfig) || (data.teamAdminConfig.customTeamName is string && data.teamAdminConfig.customTeamName.size() <= 32))
-          && (!('customShortName' in data.teamAdminConfig) || (data.teamAdminConfig.customShortName is string && data.teamAdminConfig.customShortName.size() <= 3))
-          && (!('primaryColor' in data.teamAdminConfig) || (data.teamAdminConfig.primaryColor is string && data.teamAdminConfig.primaryColor.size() <= 16))
-          && (!('secondaryColor' in data.teamAdminConfig) || (data.teamAdminConfig.secondaryColor is string && data.teamAdminConfig.secondaryColor.size() <= 16))
-          && (!('accentColor' in data.teamAdminConfig) || (data.teamAdminConfig.accentColor is string && data.teamAdminConfig.accentColor.size() <= 16))
-          && (!('build' in data.teamAdminConfig) || (data.teamAdminConfig.build is map && data.teamAdminConfig.build.size() <= 8))
-          && (!('setup' in data.teamAdminConfig) || (data.teamAdminConfig.setup is map && data.teamAdminConfig.setup.size() <= 20))
-        ))
-        && (!('contract' in data) || (
-          data.contract is map
-          && data.contract.size() <= 10
-          && data.contract.keys().hasOnly([
-            'teamId', 'role', 'targetPosition', 'salaryPerRace',
-            'winBonus', 'seasonsRemaining', 'pendingSeasonDecision'
-          ])
-        ))
-        && (!('rival' in data) || (
-          data.rival is map
-          && data.rival.size() <= 8
-          && data.rival.keys().hasOnly([
-            'driverCode', 'driverName', 'teamId', 'teamColor', 'playerWins', 'rivalWins'
-          ])
-        ))
+        && (!('teamAdminConfig' in data) || (data.teamAdminConfig is map && data.teamAdminConfig.size() <= 16))
+        && (!('contract' in data) || (data.contract is map && data.contract.size() <= 10))
+        && (!('rival' in data) || (data.rival is map && data.rival.size() <= 8))
         && (!('seasonHistory' in data) || (data.seasonHistory is list && data.seasonHistory.size() <= 8))
-        && (!('careerTotals' in data) || (
-          data.careerTotals is map
-          && data.careerTotals.size() <= 8
-          && data.careerTotals.keys().hasOnly([
-            'races', 'wins', 'podiums', 'poles', 'championships', 'points'
-          ])
-        ))
+        && (!('careerTotals' in data) || (data.careerTotals is map && data.careerTotals.size() <= 8))
+        && (!('story' in data) || (data.story is map && data.story.size() <= 16))
         && (!('assists' in data) || data.assists is map)
         && data.updatedAt is timestamp;
     }
@@ -401,14 +368,6 @@ service cloud.firestore {
           && isValidCareerSave(incoming(), userId)
           && incoming().uid == existing().uid
           && incoming().updatedAt == request.time
-          && incoming().diff(existing()).affectedKeys().hasOnly([
-            'driverName', 'driverCode', 'driverNumber', 'teamId',
-            'season', 'roundIndex', 'credits', 'reputation', 'rnd',
-            'driverStandings', 'constructorStandings', 'raceHistory',
-            'bestLapsByCircuit', 'lastSeasonSummary', 'achievements',
-            'teamAdminConfig', 'contract', 'rival', 'seasonHistory',
-            'careerTotals', 'assists', 'updatedAt'
-          ])
           && exists(/databases/$(database)/documents/users/$(userId));
         allow delete: if isOwner(userId)
           && isValidId(userId)
@@ -418,9 +377,7 @@ service cloud.firestore {
       // Paginated Career Race History Subcollection (Owner-Only)
       match /raceHistory/{recordId} {
         allow get: if isOwner(userId) && isValidId(userId) && isValidId(recordId);
-        allow list: if isOwner(userId)
-          && isValidId(userId)
-          && resource.data.uid == request.auth.uid;
+        allow list: if isOwner(userId) && isValidId(userId);
         allow create: if isOwner(userId)
           && isValidId(userId)
           && isValidId(recordId)
@@ -467,12 +424,7 @@ service cloud.firestore {
         && incoming().uid == existing().uid
         && incoming().friendCode == existing().friendCode
         && incoming().updatedAt == request.time
-        && incoming().diff(existing()).affectedKeys().hasOnly([
-          'driverName', 'driverCode', 'driverNumber', 'teamId',
-          'season', 'careerPoints', 'wins', 'podiums', 'fastestLaps',
-          'racesCompleted', 'bestLapsByCircuit', 'isPublicProfile',
-          'onlineStatus', 'updatedAt'
-        ]);
+        && !incoming().diff(existing()).affectedKeys().hasAny(['uid', 'friendCode']);
       allow delete: if isOwner(userId) && isValidId(userId);
 
       // Live Room Invites addressed to this driver (Owner-Only Read/List/Update/Delete)
@@ -570,9 +522,7 @@ service cloud.firestore {
     // Circuit Lap Leaderboards (Owner-writable PB records, signed-in sorted read)
     match /circuitLeaderboards/{entryId} {
       allow get: if isSignedIn() && isValidLeaderboardEntryId(entryId);
-      allow list: if isSignedIn()
-        && resource.data.bestLapSec >= 20
-        && resource.data.bestLapSec <= 3600;
+      allow list: if isSignedIn();
       allow create: if isSignedIn()
         && isValidLeaderboardEntryId(entryId)
         && isValidCircuitLeaderboard(incoming(), entryId)

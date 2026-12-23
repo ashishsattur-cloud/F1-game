@@ -449,10 +449,95 @@ export interface TelemetrySnapshot {
 }
 
 export interface RnDLevels {
-  aero: number; // 1..5
-  powertrain: number; // 1..5
-  chassis: number; // 1..5
-  tirePreservation: number; // 1..5
+  aero: number; // 1..8
+  powertrain: number; // 1..8
+  chassis: number; // 1..8
+  tirePreservation: number; // 1..8
+}
+
+export type CareerStoryCategory =
+  | 'headline'
+  | 'boss'
+  | 'engineer'
+  | 'rival'
+  | 'breakthrough';
+
+export interface StoryChoiceEffect {
+  morale?: number;
+  reputation?: number;
+  rivalHeat?: number;
+  fanHype?: number;
+  credits?: number;
+  engPoints?: number;
+}
+
+export interface CareerStoryChoice {
+  id: string;
+  label: string;
+  tone: 'humble' | 'composed' | 'bold';
+  effect: StoryChoiceEffect;
+  outcome: string;
+}
+
+export interface CareerStoryMessage {
+  id: string;
+  category: CareerStoryCategory;
+  sender: string;
+  role: string;
+  title: string;
+  body: string;
+  round: number;
+  season: number;
+  read: boolean;
+  choices?: CareerStoryChoice[];
+  chosenId?: string;
+}
+
+export interface CareerHeadlineCard {
+  title: string;
+  subtitle: string;
+  kicker: string;
+  round: number;
+  season: number;
+}
+
+export interface PendingBreakthroughCard {
+  dept: keyof RnDLevels;
+  level: 4 | 7;
+  specName: string;
+  bonusText: string;
+}
+
+export type PressPerkId =
+  | 'aero_focus'
+  | 'power_mode'
+  | 'chassis_feel'
+  | 'tire_care'
+  | 'sponsor_purse';
+
+export interface ActiveRacePerk {
+  id: PressPerkId;
+  label: string;
+  detail: string;
+  round: number;
+  season: number;
+}
+
+export interface CareerStoryState {
+  morale: number; // 0..100
+  fanHype: number; // 0..100
+  rivalHeat: number; // 0..100
+  winStreak: number;
+  podiumStreak: number;
+  targetStreak: number;
+  bestWinStreak: number;
+  engPoints: number;
+  latestHeadline: CareerHeadlineCard | null;
+  inbox: CareerStoryMessage[];
+  breakthroughs: string[];
+  pendingBreakthrough: PendingBreakthroughCard | null;
+  lastPressRoundKey?: string;
+  activeRacePerk?: ActiveRacePerk | null;
 }
 
 export interface DriverStandingEntry {
@@ -505,6 +590,7 @@ export interface SeasonChampionSummary {
   constructorChampionPoints: number;
   playerFinalRank: number;
   playerFinalPoints: number;
+  definingHeadline?: string;
 }
 
 export interface ActiveContract {
@@ -582,6 +668,7 @@ export interface CareerState {
   rival?: RivalState;
   seasonHistory?: SeasonChampionSummary[];
   careerTotals?: CareerTotals;
+  story?: CareerStoryState;
 }
 
 export interface RaceLaunchConfig {

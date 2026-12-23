@@ -56,6 +56,7 @@ import {
   sanitizeDriverNumber,
   sanitizeRival,
 } from './careerStore';
+import { MAX_RND_LEVEL, sanitizeStoryState } from '../engine/careerStory';
 
 export function generateFriendCode(uid: string): string {
   const alnum = uid.replace(/[^a-zA-Z0-9]/g, '').toUpperCase();
@@ -198,10 +199,10 @@ function hydrateCareerDoc(
     credits: Math.max(0, Number(parsed.credits ?? 4200)),
     reputation,
     rnd: {
-      aero: Math.max(1, Math.min(5, Math.round(parsed.rnd?.aero ?? 1))),
-      powertrain: Math.max(1, Math.min(5, Math.round(parsed.rnd?.powertrain ?? 1))),
-      chassis: Math.max(1, Math.min(5, Math.round(parsed.rnd?.chassis ?? 1))),
-      tirePreservation: Math.max(1, Math.min(5, Math.round(parsed.rnd?.tirePreservation ?? 1))),
+      aero: Math.max(1, Math.min(MAX_RND_LEVEL, Math.round(parsed.rnd?.aero ?? 1))),
+      powertrain: Math.max(1, Math.min(MAX_RND_LEVEL, Math.round(parsed.rnd?.powertrain ?? 1))),
+      chassis: Math.max(1, Math.min(MAX_RND_LEVEL, Math.round(parsed.rnd?.chassis ?? 1))),
+      tirePreservation: Math.max(1, Math.min(MAX_RND_LEVEL, Math.round(parsed.rnd?.tirePreservation ?? 1))),
     },
     driverStandings: fallbackStandings,
     constructorStandings,
@@ -214,6 +215,13 @@ function hydrateCareerDoc(
     rival: sanitizeRival(parsed.rival, teamId, fallbackStandings),
     seasonHistory: Array.isArray(parsed.seasonHistory) ? parsed.seasonHistory.slice(0, 6) : [],
     careerTotals: sanitizeCareerTotals(parsed.careerTotals, parsed),
+    story: sanitizeStoryState(
+      parsed.story,
+      cleanName,
+      teamId,
+      sanitizeRival(parsed.rival, teamId, fallbackStandings).driverName,
+      Math.max(1, Math.round(parsed.season ?? 1))
+    ),
   };
 }
 
@@ -251,10 +259,10 @@ function buildCareerSaveDocPayload(
     credits: Math.max(0, Math.min(100000000, Number(career.credits) || 0)),
     reputation: Math.max(0, Math.min(100, Number(career.reputation) || 0)),
     rnd: {
-      aero: Math.max(1, Math.min(5, Math.round(career.rnd?.aero ?? 1))),
-      powertrain: Math.max(1, Math.min(5, Math.round(career.rnd?.powertrain ?? 1))),
-      chassis: Math.max(1, Math.min(5, Math.round(career.rnd?.chassis ?? 1))),
-      tirePreservation: Math.max(1, Math.min(5, Math.round(career.rnd?.tirePreservation ?? 1))),
+      aero: Math.max(1, Math.min(MAX_RND_LEVEL, Math.round(career.rnd?.aero ?? 1))),
+      powertrain: Math.max(1, Math.min(MAX_RND_LEVEL, Math.round(career.rnd?.powertrain ?? 1))),
+      chassis: Math.max(1, Math.min(MAX_RND_LEVEL, Math.round(career.rnd?.chassis ?? 1))),
+      tirePreservation: Math.max(1, Math.min(MAX_RND_LEVEL, Math.round(career.rnd?.tirePreservation ?? 1))),
     },
     driverStandings: (career.driverStandings ?? []).slice(0, 10),
     constructorStandings: (career.constructorStandings ?? []).slice(0, 5),
@@ -276,6 +284,13 @@ function buildCareerSaveDocPayload(
     ),
     seasonHistory: (career.seasonHistory ?? []).slice(0, 6),
     careerTotals: sanitizeCareerTotals(career.careerTotals, career),
+    story: sanitizeStoryState(
+      career.story,
+      cleanName,
+      clampString(career.teamId, 40, 'emerald_aston'),
+      career.rival?.driverName,
+      Math.max(1, Math.min(999, Math.round(career.season || 1)))
+    ),
     assists: sanitizeAssists(assists),
     updatedAt: serverTimestamp(),
   };
@@ -562,46 +577,162 @@ export async function syncCareerToCloud(
     return;
   }
 
-  try {
-    const batch = writeBatch(db);
+  if (careerChanged) {
+    try {
+      await setDoc(careerRef, careerPayload);
+      lastCareerDigestMap.set(uid, nextCareerDigest);
+    } catch (err) {
+      try {
+        const p = careerPayload as Record<string, unknown>;
+        const s = careerPayload.story;
+        const tac = careerPayload.teamAdminConfig;
+        const failedChecks: string[] = [];
+        const check = (name: string, ok: boolean) => {
+          if (!ok) failedChecks.push(name);
+        };
+        const topAllowed = new Set([
+          'uid', 'driverName', 'driverCode', 'driverNumber', 'teamId',
+          'season', 'roundIndex', 'credits', 'reputation', 'rnd',
+          'driverStandings', 'constructorStandings', 'raceHistory',
+          'bestLapsByCircuit', 'lastSeasonSummary', 'achievements',
+          'teamAdminConfig', 'contract', 'rival', 'seasonHistory',
+          'careerTotals', 'story', 'assists', 'updatedAt',
+        ]);
+        const extraTop = Object.keys(p).filter((k) => !topAllowed.has(k));
+        check(`extraTop:${extraTop.join(',')}`, extraTop.length === 0);
+        check('driverName', typeof p.driverName === 'string' && p.driverName.length >= 1 && p.driverName.length <= 32);
+        check('driverCode', typeof p.driverCode === 'string' && /^[A-Z0-9]{1,3}$/.test(p.driverCode));
+        check('driverNumber', Number.isInteger(p.driverNumber) && (p.driverNumber as number) >= 1 && (p.driverNumber as number) <= 99);
+        check('teamId', typeof p.teamId === 'string' && p.teamId.length >= 1 && p.teamId.length <= 40);
+        check('season', Number.isInteger(p.season) && (p.season as number) >= 1 && (p.season as number) <= 999);
+        check('roundIndex', Number.isInteger(p.roundIndex) && (p.roundIndex as number) >= 0 && (p.roundIndex as number) <= 20);
+        check('credits', typeof p.credits === 'number' && Number.isFinite(p.credits) && p.credits >= 0 && p.credits <= 100000000);
+        check('reputation', typeof p.reputation === 'number' && Number.isFinite(p.reputation) && p.reputation >= 0 && p.reputation <= 100);
+        const rndAllowed = new Set(['aero', 'powertrain', 'chassis', 'tirePreservation']);
+        check('rnd', Object.keys(careerPayload.rnd).every((k) => rndAllowed.has(k)));
+        check('driverStandings', careerPayload.driverStandings.length <= 10 && (careerPayload.driverStandings.length === 0 || typeof careerPayload.driverStandings[0] === 'object'));
+        check('constructorStandings', careerPayload.constructorStandings.length <= 5 && (careerPayload.constructorStandings.length === 0 || typeof careerPayload.constructorStandings[0] === 'object'));
+        check('raceHistory', careerPayload.raceHistory.length <= 12 && (careerPayload.raceHistory.length === 0 || typeof careerPayload.raceHistory[0] === 'object'));
+        check('achievementsSize', Object.keys(careerPayload.achievements).length <= 32);
+        const tacAllowed = new Set(['useCustomCarInRaces', 'customTeamName', 'customShortName', 'primaryColor', 'secondaryColor', 'accentColor', 'build', 'setup']);
+        check('teamAdminConfigKeys', Object.keys(tac).every((k) => tacAllowed.has(k)) && Object.keys(tac).length <= 16);
+        check('tacShort', typeof tac.customShortName === 'string' && tac.customShortName.length <= 3);
+        check('tacName', typeof tac.customTeamName === 'string' && tac.customTeamName.length <= 32);
+        check('tacColors', tac.primaryColor.length <= 16 && tac.secondaryColor.length <= 16 && tac.accentColor.length <= 16);
+        check('tacBuild', Object.keys(tac.build).length <= 8);
+        check('tacSetup', Object.keys(tac.setup).length <= 20);
+        const contractAllowed = new Set(['teamId', 'role', 'targetPosition', 'salaryPerRace', 'winBonus', 'seasonsRemaining', 'pendingSeasonDecision']);
+        check('contract', Object.keys(careerPayload.contract).length <= 10 && Object.keys(careerPayload.contract).every((k) => contractAllowed.has(k)));
+        const rivalAllowed = new Set(['driverCode', 'driverName', 'teamId', 'teamColor', 'playerWins', 'rivalWins']);
+        check('rival', Object.keys(careerPayload.rival).length <= 8 && Object.keys(careerPayload.rival).every((k) => rivalAllowed.has(k)));
+        check('seasonHistory', careerPayload.seasonHistory.length <= 8);
+        const totalsAllowed = new Set(['races', 'wins', 'podiums', 'poles', 'championships', 'points']);
+        check('careerTotals', Object.keys(careerPayload.careerTotals).length <= 8 && Object.keys(careerPayload.careerTotals).every((k) => totalsAllowed.has(k)));
+        const storyAllowed = new Set(['morale', 'fanHype', 'rivalHeat', 'winStreak', 'podiumStreak', 'targetStreak', 'bestWinStreak', 'engPoints', 'latestHeadline', 'inbox', 'breakthroughs', 'pendingBreakthrough', 'lastPressRoundKey', 'activeRacePerk']);
+        check('storySize', Object.keys(s).length <= 14);
+        check('storyExtra', Object.keys(s).every((k) => storyAllowed.has(k)));
+        check('storyMorale', typeof s.morale === 'number' && Number.isFinite(s.morale) && s.morale >= 0 && s.morale <= 100);
+        check('storyFanHype', typeof s.fanHype === 'number' && Number.isFinite(s.fanHype) && s.fanHype >= 0 && s.fanHype <= 100);
+        check('storyRivalHeat', typeof s.rivalHeat === 'number' && Number.isFinite(s.rivalHeat) && s.rivalHeat >= 0 && s.rivalHeat <= 100);
+        check('storyEngPoints', typeof s.engPoints === 'number' && Number.isFinite(s.engPoints) && s.engPoints >= 0 && s.engPoints <= 9999);
+        check('storyInbox', Array.isArray(s.inbox) && s.inbox.length <= 8);
+        check('storyBreakthroughs', Array.isArray(s.breakthroughs) && s.breakthroughs.length <= 16);
+        check('storyPressKey', s.lastPressRoundKey === undefined || (typeof s.lastPressRoundKey === 'string' && s.lastPressRoundKey.length <= 16));
+        check('storyPerk', s.activeRacePerk === undefined || s.activeRacePerk === null || (typeof s.activeRacePerk === 'object' && Object.keys(s.activeRacePerk).length <= 6));
+        check('uidRegex', /^[a-zA-Z0-9_\-]+$/.test(uid));
 
-    if (careerChanged) {
-      batch.set(careerRef, careerPayload);
+        // Also check if Firestore rejects ONLY the `story` field or ANY update via a lightweight check
+        const userExists = await getDoc(doc(db, 'users', uid))
+          .then((snap) => snap.exists())
+          .catch(() => 'unknown');
+        const existingSnap = await getDoc(careerRef)
+          .then((snap) => ({
+            exists: snap.exists(),
+            uidMatches: snap.exists() ? snap.data()?.uid === uid : null,
+            uidType: snap.exists() ? typeof snap.data()?.uid : null,
+            updatedAtType: snap.exists() ? typeof snap.data()?.updatedAt : null,
+          }))
+          .catch(() => null);
+        console.warn('Career save diagnostic (no PII):', {
+          code: (err as { code?: string })?.code ?? 'unknown',
+          failedChecks,
+          userDocExists: userExists,
+          existingDoc: existingSnap,
+          hasStoryUndefined: Object.values(s).some((v) => v === undefined),
+          hasTopUndefined: Object.values(p).some((v) => v === undefined),
+          rndValues: careerPayload.rnd,
+          driverCode: careerPayload.driverCode,
+          teamId: careerPayload.teamId,
+        });
+      } catch {
+        // Ignore diagnostic failure
+      }
+      handleFirestoreError(err, OperationType.UPDATE, `users/${uid}/saveData/career`);
     }
-    if (profileChanged) {
-      batch.set(profileRef, profilePayload);
+  }
+
+  if (profileChanged) {
+    try {
+      await setDoc(profileRef, profilePayload);
+      lastPublicDigestMap.set(uid, nextDigest);
+      lastPresenceMap.set(uid, { status: onlineStatus, atMs: Date.now() });
+    } catch (err) {
+      console.warn(`Driver profile sync skipped (driverProfiles/${uid}):`, err);
     }
-    if (options?.newRaceRecord) {
-      const rec = options.newRaceRecord;
-      const recordedAtMs = Date.now();
-      const recordId = `s${rec.season}_r${String(rec.round).padStart(2, '0')}_${recordedAtMs.toString(36)}`;
-      batch.set(doc(db, 'users', uid, 'raceHistory', recordId), {
+  }
+
+  if (options?.newRaceRecord) {
+    const rec = options.newRaceRecord;
+    const recordedAtMs = Date.now();
+    const recordId = `s${rec.season}_r${String(rec.round).padStart(2, '0')}_${recordedAtMs.toString(36)}`;
+    const validWeather =
+      rec.weather === 'clear' ||
+      rec.weather === 'overcast' ||
+      rec.weather === 'light_rain' ||
+      rec.weather === 'heavy_rain'
+        ? rec.weather
+        : 'clear';
+    const validFastest =
+      typeof rec.fastestLapSec === 'number' &&
+      Number.isFinite(rec.fastestLapSec) &&
+      rec.fastestLapSec >= 10 &&
+      rec.fastestLapSec <= 3600
+        ? Number(rec.fastestLapSec.toFixed(3))
+        : null;
+    try {
+      await setDoc(doc(db, 'users', uid, 'raceHistory', recordId), {
         recordId,
         uid,
-        season: rec.season,
-        round: rec.round,
+        season: Math.max(1, Math.min(999, Math.round(rec.season || 1))),
+        round: Math.max(1, Math.min(25, Math.round(rec.round || 1))),
         circuitId: rec.circuitId,
-        circuitName: clampString(rec.circuitName || CIRCUITS[rec.circuitId]?.name || rec.circuitId, 64, rec.circuitId),
+        circuitName: clampString(
+          rec.circuitName || CIRCUITS[rec.circuitId]?.name || rec.circuitId,
+          64,
+          rec.circuitId
+        ),
         finishPosition: Math.max(1, Math.min(20, Math.round(rec.finishPosition))),
         gridStart: Math.max(1, Math.min(20, Math.round(rec.gridStart ?? 10))),
-        fastestLapSec:
-          typeof rec.fastestLapSec === 'number' && Number.isFinite(rec.fastestLapSec)
-            ? Number(rec.fastestLapSec.toFixed(3))
-            : null,
+        fastestLapSec: validFastest,
         fastestLapBonus: Boolean(rec.fastestLapBonus),
-        creditsEarned: Math.max(0, Math.round(rec.creditsEarned)),
-        pointsEarned: Math.max(0, Math.round(rec.pointsEarned)),
-        weather: rec.weather,
+        creditsEarned: Math.max(0, Math.min(1000000, Math.round(rec.creditsEarned))),
+        pointsEarned: Math.max(0, Math.min(100, Math.round(rec.pointsEarned))),
+        weather: validWeather,
         beatRival: Boolean(rec.beatRival),
         recordedAtMs,
         createdAt: serverTimestamp(),
       });
+    } catch (err) {
+      handleFirestoreError(err, OperationType.CREATE, `users/${uid}/raceHistory/${recordId}`);
     }
-    if (options?.leaderboardBest) {
-      const { circuitId, bestLapSec } = options.leaderboardBest;
-      if (Number.isFinite(bestLapSec) && bestLapSec >= 20 && bestLapSec <= 3600) {
-        const entryId = `${circuitId}_${uid}`;
-        batch.set(doc(db, 'circuitLeaderboards', entryId), {
+  }
+
+  if (options?.leaderboardBest) {
+    const { circuitId, bestLapSec } = options.leaderboardBest;
+    if (Number.isFinite(bestLapSec) && bestLapSec >= 20 && bestLapSec <= 3600) {
+      const entryId = `${circuitId}_${uid}`;
+      try {
+        await setDoc(doc(db, 'circuitLeaderboards', entryId), {
           entryId,
           circuitId,
           uid,
@@ -613,30 +744,20 @@ export async function syncCareerToCloud(
           updatedAtMs: Date.now(),
           updatedAt: serverTimestamp(),
         });
+      } catch (err) {
+        console.warn(`Circuit leaderboard sync skipped (circuitLeaderboards/${entryId}):`, err);
       }
     }
+  }
 
-    if (careerChanged || profileChanged || hasRaceRecord || hasLeaderboardBest) {
-      await batch.commit();
+  if (cardChanged) {
+    const fcRef = doc(db, 'friendCodes', friendCode);
+    try {
+      await updateDoc(fcRef, cardPayload);
+    } catch {
+      await setDoc(fcRef, { ...cardPayload, createdAt: serverTimestamp() }).catch(() => {});
     }
-
-    if (cardChanged) {
-      const fcRef = doc(db, 'friendCodes', friendCode);
-      try {
-        await updateDoc(fcRef, cardPayload);
-      } catch {
-        await setDoc(fcRef, { ...cardPayload, createdAt: serverTimestamp() }).catch(() => {});
-      }
-    }
-
-    if (careerChanged) lastCareerDigestMap.set(uid, nextCareerDigest);
-    if (profileChanged) {
-      lastPublicDigestMap.set(uid, nextDigest);
-      lastPresenceMap.set(uid, { status: onlineStatus, atMs: Date.now() });
-    }
-    if (cardChanged) lastFriendCardDigestMap.set(uid, nextCardDigest);
-  } catch (err) {
-    handleFirestoreError(err, OperationType.UPDATE, `users/${uid}/saveData/career`);
+    lastFriendCardDigestMap.set(uid, nextCardDigest);
   }
 }
 
@@ -1195,6 +1316,8 @@ export async function fetchCircuitLeaderboard(
   try {
     const constraints: QueryConstraint[] = [
       where('circuitId', '==', circuitId),
+      where('bestLapSec', '>=', 20),
+      where('bestLapSec', '<=', 3600),
       orderBy('bestLapSec', 'asc'),
       orderBy(documentId(), 'asc'),
     ];

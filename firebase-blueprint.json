@@ -108,6 +108,9 @@
         "careerTotals": {
           "type": "object"
         },
+        "story": {
+          "type": "object"
+        },
         "assists": {
           "type": "object"
         },

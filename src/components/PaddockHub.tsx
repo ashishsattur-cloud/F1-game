@@ -9,12 +9,16 @@ import {
   Gamepad2,
   Gauge,
   LogOut,
+  Mail,
   Maximize2,
+  Mic,
   Minimize2,
+  Newspaper,
   RotateCcw,
   Search,
   Send,
   Settings,
+  Sparkles,
   Trash2,
   Trophy,
   UserCheck,
@@ -55,15 +59,30 @@ import {
   TIRE_COMPOUND_SPECS,
 } from '../data/teamsAndCircuits';
 import {
+  applyRnDUpgrade,
   DEFAULT_GAMEPAD_MAPPING,
   generateContractOffers,
-  getRnDUpgradeCost,
+  getRnDUpgradeBreakdown,
   getUpgradeMultipliers,
   sanitizeDriverCode,
   sanitizeDriverNumber,
   signContractOffer,
   updateDriverProfile,
 } from '../store/careerStore';
+import {
+  getBreakthroughSpecInfo,
+  getCareerChapter,
+  getMoraleLabel,
+  getTitleBattleInfo,
+  getUnreadStoryCount,
+  MAX_RND_LEVEL,
+  sanitizeStoryState,
+} from '../engine/careerStory';
+import {
+  getActiveRacePerkForRound,
+  hasCompletedPressForRound,
+  skipPressConferenceForRound,
+} from '../engine/pressConference';
 import {
   fetchCircuitLeaderboard,
   fetchRaceHistoryPage,
@@ -82,6 +101,8 @@ import {
 } from '../engine/input';
 import { sampleSmoothCircuit2D } from '../engine/trackSpline';
 import GarageViewport from './GarageViewport';
+import CareerStoryPanel from './CareerStoryPanel';
+import PressConferenceModal from './PressConferenceModal';
 import MultiplayerLobbyPanel from './MultiplayerLobbyPanel';
 import TrophyCabinetPanel from './TrophyCabinetPanel';
 import DriverTutorialModal from './DriverTutorialModal';
@@ -189,6 +210,9 @@ export default function PaddockHub({
   onLaunchRace,
 }: PaddockHubProps) {
   const [activeTab, setActiveTab] = useState<HubTab>(initialTab ?? 'quick_gp');
+  const [careerSubView, setCareerSubView] = useState<'prep' | 'story'>('prep');
+  const [pressModalMode, setPressModalMode] = useState<'none' | 'prompt' | 'conference'>('none');
+  const [pressWillLaunchRace, setPressWillLaunchRace] = useState(false);
   const [profileSubTab, setProfileSubTab] = useState<'trophies' | 'account' | 'controls'>('trophies');
   const [showDeleteAccountModal, setShowDeleteAccountModal] = useState(false);
   const [showSettingsModal, setShowSettingsModal] = useState(false);
@@ -649,6 +673,27 @@ export default function PaddockHub({
     ? career.driverStandings.find((d) => !d.isPlayer && d.driverCode === activeRival.driverCode)
     : undefined;
 
+  const storyState = useMemo(
+    () =>
+      sanitizeStoryState(
+        career.story,
+        career.driverName,
+        career.teamId,
+        activeRival?.driverName,
+        career.season
+      ),
+    [career.story, career.driverName, career.teamId, activeRival?.driverName, career.season]
+  );
+  const unreadStoryCount = useMemo(() => getUnreadStoryCount(storyState), [storyState]);
+  const titleBattle = useMemo(() => getTitleBattleInfo(career), [career]);
+  const careerChapter = useMemo(
+    () => getCareerChapter(career.reputation, career.careerTotals),
+    [career.reputation, career.careerTotals]
+  );
+  const moraleMeta = useMemo(() => getMoraleLabel(storyState.morale), [storyState.morale]);
+  const pressCompletedThisRound = useMemo(() => hasCompletedPressForRound(career), [career]);
+  const activeRacePerk = useMemo(() => getActiveRacePerkForRound(career), [career]);
+
   const circuitPaths = useMemo(() => {
     const map = {} as Record<CircuitId, string>;
     CIRCUIT_ORDER.forEach((cid) => {
@@ -659,6 +704,22 @@ export default function PaddockHub({
 
   const mpIsHost = mpRoom && accountMeta ? mpRoom.hostUid === accountMeta.uid : false;
   const mpMe = accountMeta ? mpRoom?.players.find((p) => p.uid === accountMeta.uid) ?? null : null;
+
+  const launchCareerRaceNow = () => {
+    onLaunchRace({
+      mode: 'career_race',
+      circuitId: careerCircuitId,
+      teamId: career.teamId,
+      laps: careerCircuit.defaultLaps,
+      weatherPreset: careerWeather,
+      startingCompound: careerCompound,
+      gridStartPosition: careerQualiGrid?.gridPosition ?? 5,
+      driverName: career.driverName,
+      driverCode: career.driverCode,
+      driverNumber: career.driverNumber,
+      rivalDriverCode: activeRival?.driverCode ?? null,
+    });
+  };
 
   const handlePrimaryLaunch = () => {
     if (activeTab === 'multiplayer') {
@@ -681,19 +742,12 @@ export default function PaddockHub({
       return;
     }
     if (activeTab === 'career' || activeTab === 'standings') {
-      onLaunchRace({
-        mode: 'career_race',
-        circuitId: careerCircuitId,
-        teamId: career.teamId,
-        laps: careerCircuit.defaultLaps,
-        weatherPreset: careerWeather,
-        startingCompound: careerCompound,
-        gridStartPosition: careerQualiGrid?.gridPosition ?? 5,
-        driverName: career.driverName,
-        driverCode: career.driverCode,
-        driverNumber: career.driverNumber,
-        rivalDriverCode: activeRival?.driverCode ?? null,
-      });
+      if (!pressCompletedThisRound) {
+        setPressWillLaunchRace(true);
+        setPressModalMode('prompt');
+        return;
+      }
+      launchCareerRaceNow();
     } else {
       onLaunchRace({
         mode: 'quick_race',
@@ -711,18 +765,10 @@ export default function PaddockHub({
   };
 
   const handleUpgradeRnD = (key: keyof CareerState['rnd']) => {
-    const level = career.rnd[key];
-    if (level >= 5) return;
-    const cost = getRnDUpgradeCost(level);
-    if (career.credits < cost) return;
-    onUpdateCareer({
-      ...career,
-      credits: career.credits - cost,
-      rnd: {
-        ...career.rnd,
-        [key]: level + 1,
-      },
-    });
+    const { updated } = applyRnDUpgrade(career, key);
+    if (updated !== career) {
+      onUpdateCareer(updated);
+    }
   };
 
   const handleSignOffer = (offer: ContractOffer) => {
@@ -1314,20 +1360,49 @@ export default function PaddockHub({
               </div>
             )}
 
-            {/* TAB 2: CHAMPIONSHIP MODE (with sub-tabs for Race & R&D vs Standings) */}
+            {/* TAB 2: CHAMPIONSHIP MODE (with sub-tabs for Race & R&D, Story & Inbox, Standings) */}
             {(activeTab === 'career' || activeTab === 'standings') && (
-              <div className="flex items-center justify-between border-b border-white/10 pb-3 mb-4">
-                <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/10 pb-3 mb-4">
+                <div className="flex flex-wrap items-center gap-2">
                   <button
                     type="button"
-                    onClick={() => setActiveTab('career')}
+                    onClick={() => {
+                      setActiveTab('career');
+                      setCareerSubView('prep');
+                    }}
                     className={`px-3.5 py-1.5 rounded-md text-xs font-semibold transition-colors cursor-pointer ${
-                      activeTab === 'career'
+                      activeTab === 'career' && careerSubView === 'prep'
                         ? 'bg-[#E10600] text-white'
-                        : 'bg-[#0B0D11] text-slate-400 hover:text-white border border-white/10'
+                        : 'bg-[#090B10] text-slate-400 hover:text-white border border-white/10'
                     }`}
                   >
                     Race Prep &amp; R&amp;D
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setActiveTab('career');
+                      setCareerSubView('story');
+                    }}
+                    className={`px-3.5 py-1.5 rounded-md text-xs font-semibold transition-colors cursor-pointer flex items-center gap-1.5 ${
+                      activeTab === 'career' && careerSubView === 'story'
+                        ? 'bg-[#D4AF37] text-[#090B10]'
+                        : 'bg-[#090B10] text-slate-300 hover:text-white border border-white/10'
+                    }`}
+                  >
+                    <Mail className="w-3.5 h-3.5" />
+                    Story &amp; Inbox
+                    {unreadStoryCount > 0 && (
+                      <span
+                        className={`font-mono text-[10px] font-bold tabular-nums ${
+                          activeTab === 'career' && careerSubView === 'story'
+                            ? 'text-[#090B10]/80'
+                            : 'text-[#D4AF37]'
+                        }`}
+                      >
+                        ({unreadStoryCount})
+                      </span>
+                    )}
                   </button>
                   <button
                     type="button"
@@ -1335,38 +1410,80 @@ export default function PaddockHub({
                     className={`px-3.5 py-1.5 rounded-md text-xs font-semibold transition-colors cursor-pointer flex items-center gap-1.5 ${
                       activeTab === 'standings'
                         ? 'bg-[#E10600] text-white'
-                        : 'bg-[#0B0D11] text-slate-400 hover:text-white border border-white/10'
+                        : 'bg-[#090B10] text-slate-400 hover:text-white border border-white/10'
                     }`}
                   >
                     <Trophy className="w-3.5 h-3.5" />
                     Standings &amp; History
                   </button>
                 </div>
-                <span className="text-xs font-mono text-slate-400 hidden sm:inline">
-                  Season {career.season} · Round {career.roundIndex + 1}/{CIRCUIT_ORDER.length}
+                <span className="text-xs font-mono text-slate-400 hidden sm:inline tabular-nums">
+                  S{career.season} · R{career.roundIndex + 1}/{CIRCUIT_ORDER.length} · {careerChapter.title}
                 </span>
               </div>
             )}
 
             {activeTab === 'career' && (
               <div className="space-y-4">
-                {career.lastSeasonSummary && (
-                  <div className="p-3.5 rounded-lg bg-[#0B0D11]/90 border border-amber-400/40 flex flex-wrap items-center justify-between gap-4 text-xs">
-                    <div className="flex items-center gap-3">
-                      <Trophy className="w-5 h-5 text-amber-400 shrink-0" />
+                {storyState.pendingBreakthrough && (
+                  <div className="p-4 rounded-lg bg-[#090B10] border border-[#D4AF37]/60 shadow-[0_0_24px_rgba(212,175,55,0.16)] flex flex-wrap items-center justify-between gap-4">
+                    <div className="flex items-start gap-3">
+                      <Sparkles className="w-5 h-5 text-[#D4AF37] shrink-0 mt-0.5" />
                       <div>
-                        <div className="font-display font-bold text-white text-sm">
-                          Season {career.lastSeasonSummary.season} Final Champions ·{' '}
-                          {career.lastSeasonSummary.driverChampionIsPlayer
-                            ? `${career.lastSeasonSummary.driverChampionName} (YOU) Won the Title!`
-                            : `${career.lastSeasonSummary.driverChampionName} (${career.lastSeasonSummary.driverChampionPoints} PTS)`}
+                        <div className="font-mono text-[10px] font-bold uppercase tracking-[0.18em] text-[#D4AF37]">
+                          Breakthrough Spec Unlocked · Level {storyState.pendingBreakthrough.level}
                         </div>
-                        <div className="text-slate-300 font-mono tabular-nums mt-0.5">
-                          Constructors Champion: {career.lastSeasonSummary.constructorChampionName} ({career.lastSeasonSummary.constructorChampionPoints} PTS) · Your Rank: P{career.lastSeasonSummary.playerFinalRank} ({career.lastSeasonSummary.playerFinalPoints} PTS) · 50% R&amp;D Carryover Applied
+                        <div className="font-display font-bold text-white text-base mt-0.5">
+                          {storyState.pendingBreakthrough.specName}
+                        </div>
+                        <div className="text-xs text-slate-300 mt-0.5">
+                          {storyState.pendingBreakthrough.bonusText} · +10 Team Morale · +8 Fan Hype
                         </div>
                       </div>
                     </div>
                     <button
+                      type="button"
+                      onClick={() =>
+                        onUpdateCareer({
+                          ...career,
+                          story: {
+                            ...storyState,
+                            pendingBreakthrough: null,
+                          },
+                        })
+                      }
+                      className="px-3 py-1.5 rounded-md border border-[#D4AF37]/40 text-xs font-semibold text-[#D4AF37] hover:bg-[#D4AF37] hover:text-[#090B10] transition-colors cursor-pointer"
+                    >
+                      Acknowledge
+                    </button>
+                  </div>
+                )}
+
+                {career.lastSeasonSummary && (
+                  <div className="p-4 rounded-lg bg-[#090B10]/95 border border-[#D4AF37]/55 shadow-[0_0_28px_rgba(212,175,55,0.14)] flex flex-wrap items-center justify-between gap-4 text-xs">
+                    <div className="flex items-start gap-3">
+                      <Trophy className="w-5 h-5 text-[#D4AF37] shrink-0 mt-0.5" />
+                      <div>
+                        <div className="font-mono text-[10px] uppercase tracking-[0.16em] text-[#D4AF37] font-bold">
+                          Season {career.lastSeasonSummary.season} Finale
+                        </div>
+                        <div className="font-display font-bold text-white text-base mt-0.5">
+                          {career.lastSeasonSummary.driverChampionIsPlayer
+                            ? `${career.lastSeasonSummary.driverChampionName} — World Champion!`
+                            : `${career.lastSeasonSummary.driverChampionName} (${career.lastSeasonSummary.driverChampionPoints} PTS)`}
+                        </div>
+                        {career.lastSeasonSummary.definingHeadline && (
+                          <div className="text-slate-200 italic mt-0.5">
+                            &ldquo;{career.lastSeasonSummary.definingHeadline}&rdquo;
+                          </div>
+                        )}
+                        <div className="text-slate-400 font-mono tabular-nums mt-1">
+                          Constructors: {career.lastSeasonSummary.constructorChampionName} ({career.lastSeasonSummary.constructorChampionPoints} PTS) · Finish: P{career.lastSeasonSummary.playerFinalRank} ({career.lastSeasonSummary.playerFinalPoints} PTS) · 50% R&amp;D Carryover
+                        </div>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
                       onClick={() => onUpdateCareer({ ...career, lastSeasonSummary: null })}
                       className="text-slate-400 hover:text-white underline cursor-pointer"
                     >
@@ -1374,6 +1491,38 @@ export default function PaddockHub({
                     </button>
                   </div>
                 )}
+
+                {titleBattle && (
+                  <div className="px-3.5 py-2.5 rounded-lg bg-[#090B10]/90 border border-[#E10600]/45 flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <div className="flex items-center gap-2.5">
+                      <Trophy className="w-4 h-4 text-[#E10600] shrink-0" />
+                      <span className="font-mono text-[10px] uppercase tracking-[0.16em] font-bold text-[#E10600]">
+                        Title Battle Live
+                      </span>
+                      <span className="text-slate-200">
+                        {titleBattle.isLeading
+                          ? `Leading ${titleBattle.leaderName} (${titleBattle.leaderCode}) by ${titleBattle.gapPts} PTS`
+                          : `${titleBattle.gapPts} PTS behind ${titleBattle.leaderName} (${titleBattle.leaderCode})`}
+                      </span>
+                    </div>
+                    <span className="font-mono text-[11px] text-[#D4AF37] tabular-nums">
+                      {titleBattle.roundsLeft} {titleBattle.roundsLeft === 1 ? 'round' : 'rounds'} left
+                    </span>
+                  </div>
+                )}
+
+                {careerSubView === 'story' ? (
+                  <CareerStoryPanel
+                    career={career}
+                    onUpdateCareer={onUpdateCareer}
+                    pressCompletedThisRound={pressCompletedThisRound}
+                    onOpenPressConference={() => {
+                      setPressWillLaunchRace(false);
+                      setPressModalMode('conference');
+                    }}
+                  />
+                ) : (
+                <>
 
                 {activeContract?.pendingSeasonDecision && (
                   <div className="p-3.5 rounded-lg bg-[#131720] border border-cyan-400/50 flex flex-wrap items-center justify-between gap-3 text-xs">
@@ -1427,6 +1576,59 @@ export default function PaddockHub({
                       </div>
                     );
                   })}
+                </div>
+
+                {/* Compact Headline, Team Pulse & Press Conference Strip */}
+                <div className="w-full px-3.5 py-2.5 rounded-lg bg-[#090B10]/85 border border-white/10 flex flex-wrap items-center justify-between gap-3">
+                  <button
+                    type="button"
+                    onClick={() => setCareerSubView('story')}
+                    className="flex items-center gap-2.5 min-w-0 flex-1 text-left cursor-pointer group"
+                  >
+                    <Newspaper className="w-4 h-4 text-[#D4AF37] shrink-0" />
+                    <div className="min-w-0">
+                      <div className="text-xs font-semibold text-white truncate group-hover:text-[#D4AF37] transition-colors">
+                        {storyState.latestHeadline?.title ?? `Season ${career.season} underway`}
+                      </div>
+                      <div className="text-[11px] font-mono text-slate-400 tabular-nums mt-0.5">
+                        <span className={moraleMeta.toneClass}>
+                          Morale {storyState.morale}% ({moraleMeta.label})
+                        </span>
+                        {' · '}Hype {storyState.fanHype}%
+                        {' · '}Heat {storyState.rivalHeat}%
+                        {' · '}
+                        <span className="text-[#D4AF37]">{storyState.engPoints} Eng Pts</span>
+                        {activeRacePerk && (
+                          <>
+                            {' · '}
+                            <span className="text-emerald-300">Perk: {activeRacePerk.label}</span>
+                          </>
+                        )}
+                      </div>
+                    </div>
+                  </button>
+                  <div className="flex items-center gap-3 shrink-0">
+                    {!pressCompletedThisRound && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setPressWillLaunchRace(false);
+                          setPressModalMode('conference');
+                        }}
+                        className="px-3 py-1.5 rounded-md bg-[#D4AF37]/15 hover:bg-[#D4AF37] text-[#D4AF37] hover:text-[#090B10] border border-[#D4AF37]/40 text-[11px] font-semibold transition-colors flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+                      >
+                        <Mic className="w-3 h-3" />
+                        Press Room
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => setCareerSubView('story')}
+                      className="font-mono text-[10px] uppercase tracking-[0.12em] text-[#D4AF37] hover:text-white transition-colors whitespace-nowrap cursor-pointer"
+                    >
+                      {unreadStoryCount > 0 ? `${unreadStoryCount} Unread · Story` : 'Open Story'} →
+                    </button>
+                  </div>
                 </div>
 
                 <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
@@ -1654,13 +1856,14 @@ export default function PaddockHub({
 
                   {/* Right: R&D Engineering Tree & Constructor Contract Offers */}
                   <div className="lg:col-span-7 space-y-4 border-t lg:border-t-0 lg:border-l border-white/10 pt-4 lg:pt-0 lg:pl-6">
-                    <div className="flex items-center justify-between">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
                       <h3 className="font-display text-base font-bold text-white flex items-center gap-2">
                         <Wrench className="w-4 h-4 text-[#E10600]" />
-                        R&D Engineering Department
+                        R&amp;D Engineering Department
                       </h3>
                       <span className="font-mono text-xs text-slate-400 tabular-nums">
-                        Aero {Math.round(upgrades.aero * 100)}% · Power {Math.round(upgrades.power * 100)}%
+                        Aero {Math.round(upgrades.aero * 100)}% · Power {Math.round(upgrades.power * 100)}% ·{' '}
+                        <span className="text-[#D4AF37]">{storyState.engPoints} Eng Pts</span>
                       </span>
                     </div>
 
@@ -1670,55 +1873,111 @@ export default function PaddockHub({
                           {
                             key: 'aero',
                             label: 'Aerodynamics & Floor',
-                            desc: '+3.2% cornering downforce per level',
+                            desc: 'Cornering downforce · B-Spec L4 · Works L7',
                           },
                           {
                             key: 'powertrain',
                             label: 'Power Unit & ERS',
-                            desc: '+3.0% acceleration & top speed',
+                            desc: 'Acceleration & top end · B-Spec L4 · Works L7',
                           },
                           {
                             key: 'chassis',
                             label: 'Chassis Weight & Suspension',
-                            desc: '+2.8% mechanical grip & stability',
+                            desc: 'Mechanical grip & stability · B-Spec L4 · Works L7',
                           },
                           {
                             key: 'tirePreservation',
                             label: 'Tire Thermal Management',
-                            desc: '-6.0% tire degradation rate',
+                            desc: 'Degradation & heat window · B-Spec L4 · Works L7',
                           },
                         ] as const
                       ).map((item) => {
                         const lvl = career.rnd[item.key];
-                        const cost = getRnDUpgradeCost(lvl);
-                        const maxed = lvl >= 5;
-                        const canBuy = !maxed && career.credits >= cost;
+                        const maxed = lvl >= MAX_RND_LEVEL;
+                        const breakdown = getRnDUpgradeBreakdown(
+                          lvl,
+                          storyState.morale,
+                          storyState.engPoints
+                        );
+                        const nextBt = getBreakthroughSpecInfo(item.key, lvl + 1);
+                        const canBuy = !maxed && career.credits >= breakdown.finalCreditCost;
                         return (
                           <div
                             key={item.key}
-                            className="p-3 rounded-lg bg-[#0B0D11]/70 border border-white/10 flex flex-col justify-between gap-2"
+                            className={`p-3 rounded-lg bg-[#090B10]/80 border flex flex-col justify-between gap-2 ${
+                              nextBt && !maxed ? 'border-[#D4AF37]/45' : 'border-white/10'
+                            }`}
                           >
                             <div>
-                              <div className="flex items-center justify-between">
+                              <div className="flex items-center justify-between gap-2">
                                 <span className="text-xs font-semibold text-white">{item.label}</span>
-                                <span className="font-mono text-xs text-cyan-400 tabular-nums">
-                                  LVL {lvl}/5
+                                <span className="font-mono text-xs text-[#D4AF37] tabular-nums">
+                                  LVL {lvl}/{MAX_RND_LEVEL}
                                 </span>
                               </div>
-                              <p className="text-[11px] text-slate-400 mt-0.5">{item.desc}</p>
+                              <div className="grid grid-cols-8 gap-1 mt-1.5">
+                                {Array.from({ length: MAX_RND_LEVEL }, (_, i) => {
+                                  const segLvl = i + 1;
+                                  const filled = segLvl <= lvl;
+                                  const isMilestone = segLvl === 4 || segLvl === 7;
+                                  return (
+                                    <div
+                                      key={segLvl}
+                                      className={`h-1.5 rounded-[1px] ${
+                                        filled
+                                          ? isMilestone
+                                            ? 'bg-[#D4AF37]'
+                                            : 'bg-[#E10600]'
+                                          : isMilestone
+                                            ? 'bg-[#D4AF37]/25 border border-[#D4AF37]/40'
+                                            : 'bg-white/10'
+                                      }`}
+                                      title={
+                                        segLvl === 4
+                                          ? 'Level 4: B-Spec Breakthrough'
+                                          : segLvl === 7
+                                            ? 'Level 7: Works Spec Breakthrough'
+                                            : `Level ${segLvl}`
+                                      }
+                                    />
+                                  );
+                                })}
+                              </div>
+                              <p className="text-[11px] text-slate-400 mt-1.5">{item.desc}</p>
+                              {!maxed && nextBt && (
+                                <div className="text-[10.5px] font-mono text-[#D4AF37] mt-1">
+                                  Next: {nextBt.specName} (Breakthrough)
+                                </div>
+                              )}
+                              {!maxed && (breakdown.engPtsUsed > 0 || breakdown.moralePct !== 0) && (
+                                <div className="text-[10px] font-mono text-slate-400 tabular-nums mt-0.5">
+                                  {breakdown.moralePct !== 0
+                                    ? `Morale ${breakdown.moralePct > 0 ? '+' : ''}${breakdown.moralePct}%`
+                                    : ''}
+                                  {breakdown.moralePct !== 0 && breakdown.engPtsUsed > 0 ? ' · ' : ''}
+                                  {breakdown.engPtsUsed > 0
+                                    ? `-${breakdown.engPtsUsed} Eng Pts (-${breakdown.engDiscountCr} CR)`
+                                    : ''}
+                                </div>
+                              )}
                             </div>
                             <button
+                              type="button"
                               disabled={!canBuy}
                               onClick={() => handleUpgradeRnD(item.key)}
-                              className={`w-full py-1.5 rounded text-xs font-semibold transition-colors ${
+                              className={`w-full py-1.5 rounded text-xs font-semibold transition-colors tabular-nums ${
                                 maxed
                                   ? 'bg-emerald-950/50 text-emerald-400 border border-emerald-500/30 cursor-default'
                                   : canBuy
-                                    ? 'bg-[#1B202C] hover:bg-[#E10600] text-white border border-white/15 cursor-pointer'
+                                    ? nextBt
+                                      ? 'bg-[#D4AF37] hover:bg-[#e5c14d] text-[#090B10] cursor-pointer'
+                                      : 'bg-[#1B202C] hover:bg-[#E10600] text-white border border-white/15 cursor-pointer'
                                     : 'bg-[#131720] text-slate-500 border border-white/5 cursor-not-allowed'
                               }`}
                             >
-                              {maxed ? 'Max Development' : `Upgrade · ${cost.toLocaleString()} CR`}
+                              {maxed
+                                ? 'Works Maxed'
+                                : `${nextBt ? 'Breakthrough' : 'Upgrade'} · ${breakdown.finalCreditCost.toLocaleString()} CR`}
                             </button>
                           </div>
                         );
@@ -1778,6 +2037,8 @@ export default function PaddockHub({
                     </div>
                   </div>
                 </div>
+                </>
+                )}
               </div>
             )}
 
@@ -3275,6 +3536,38 @@ export default function PaddockHub({
             </div>
           </div>
         </div>
+      )}
+
+      {pressModalMode !== 'none' && (
+        <PressConferenceModal
+          career={career}
+          weatherPreset={careerWeather}
+          mode={pressModalMode}
+          willLaunchRaceOnFinish={pressWillLaunchRace}
+          onEnterConference={() => setPressModalMode('conference')}
+          onSkip={() => {
+            const skipped = skipPressConferenceForRound(career);
+            onUpdateCareer(skipped);
+            const shouldLaunch = pressWillLaunchRace;
+            setPressModalMode('none');
+            setPressWillLaunchRace(false);
+            if (shouldLaunch) {
+              launchCareerRaceNow();
+            }
+          }}
+          onCloseToPaddock={() => {
+            setPressModalMode('none');
+            setPressWillLaunchRace(false);
+          }}
+          onCommitResult={(updatedCareer, launchAfter) => {
+            onUpdateCareer(updatedCareer);
+            setPressModalMode('none');
+            setPressWillLaunchRace(false);
+            if (launchAfter) {
+              launchCareerRaceNow();
+            }
+          }}
+        />
       )}
 
       <SettingsModal

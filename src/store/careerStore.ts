@@ -21,6 +21,16 @@ import {
 } from '../data/teamAdminPresets';
 import { ACHIEVEMENT_MAP } from '../data/achievements';
 import { UpgradeMultipliers } from '../engine/physics';
+import {
+  createDefaultStoryState,
+  ENG_POINT_VALUE_CR,
+  evolveStoryAfterRace,
+  getBreakthroughSpecInfo,
+  getMoraleLabel,
+  MAX_INBOX_ITEMS,
+  MAX_RND_LEVEL,
+  sanitizeStoryState,
+} from '../engine/careerStory';
 
 const CAREER_STORAGE_KEY = 'apex_grid_gp_career_v1';
 const ASSISTS_STORAGE_KEY = 'apex_grid_gp_assists_v1';
@@ -460,6 +470,12 @@ export function createNewCareer(
       championships: 0,
       points: 0,
     },
+    story: createDefaultStoryState(
+      cleanName,
+      team.id,
+      pickSeasonRival(team.id, driverStandings).driverName,
+      1
+    ),
   };
 }
 
@@ -512,6 +528,13 @@ export function loadCareer(): CareerState {
       rival: sanitizeRival(parsed.rival, teamId, migratedStandings),
       seasonHistory: Array.isArray(parsed.seasonHistory) ? parsed.seasonHistory.slice(0, 8) : [],
       careerTotals: sanitizeCareerTotals(parsed.careerTotals, parsed),
+      story: sanitizeStoryState(
+        parsed.story,
+        cleanName,
+        teamId,
+        sanitizeRival(parsed.rival, teamId, migratedStandings).driverName,
+        parsed.season ?? 1
+      ),
     };
   } catch {
     return createNewCareer();
@@ -560,19 +583,149 @@ export function updateDriverProfile(
   };
 }
 
+const RND_BASE_COSTS = [0, 900, 1350, 2100, 2600, 3300, 4400, 5600];
+
 export function getRnDUpgradeCost(currentLevel: number): number {
-  return currentLevel * 1400;
+  const idx = Math.max(1, Math.min(MAX_RND_LEVEL - 1, Math.round(currentLevel)));
+  return RND_BASE_COSTS[idx] ?? 5600;
+}
+
+export function getRnDUpgradeBreakdown(
+  currentLevel: number,
+  morale = 55,
+  availableEngPoints = 0
+): {
+  baseCost: number;
+  moralePct: number;
+  moraleAdjustedCost: number;
+  engPtsUsed: number;
+  engDiscountCr: number;
+  finalCreditCost: number;
+} {
+  const baseCost = getRnDUpgradeCost(currentLevel);
+  const { costModPct } = getMoraleLabel(morale);
+  const moraleAdjustedCost = Math.max(400, Math.round((baseCost * (100 + costModPct)) / 100));
+  const maxDiscount = Math.round(moraleAdjustedCost * 0.45);
+  const maxPts = Math.floor(maxDiscount / ENG_POINT_VALUE_CR);
+  const engPtsUsed = Math.max(0, Math.min(Math.round(availableEngPoints), maxPts));
+  const engDiscountCr = engPtsUsed * ENG_POINT_VALUE_CR;
+  const finalCreditCost = Math.max(250, moraleAdjustedCost - engDiscountCr);
+  return {
+    baseCost,
+    moralePct: costModPct,
+    moraleAdjustedCost,
+    engPtsUsed,
+    engDiscountCr,
+    finalCreditCost,
+  };
+}
+
+export function applyRnDUpgrade(
+  career: CareerState,
+  key: keyof CareerState['rnd']
+): { updated: CareerState; unlockedBreakthrough: boolean } {
+  const level = career.rnd[key];
+  if (level >= MAX_RND_LEVEL) return { updated: career, unlockedBreakthrough: false };
+
+  const story = sanitizeStoryState(
+    career.story,
+    career.driverName,
+    career.teamId,
+    career.rival?.driverName,
+    career.season
+  );
+  const breakdown = getRnDUpgradeBreakdown(level, story.morale, story.engPoints);
+  if (career.credits < breakdown.finalCreditCost) {
+    return { updated: career, unlockedBreakthrough: false };
+  }
+
+  const nextLevel = level + 1;
+  const btInfo = getBreakthroughSpecInfo(key, nextLevel);
+  const btKey = `${key}_${nextLevel}`;
+  const isNewBreakthrough = Boolean(btInfo && !story.breakthroughs.includes(btKey));
+
+  const nextStory = {
+    ...story,
+    engPoints: Math.max(0, story.engPoints - breakdown.engPtsUsed),
+    morale: Math.min(100, story.morale + (isNewBreakthrough ? 10 : 2)),
+    fanHype: Math.min(100, story.fanHype + (isNewBreakthrough ? 8 : 1)),
+    breakthroughs: isNewBreakthrough ? [...story.breakthroughs, btKey].slice(0, 16) : story.breakthroughs,
+    pendingBreakthrough:
+      isNewBreakthrough && btInfo && (nextLevel === 4 || nextLevel === 7)
+        ? {
+            dept: key,
+            level: nextLevel as 4 | 7,
+            specName: btInfo.specName,
+            bonusText: btInfo.bonusText,
+          }
+        : story.pendingBreakthrough,
+    inbox:
+      isNewBreakthrough && btInfo
+        ? [
+            {
+              id: `bt_${key}_${nextLevel}_s${career.season}r${career.roundIndex + 1}`,
+              category: 'breakthrough' as const,
+              sender: 'Factory Aero Lab',
+              role: `Spec Breakthrough (Lvl ${nextLevel})`,
+              title: `${btInfo.specName} cleared for race duty`,
+              body: `Track correlation exceeded targets — ${btInfo.bonusText}.`,
+              round: career.roundIndex + 1,
+              season: career.season,
+              read: false,
+            },
+            ...story.inbox,
+          ].slice(0, MAX_INBOX_ITEMS)
+        : story.inbox,
+  };
+
+  return {
+    unlockedBreakthrough: isNewBreakthrough,
+    updated: {
+      ...career,
+      credits: career.credits - breakdown.finalCreditCost,
+      rnd: {
+        ...career.rnd,
+        [key]: nextLevel,
+      },
+      story: nextStory,
+    },
+  };
 }
 
 export function getUpgradeMultipliers(career: CareerState, isCareerMode: boolean): UpgradeMultipliers {
   if (!isCareerMode) {
     return { aero: 1, power: 1, chassis: 1, tireWear: 1 };
   }
+  const spike = (lvl: number, bSpec: number, works: number) =>
+    (lvl >= 4 ? bSpec : 0) + (lvl >= 7 ? works : 0);
+  const rawPerk = career.story?.activeRacePerk;
+  const perk =
+    rawPerk &&
+    rawPerk.season === career.season &&
+    rawPerk.round === career.roundIndex + 1
+      ? rawPerk.id
+      : null;
   return {
-    aero: 1 + (career.rnd.aero - 1) * 0.032,
-    power: 1 + (career.rnd.powertrain - 1) * 0.03,
-    chassis: 1 + (career.rnd.chassis - 1) * 0.028,
-    tireWear: 1 + (career.rnd.tirePreservation - 1) * 0.06,
+    aero:
+      1 +
+      (career.rnd.aero - 1) * 0.022 +
+      spike(career.rnd.aero, 0.035, 0.045) +
+      (perk === 'aero_focus' ? 0.018 : 0),
+    power:
+      1 +
+      (career.rnd.powertrain - 1) * 0.02 +
+      spike(career.rnd.powertrain, 0.035, 0.045) +
+      (perk === 'power_mode' ? 0.018 : 0),
+    chassis:
+      1 +
+      (career.rnd.chassis - 1) * 0.02 +
+      spike(career.rnd.chassis, 0.035, 0.045) +
+      (perk === 'chassis_feel' ? 0.018 : 0),
+    tireWear:
+      1 +
+      (career.rnd.tirePreservation - 1) * 0.042 +
+      spike(career.rnd.tirePreservation, 0.06, 0.08) +
+      (perk === 'tire_care' ? 0.045 : 0),
   };
 }
 
@@ -721,6 +874,51 @@ export function applyRaceResultToCareer(
     nextRival = pickSeasonRival(career.teamId, nextStandings);
   }
 
+  const isFirstWin = !playerRetired && finishPos === 1 && totals.wins === 0;
+  const playerRankAfter =
+    Math.max(1, nextStandings.findIndex((d) => d.isPlayer) + 1);
+  const playerChampionAfter = seasonCompleted && Boolean(nextStandings[0]?.isPlayer);
+
+  const storyEvo = evolveStoryAfterRace({
+    career,
+    finishPos,
+    retired: playerRetired,
+    targetMet,
+    beatRival,
+    fastestLapBonus: playerFlBonus,
+    gridStart: gridStartPosition,
+    weather,
+    circuitName: CIRCUITS[circuitId].name,
+    roundNumber: career.roundIndex + 1,
+    seasonNumber: career.season,
+    rivalName: activeRival.driverName,
+    rivalCode: activeRival.driverCode,
+    seasonCompleted,
+    playerRankAfter,
+    playerChampion: playerChampionAfter,
+    isFirstWin,
+  });
+
+  const activePerk = career.story?.activeRacePerk;
+  const sponsorBonusCredits =
+    activePerk &&
+    activePerk.id === 'sponsor_purse' &&
+    activePerk.season === career.season &&
+    activePerk.round === career.roundIndex + 1
+      ? 350
+      : 0;
+  creditsEarned += storyEvo.streakBonusCredits + sponsorBonusCredits;
+  if (seasonCompleted && lastSeasonSummary) {
+    lastSeasonSummary = {
+      ...lastSeasonSummary,
+      definingHeadline: storyEvo.definingHeadline,
+    };
+    nextSeasonHistory = [
+      lastSeasonSummary,
+      ...nextSeasonHistory.slice(1),
+    ].slice(0, 6);
+  }
+
   const repDelta =
     (playerRetired ? -4 : targetMet ? 11 : finishPos <= 6 ? 4 : -3) +
     (beatRival ? 4 : rivalRaceEntry ? -1 : 0);
@@ -740,6 +938,10 @@ export function applyRaceResultToCareer(
     rival: nextRival,
     seasonHistory: nextSeasonHistory,
     careerTotals: nextTotals,
+    story: {
+      ...storyEvo.nextStory,
+      activeRacePerk: null,
+    },
     raceHistory: [
       {
         round: career.roundIndex + 1,
