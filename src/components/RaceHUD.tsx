@@ -468,7 +468,7 @@ export default function RaceHUD({
     const onPitReleaseKeyDown = (e: KeyboardEvent) => {
       if (e.repeat) return;
       if (document.activeElement?.tagName === 'INPUT') return;
-      if (e.code === 'Space' || e.code === 'Enter') {
+      if (e.code === 'Enter') {
         e.preventDefault();
         engineRef.current?.triggerPitRelease();
       }
@@ -507,6 +507,29 @@ export default function RaceHUD({
 
   const replayStatus = telemetry?.replayStatus;
   const replayActive = Boolean(replayStatus?.active);
+
+  const isActiveDriving =
+    !paused &&
+    !finishSummary &&
+    !dnfSummary &&
+    !replayActive &&
+    !showPostRaceAnalytics &&
+    !showDnfClassification &&
+    !showMpClassification &&
+    !chatOpen &&
+    !isSpectatingActive &&
+    telemetry?.podiumCeremonyMode === 'none';
+
+  useEffect(() => {
+    if (isActiveDriving) {
+      document.body.dataset.gamepadDriving = '1';
+    } else {
+      delete document.body.dataset.gamepadDriving;
+    }
+    return () => {
+      delete document.body.dataset.gamepadDriving;
+    };
+  }, [isActiveDriving]);
 
   return (
     <div className="relative w-full h-full overflow-hidden bg-[#0B0D11]">
@@ -612,8 +635,8 @@ export default function RaceHUD({
             {telemetry.weatherForecast && telemetry.weatherForecast.length > 0 && (
               <div className="border-t border-white/10 pt-1 flex flex-col gap-0.5 text-[10px] font-mono tabular-nums text-slate-300">
                 {telemetry.weatherForecast.map((w, idx) => (
-                  <div key={`${w.phase}-${idx}`} className="flex items-center justify-between gap-2">
-                    <span className="text-slate-400">{idx === 0 ? 'Next' : 'Later'}</span>
+                  <div key={`${w.phase}-${w.note ?? idx}-${idx}`} className="flex items-center justify-between gap-2">
+                    <span className="text-slate-400">{w.note || (idx === 0 ? 'Next' : 'Later')}</span>
                     <span className="text-white font-medium">{weatherLabel(w.phase)}</span>
                     <span className="text-amber-300">
                       ~{w.startsInSec}s (L{w.estimatedLap})
@@ -1246,7 +1269,11 @@ export default function RaceHUD({
                               : 'bg-slate-800 border border-white/15 text-slate-300 hover:bg-slate-700'
                           }`}
                         >
-                          {pitHud.stage === 'ready_release' ? 'Release (Space)' : 'Hold Car'}
+                          {pitHud.stage === 'ready_release'
+                            ? telemetry.gamepadConnected
+                              ? 'Release (Space · B · LB · RB)'
+                              : 'Release (Space)'
+                            : 'Hold Car'}
                         </button>
                       </div>
                     </>
@@ -2386,176 +2413,123 @@ export default function RaceHUD({
         </div>
       )}
 
-      {/* Terminal Crash / DNF Retirement + Live Grid Spectator Dock */}
+      {/* Clean Broadcast DNF Retirement Bar */}
       {dnfSummary &&
         !finishSummary &&
         !showDnfClassification &&
         !showPostRaceAnalytics && (
-        <div className="absolute inset-x-0 bottom-4 z-30 flex justify-center px-4">
-          <div className="w-full max-w-5xl bg-[#0B0D11]/95 border border-red-500/50 rounded-xl px-5 py-3.5 shadow-2xl space-y-3">
-            <div className="flex flex-wrap items-center justify-between gap-4">
-              <div className="flex items-center gap-3.5">
-                <div className="w-10 h-10 rounded-lg bg-red-500/15 border border-red-500/40 flex items-center justify-center shrink-0">
-                  <AlertTriangle className="w-5 h-5 text-red-400" />
+        <div className="absolute inset-x-0 bottom-5 z-30 flex justify-center px-4">
+          <div className="w-full max-w-4xl bg-[#0B0D11]/92 backdrop-blur-md border border-white/12 rounded-xl px-5 py-3 shadow-2xl flex flex-wrap items-center justify-between gap-4">
+            {/* Status & Reason */}
+            <div className="flex items-center gap-3 min-w-0">
+              <div className="w-1 h-9 rounded-full bg-[#E10600] shrink-0" aria-hidden="true" />
+              <div className="min-w-0">
+                <div className="flex items-center gap-2 text-[10px] font-mono uppercase tracking-[0.16em] text-red-400 font-semibold">
+                  <span>Retired</span>
+                  <span className="text-slate-600" aria-hidden="true">·</span>
+                  <span>Lap {dnfSummary.lap}/{dnfSummary.totalLaps}</span>
                 </div>
-                <div>
-                  <div className="text-[11px] text-red-400 font-mono uppercase tracking-wider font-semibold">
-                    DNF · Retired From Race
-                  </div>
-                  <div className="font-display text-lg font-bold text-white">
-                    {dnfSummary.dnfReason ?? 'Terminal Crash Damage'} · Lap {dnfSummary.lap}/{dnfSummary.totalLaps}
-                  </div>
+                <div className="font-display text-base font-bold text-white truncate">
+                  {dnfSummary.dnfReason ?? 'Terminal Crash Damage'}
                 </div>
-              </div>
-
-              {/* Spectate Any Car On Grid (Left / Right Arrow Keys) */}
-              {telemetry?.spectateTarget && (
-                <div className="flex items-center gap-2 bg-[#131720] border border-white/12 rounded-lg px-2.5 py-1.5">
-                  <button
-                    type="button"
-                    disabled={!isDnfSpectateUnlocked}
-                    onClick={() => engineRef.current?.cycleSpectateTarget(-1)}
-                    className={`p-1.5 rounded bg-[#1B202C] border border-white/10 text-white ${
-                      isDnfSpectateUnlocked
-                        ? 'hover:bg-[#252c3b] cursor-pointer'
-                        : 'opacity-40 cursor-not-allowed'
-                    }`}
-                    title={
-                      isDnfSpectateUnlocked
-                        ? 'Previous Car (Left Arrow)'
-                        : `Spectate ready in ${dnfSpectateHoldSec.toFixed(1)}s`
-                    }
-                    aria-label="Previous Car"
-                  >
-                    <ChevronLeft className="w-4 h-4" />
-                  </button>
-
-                  <div className="px-2 min-w-[220px]">
-                    <div className="flex items-center gap-2 text-xs">
-                      <span
-                        className="w-2 h-3 rounded-[2px] shrink-0"
-                        style={{ backgroundColor: telemetry.spectateTarget.teamColor }}
-                      />
-                      <span className="font-mono font-bold text-cyan-300 tabular-nums">
-                        P{telemetry.spectateTarget.position}
-                      </span>
-                      <span className="font-display font-bold text-white truncate">
-                        {telemetry.spectateTarget.name}
-                      </span>
-                      <span className="font-mono text-[10px] text-slate-400">
-                        #{telemetry.spectateTarget.number}
-                      </span>
-                    </div>
-                    <div className="flex items-center gap-2 text-[10.5px] font-mono tabular-nums text-slate-300 mt-0.5">
-                      <span>{telemetry.spectateTarget.speedKmh} km/h</span>
-                      <span>·</span>
-                      <span>
-                        G
-                        {telemetry.spectateTarget.gear === -1
-                          ? 'R'
-                          : telemetry.spectateTarget.gear === 0
-                            ? 'N'
-                            : telemetry.spectateTarget.gear}
-                      </span>
-                      <span>·</span>
-                      <span
-                        style={{
-                          color: TIRE_COMPOUND_SPECS[telemetry.spectateTarget.compound].color,
-                        }}
-                      >
-                        {TIRE_COMPOUND_SPECS[telemetry.spectateTarget.compound].short}
-                      </span>
-                      <span>·</span>
-                      <span
-                        className={
-                          telemetry.spectateTarget.retired ? 'text-red-400 font-semibold' : 'text-emerald-400'
-                        }
-                      >
-                        {telemetry.spectateTarget.retired ? 'RETIRED' : `LAP ${telemetry.spectateTarget.lap}`}
-                      </span>
-                    </div>
-                  </div>
-
-                  <button
-                    type="button"
-                    disabled={!isDnfSpectateUnlocked}
-                    onClick={() => engineRef.current?.cycleSpectateTarget(1)}
-                    className={`p-1.5 rounded bg-[#1B202C] border border-white/10 text-white ${
-                      isDnfSpectateUnlocked
-                        ? 'hover:bg-[#252c3b] cursor-pointer'
-                        : 'opacity-40 cursor-not-allowed'
-                    }`}
-                    title={
-                      isDnfSpectateUnlocked
-                        ? 'Next Car (Right Arrow)'
-                        : `Spectate ready in ${dnfSpectateHoldSec.toFixed(1)}s`
-                    }
-                    aria-label="Next Car"
-                  >
-                    <ChevronRight className="w-4 h-4" />
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => engineRef.current?.cycleCameraMode()}
-                    className="px-2.5 py-1.5 rounded bg-[#1B202C] hover:bg-[#252c3b] border border-white/10 text-[11px] font-mono text-slate-200 flex items-center gap-1 cursor-pointer whitespace-nowrap"
-                    title="Switch Camera View (C)"
-                  >
-                    <Camera className="w-3.5 h-3.5 text-cyan-400" />
-                    {CAMERA_LABELS[telemetry.cameraMode]}
-                  </button>
-                </div>
-              )}
-
-              <div className="flex flex-wrap items-center gap-2">
-                {!isMultiplayer && (
-                  <button
-                    onClick={onRestartRace}
-                    className="px-3.5 py-2 bg-[#E10600] hover:bg-[#c50500] text-white text-xs font-semibold uppercase tracking-wide rounded-md cursor-pointer flex items-center gap-1.5 whitespace-nowrap"
-                  >
-                    <RotateCcw className="w-3.5 h-3.5" />
-                    Restart
-                  </button>
-                )}
-                <button
-                  onClick={() => {
-                    commitDnfResultOnce();
-                    setShowPostRaceAnalytics(true);
-                  }}
-                  className="px-3.5 py-2 bg-[#1B202C] hover:bg-[#252c3b] border border-cyan-500/40 text-cyan-200 text-xs font-semibold uppercase tracking-wide rounded-md cursor-pointer flex items-center gap-1.5 whitespace-nowrap"
-                >
-                  <Activity className="w-3.5 h-3.5" />
-                  Race Analytics
-                </button>
-                <button
-                  onClick={handleOpenDnfClassification}
-                  className="px-3.5 py-2 bg-[#1B202C] hover:bg-[#252c3b] border border-white/15 text-white text-xs font-semibold uppercase tracking-wide rounded-md cursor-pointer whitespace-nowrap"
-                >
-                  Classification
-                </button>
-                <button
-                  onClick={() => {
-                    commitDnfResultOnce();
-                    if (isMultiplayer && onReturnToMultiplayerRoom) {
-                      onReturnToMultiplayerRoom();
-                    } else {
-                      handleDnfExitToPaddock();
-                    }
-                  }}
-                  className="px-3.5 py-2 bg-[#131720] hover:bg-[#1B202C] border border-white/15 text-slate-200 text-xs font-semibold uppercase tracking-wide rounded-md cursor-pointer whitespace-nowrap"
-                >
-                  {isMultiplayer ? 'Return to Room' : 'Paddock'}
-                </button>
               </div>
             </div>
 
-            <div className="text-[11px] font-mono text-slate-400 flex items-center justify-between border-t border-white/8 pt-2">
-              <span className={!isDnfSpectateUnlocked ? 'text-amber-300 font-semibold' : undefined}>
-                {!isDnfSpectateUnlocked
-                  ? `Holding camera on your retired car · Spectate controls ready in ${dnfSpectateHoldSec.toFixed(1)}s...`
-                  : 'Use Left / Right Arrow keys or click a driver in the Race Tower to switch spectator camera across all cars.'}
-              </span>
-              <span>Press C to cycle Chase / T-Cam / Cockpit / Nose / TV views</span>
+            {/* Compact Live Spectate Switcher */}
+            {telemetry?.spectateTarget && (
+              <div className="flex items-center gap-1.5 bg-white/[0.04] border border-white/10 rounded-lg px-2 py-1">
+                <button
+                  type="button"
+                  disabled={!isDnfSpectateUnlocked}
+                  onClick={() => engineRef.current?.cycleSpectateTarget(-1)}
+                  className={`p-1 rounded text-slate-200 ${
+                    isDnfSpectateUnlocked ? 'hover:bg-white/10 cursor-pointer' : 'opacity-35 cursor-not-allowed'
+                  }`}
+                  aria-label="Previous Car"
+                >
+                  <ChevronLeft className="w-4 h-4" />
+                </button>
+                <div className="px-2 min-w-[140px] text-center">
+                  <div className="flex items-center justify-center gap-1.5 text-xs">
+                    <span className="font-mono font-bold text-white tabular-nums">
+                      P{telemetry.spectateTarget.position}
+                    </span>
+                    <span className="font-display font-bold text-white truncate">
+                      {telemetry.spectateTarget.code}
+                    </span>
+                    <span className="font-mono text-[10px] text-slate-400 tabular-nums">
+                      {telemetry.spectateTarget.speedKmh} km/h
+                    </span>
+                  </div>
+                  {!isDnfSpectateUnlocked && (
+                    <div className="text-[9.5px] font-mono text-amber-300 tabular-nums">
+                      Spectate in {dnfSpectateHoldSec.toFixed(1)}s
+                    </div>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  disabled={!isDnfSpectateUnlocked}
+                  onClick={() => engineRef.current?.cycleSpectateTarget(1)}
+                  className={`p-1 rounded text-slate-200 ${
+                    isDnfSpectateUnlocked ? 'hover:bg-white/10 cursor-pointer' : 'opacity-35 cursor-not-allowed'
+                  }`}
+                  aria-label="Next Car"
+                >
+                  <ChevronRight className="w-4 h-4" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => engineRef.current?.cycleCameraMode()}
+                  className="ml-0.5 px-2 py-1 rounded hover:bg-white/10 text-[10px] font-mono text-slate-300 flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                  title="Switch Camera"
+                  aria-label="Switch Camera"
+                >
+                  <Camera className="w-3.5 h-3.5 text-slate-200" />
+                  <span className="hidden sm:inline">{CAMERA_LABELS[telemetry.cameraMode]}</span>
+                </button>
+              </div>
+            )}
+
+            {/* Clean Primary & Secondary Actions */}
+            <div className="flex items-center gap-2 shrink-0">
+              {!isMultiplayer && (
+                <button
+                  onClick={onRestartRace}
+                  className="px-4 py-2 bg-[#E10600] hover:bg-[#c50500] text-white text-xs font-semibold rounded-lg cursor-pointer flex items-center gap-1.5 whitespace-nowrap"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  Restart
+                </button>
+              )}
+              <button
+                onClick={() => {
+                  commitDnfResultOnce();
+                  setShowPostRaceAnalytics(true);
+                }}
+                className="px-3 py-2 bg-white/[0.06] hover:bg-white/[0.12] border border-white/10 text-slate-100 text-xs font-medium rounded-lg cursor-pointer whitespace-nowrap"
+              >
+                Analytics
+              </button>
+              <button
+                onClick={handleOpenDnfClassification}
+                className="px-3 py-2 bg-white/[0.06] hover:bg-white/[0.12] border border-white/10 text-slate-100 text-xs font-medium rounded-lg cursor-pointer whitespace-nowrap"
+              >
+                Standings
+              </button>
+              <button
+                onClick={() => {
+                  commitDnfResultOnce();
+                  if (isMultiplayer && onReturnToMultiplayerRoom) {
+                    onReturnToMultiplayerRoom();
+                  } else {
+                    handleDnfExitToPaddock();
+                  }
+                }}
+                className="px-3 py-2 bg-transparent hover:bg-white/[0.08] border border-white/12 text-slate-300 hover:text-white text-xs font-medium rounded-lg cursor-pointer whitespace-nowrap"
+              >
+                {isMultiplayer ? 'Room' : 'Paddock'}
+              </button>
             </div>
           </div>
         </div>

@@ -279,7 +279,7 @@ export class RaceEngine {
   private weatherPlan: WeatherPlanSegment[] = [];
   private weatherPlanIdx = 0;
   private weatherTimer = 9999;
-  private weatherAlertIdx = -1;
+  private lastWeatherAlertKey = '';
   private dryingRadioSent = false;
   private rainIntensity = 0;
   private trackWetness = 0;
@@ -322,6 +322,7 @@ export class RaceEngine {
   private stewardPenaltySec = 0;
   private offTrackAccum = 0;
   private trackLimitsWarnings = 0;
+  private forcedOffGraceTimer = 0;
   private stewardBanner: StewardBanner | null = null;
   private stewardBannerTimer = 0;
   private stewardSeq = 0;
@@ -684,83 +685,258 @@ export class RaceEngine {
     ];
   }
 
-  private getRecommendedCompound(lapsRemaining: number): TireCompound {
-    // Check imminent incoming rain within 22s so drivers/AI don't pit onto slicks right before rain
-    let effectiveWet = this.trackWetness;
-    if (this.isMultiplayer && this.mpNextWeatherPhase && this.mpWeatherCountdownSec <= 22) {
-      if (this.mpNextWeatherPhase === 'heavy_rain') effectiveWet = Math.max(effectiveWet, 0.72);
-      else if (this.mpNextWeatherPhase === 'light_rain') effectiveWet = Math.max(effectiveWet, 0.42);
-    } else if (
-      this.config.weatherPreset === 'dynamic' &&
-      this.weatherPlanIdx + 1 < this.weatherPlan.length &&
-      this.weatherTimer <= 22
-    ) {
-      const nextPh = this.weatherPlan[this.weatherPlanIdx + 1].phase;
-      if (nextPh === 'heavy_rain') effectiveWet = Math.max(effectiveWet, 0.72);
-      else if (nextPh === 'light_rain') effectiveWet = Math.max(effectiveWet, 0.42);
+  private getWeatherSurfaceParams(phase: WeatherPhase, currentWet: number): { targetWet: number; wetRate: number } {
+    if (phase === 'heavy_rain') return { targetWet: 0.96, wetRate: 0.15 };
+    if (phase === 'light_rain') return { targetWet: 0.55, wetRate: 0.095 };
+    if (phase === 'overcast') return { targetWet: Math.max(0.04, currentWet * 0.96), wetRate: 0.01 };
+    return { targetWet: 0, wetRate: 0.025 };
+  }
+
+  private getEstimatedPlayerLapSec(): number {
+    const circuitDef = CIRCUITS[this.config.circuitId];
+    const fallback = Math.max(20, circuitDef.targetLapTimeSec);
+    const p = this.playerAgent;
+    if (!p) return fallback;
+    if (p.lapHistory.length > 0) {
+      const recent = p.lapHistory.slice(-2).map((l) => l.timeSec).filter((t) => Number.isFinite(t) && t >= 15 && t <= 180);
+      if (recent.length > 0) {
+        const avg = recent.reduce((acc, v) => acc + v, 0) / recent.length;
+        return THREE.MathUtils.clamp(avg, 18, 180);
+      }
+    }
+    if (p.lastLapTime && p.lastLapTime >= 15 && p.lastLapTime <= 180) {
+      return p.lastLapTime;
+    }
+    return fallback;
+  }
+
+  private estimateArrivalLap(etaSec: number): number {
+    const lapSec = this.getEstimatedPlayerLapSec();
+    const p = this.playerAgent;
+    const curLap = Math.min(p?.lap ?? 1, this.config.laps);
+    const curLapFrac = p ? THREE.MathUtils.clamp(p.totalProgress - Math.floor(p.totalProgress), 0, 0.999) : 0;
+    const exactLap = curLap + curLapFrac + Math.max(0, etaSec) / lapSec;
+    return Math.min(this.config.laps, Math.max(curLap, Math.floor(exactLap)));
+  }
+
+  private getWeatherPhaseAtOffset(offsetSec: number): WeatherPhase {
+    if (this.isMultiplayer) {
+      if (!this.mpNextWeatherPhase) return this.weatherPhase;
+      return offsetSec < this.mpWeatherCountdownSec ? this.weatherPhase : this.mpNextWeatherPhase;
+    }
+    if (this.config.weatherPreset !== 'dynamic' || this.weatherPlan.length === 0) {
+      return this.weatherPhase;
+    }
+    let remaining = offsetSec;
+    if (remaining < Math.max(0, this.weatherTimer)) return this.weatherPhase;
+    remaining -= Math.max(0, this.weatherTimer);
+    for (let i = this.weatherPlanIdx + 1; i < this.weatherPlan.length; i++) {
+      const seg = this.weatherPlan[i];
+      if (remaining < seg.durationSec || i === this.weatherPlan.length - 1) return seg.phase;
+      remaining -= seg.durationSec;
+    }
+    return this.weatherPhase;
+  }
+
+  private simulateWeatherCrossovers(horizonSec = 95): {
+    interEtaSec: number | null;
+    wetEtaSec: number | null;
+    dryEtaSec: number | null;
+    peakWetIn24s: number;
+    minWetIn24s: number;
+  } {
+    let simWet = this.trackWetness;
+    let interEtaSec: number | null = null;
+    let wetEtaSec: number | null = null;
+    let dryEtaSec: number | null = null;
+    let peakWetIn24s = simWet;
+    let minWetIn24s = simWet;
+
+    const startWasDry = simWet < 0.28;
+    const startWasBelowWet = simWet < 0.68;
+    const startWasWet = simWet >= 0.22;
+
+    for (let t = 1; t <= horizonSec; t++) {
+      const ph = this.getWeatherPhaseAtOffset(t);
+      const { targetWet, wetRate } = this.getWeatherSurfaceParams(ph, simWet);
+      simWet = THREE.MathUtils.damp(simWet, targetWet, wetRate, 1.0);
+      if (t <= 24) {
+        if (simWet > peakWetIn24s) peakWetIn24s = simWet;
+        if (simWet < minWetIn24s) minWetIn24s = simWet;
+      }
+      if (startWasDry && interEtaSec === null && simWet >= 0.28) interEtaSec = t;
+      if (startWasBelowWet && wetEtaSec === null && simWet >= 0.68) wetEtaSec = t;
+      if (startWasWet && dryEtaSec === null && simWet < 0.20) dryEtaSec = t;
     }
 
-    if (effectiveWet >= 0.68) return 'wet';
-    if (effectiveWet >= 0.28) return 'inter';
+    return { interEtaSec, wetEtaSec, dryEtaSec, peakWetIn24s, minWetIn24s };
+  }
+
+  private getRecommendedCompound(lapsRemaining: number): TireCompound {
+    const { interEtaSec, wetEtaSec, dryEtaSec, peakWetIn24s } = this.simulateWeatherCrossovers(30);
+    // Prioritize actual surface wetness + imminent crossover within 22s (accounting for wetting/drying lag)
+    if (this.trackWetness >= 0.68 || (wetEtaSec !== null && wetEtaSec <= 20)) return 'wet';
+    if (this.trackWetness >= 0.28 || (interEtaSec !== null && interEtaSec <= 22) || peakWetIn24s >= 0.30) {
+      return 'inter';
+    }
+    if (this.trackWetness >= 0.20 && (dryEtaSec === null || dryEtaSec > 16)) {
+      return 'inter';
+    }
     if (lapsRemaining <= 2) return 'soft';
     if (lapsRemaining <= 5) return 'medium';
     return 'hard';
   }
 
   private getWeatherForecastWindows(): WeatherForecastWindow[] {
-    const circuitDef = CIRCUITS[this.config.circuitId];
-    const lapSec = Math.max(25, circuitDef.targetLapTimeSec);
-    const curLap = Math.min(this.playerAgent?.lap ?? 1, this.config.laps);
+    const out: WeatherForecastWindow[] = [];
+    const { interEtaSec, wetEtaSec, dryEtaSec } = this.simulateWeatherCrossovers(120);
+
+    const slickForRemaining = (): TireCompound => {
+      const rem = Math.max(0, this.config.laps - (this.playerAgent?.lap ?? 1));
+      if (rem <= 2) return 'soft';
+      if (rem <= 5) return 'medium';
+      return 'hard';
+    };
+
+    const compoundAtWetness = (wet: number): TireCompound =>
+      wet >= 0.68 ? 'wet' : wet >= 0.26 ? 'inter' : slickForRemaining();
 
     if (this.isMultiplayer) {
       if (!this.mpNextWeatherPhase) return [];
-      const eta = Math.max(0, Math.round(this.mpWeatherCountdownSec));
+      const eta = Math.max(1, Math.round(this.mpWeatherCountdownSec));
       const nextPh = this.mpNextWeatherPhase;
-      return [
-        {
-          phase: nextPh,
-          startsInSec: eta,
-          estimatedLap: Math.min(this.config.laps, Math.max(curLap, Math.round(curLap + eta / lapSec))),
-          durationSec: 45,
-          rainChancePct:
-            nextPh === 'heavy_rain' ? 95 : nextPh === 'light_rain' ? 85 : nextPh === 'overcast' ? 45 : 10,
-          recommendedCompound:
-            nextPh === 'heavy_rain' ? 'wet' : nextPh === 'light_rain' ? 'inter' : 'medium',
-        },
-      ];
+      const wetAfterLag = (() => {
+        let w = this.trackWetness;
+        const sampleEnd = Math.min(120, eta + 14);
+        for (let t = 1; t <= sampleEnd; t++) {
+          const ph = t < eta ? this.weatherPhase : nextPh;
+          const p = this.getWeatherSurfaceParams(ph, w);
+          w = THREE.MathUtils.damp(w, p.targetWet, p.wetRate, 1.0);
+        }
+        return w;
+      })();
+      const note =
+        nextPh === 'heavy_rain'
+          ? this.weatherPhase === 'light_rain'
+            ? 'Intensifying'
+            : 'Rain'
+          : nextPh === 'light_rain'
+            ? 'Rain'
+            : this.trackWetness >= 0.26
+              ? 'Drying'
+              : 'Next';
+      out.push({
+        phase: nextPh,
+        startsInSec: eta,
+        estimatedLap: this.estimateArrivalLap(eta),
+        durationSec: 45,
+        rainChancePct:
+          nextPh === 'heavy_rain' ? 95 : nextPh === 'light_rain' ? 85 : nextPh === 'overcast' ? 45 : 10,
+        recommendedCompound: compoundAtWetness(wetAfterLag),
+        note,
+      });
+      if (this.trackWetness >= 0.26 && dryEtaSec !== null && (nextPh === 'clear' || nextPh === 'overcast')) {
+        out.push({
+          phase: 'clear',
+          startsInSec: dryEtaSec,
+          estimatedLap: this.estimateArrivalLap(dryEtaSec),
+          durationSec: 60,
+          rainChancePct: 10,
+          recommendedCompound: slickForRemaining(),
+          note: 'Slicks',
+        });
+      }
+      return out.slice(0, 2);
     }
 
     if (this.config.weatherPreset !== 'dynamic' || this.weatherPlan.length === 0) {
-      return [];
+      // Static weather: still show drying/wetting crossover if surface is transitioning
+      if (this.trackWetness >= 0.26 && dryEtaSec !== null && (this.weatherPhase === 'clear' || this.weatherPhase === 'overcast')) {
+        out.push({
+          phase: 'clear',
+          startsInSec: dryEtaSec,
+          estimatedLap: this.estimateArrivalLap(dryEtaSec),
+          durationSec: 60,
+          rainChancePct: 8,
+          recommendedCompound: slickForRemaining(),
+          note: 'Slicks',
+        });
+      }
+      return out;
     }
 
-    const out: WeatherForecastWindow[] = [];
+    // Build physics-simulated upcoming weather & surface crossover windows (skipping redundant overcast noise when rain sits right behind it)
     let accSec = Math.max(0, this.weatherTimer);
+    let simWet = this.trackWetness;
+    // Advance simWet through current remaining segment
+    for (let t = 0; t < Math.floor(accSec); t++) {
+      const p = this.getWeatherSurfaceParams(this.weatherPhase, simWet);
+      simWet = THREE.MathUtils.damp(simWet, p.targetWet, p.wetRate, 1.0);
+    }
+
     for (let i = this.weatherPlanIdx + 1; i < this.weatherPlan.length && out.length < 2; i++) {
       const seg = this.weatherPlan[i];
-      const startsInSec = Math.max(1, Math.round(accSec));
-      const estLap = Math.min(
-        this.config.laps,
-        Math.max(curLap, Math.round(curLap + startsInSec / lapSec))
-      );
-      const recComp: TireCompound =
-        seg.phase === 'heavy_rain'
-          ? 'wet'
-          : seg.phase === 'light_rain'
-            ? 'inter'
-            : seg.phase === 'overcast'
-              ? this.trackWetness > 0.3
-                ? 'inter'
-                : 'medium'
-              : 'medium';
-      out.push({
-        phase: seg.phase,
-        startsInSec,
-        estimatedLap: estLap,
-        durationSec: Math.round(seg.durationSec),
-        rainChancePct: seg.rainChancePct,
-        recommendedCompound: recComp,
-      });
+      const segStart = Math.max(1, Math.round(accSec));
+      const nextSeg = this.weatherPlan[i + 1];
+
+      // Skip brief lead-in overcast when rain is immediately behind it so the radar highlights the real rain front
+      const isBriefLeadOvercast =
+        seg.phase === 'overcast' &&
+        (this.weatherPhase === 'clear' || this.weatherPhase === 'overcast') &&
+        nextSeg &&
+        (nextSeg.phase === 'light_rain' || nextSeg.phase === 'heavy_rain') &&
+        seg.durationSec <= 40;
+
+      // Advance surface wetness ~14s into this segment to reflect true grip level
+      let segMidWet = simWet;
+      const sampleSteps = Math.min(Math.round(seg.durationSec), 18);
+      for (let t = 0; t < sampleSteps; t++) {
+        const p = this.getWeatherSurfaceParams(seg.phase, segMidWet);
+        segMidWet = THREE.MathUtils.damp(segMidWet, p.targetWet, p.wetRate, 1.0);
+      }
+
+      if (!isBriefLeadOvercast) {
+        let note = out.length === 0 ? 'Next' : 'Later';
+        let recComp = compoundAtWetness(segMidWet);
+        let displayEta = segStart;
+
+        if (seg.phase === 'heavy_rain') {
+          note = this.weatherPhase === 'light_rain' ? 'Heavy' : 'Storm';
+          if (wetEtaSec !== null && wetEtaSec >= segStart - 4 && wetEtaSec <= segStart + 25) {
+            displayEta = segStart;
+          }
+          recComp = 'wet';
+        } else if (seg.phase === 'light_rain') {
+          note = this.weatherPhase === 'heavy_rain' ? 'Easing' : 'Rain';
+          recComp = 'inter';
+        } else if (this.trackWetness >= 0.24 && (seg.phase === 'clear' || seg.phase === 'overcast')) {
+          note = segMidWet < 0.20 ? 'Slicks' : 'Drying';
+          if (dryEtaSec !== null && dryEtaSec > segStart && dryEtaSec <= segStart + seg.durationSec + 20) {
+            displayEta = dryEtaSec;
+            recComp = slickForRemaining();
+          }
+        }
+
+        // Keep ETA honest with physical Inter crossover if dry right now and rain is imminent
+        if (this.trackWetness < 0.28 && seg.phase === 'light_rain' && interEtaSec !== null && interEtaSec > displayEta) {
+          displayEta = Math.round((displayEta + interEtaSec) * 0.5);
+        }
+
+        out.push({
+          phase: seg.phase,
+          startsInSec: displayEta,
+          estimatedLap: this.estimateArrivalLap(displayEta),
+          durationSec: Math.round(seg.durationSec),
+          rainChancePct: seg.rainChancePct,
+          recommendedCompound: recComp,
+          note,
+        });
+      }
+
+      for (let t = 0; t < Math.floor(seg.durationSec); t++) {
+        const p = this.getWeatherSurfaceParams(seg.phase, simWet);
+        simWet = THREE.MathUtils.damp(simWet, p.targetWet, p.wetRate, 1.0);
+      }
       accSec += seg.durationSec;
     }
     return out;
@@ -1400,8 +1576,14 @@ export class RaceEngine {
         ? `Mandatory stop open at ${this.playerAgent.team.shortName} bay.`
         : `Next tire set ${TIRE_COMPOUND_SPECS[this.nextPitCompound].label} ready.`;
 
+    const forecastList = this.getWeatherForecastWindows();
+    const leadForecast = forecastList[0];
+    const radarSummary = leadForecast
+      ? `Radar: ${leadForecast.phase === 'heavy_rain' ? 'heavy rain' : leadForecast.phase === 'light_rain' ? 'light rain' : leadForecast.note === 'Slicks' ? 'dry line crossover' : leadForecast.phase} in ~${leadForecast.startsInSec}s (L${leadForecast.estimatedLap}), call ${TIRE_COMPOUND_SPECS[leadForecast.recommendedCompound].label}.`
+      : `Radar: ${this.weatherPhase === 'clear' ? 'clear' : this.weatherPhase.replace('_', ' ')} holding steady.`;
+
     this.pushRadio('driver', `DRIVER · ${this.playerAgent.code}`, 'Radio check. Give me tire, weather, and pit status.');
-    this.pendingEngineerReplyText = `Copy! ${TIRE_COMPOUND_SPECS[pCar.tires.compound].short} tires at ${tireLife}%, track ${wetPct}% wet. ${pitNote}`;
+    this.pendingEngineerReplyText = `Copy! ${TIRE_COMPOUND_SPECS[pCar.tires.compound].short} tires at ${tireLife}%, track ${wetPct}% wet. ${radarSummary} ${pitNote}`;
     this.pendingEngineerReplyTimer = 1.9;
   }
 
@@ -1930,6 +2112,10 @@ export class RaceEngine {
 
   public triggerPitRelease() {
     if (this.pitGuidedStage === 'ready_release') {
+      if (!this.assists.muted) {
+        this.audio.playPitReleaseChirp();
+      }
+      this.inputManager.triggerHaptics(this.assists, 0.24, 0.16, 48, true);
       this.completePitRelease(false);
     } else if (this.pitGuidedStage === 'box') {
       this.pitEarlyHoldTimer = 0.85;
@@ -3213,15 +3399,30 @@ export class RaceEngine {
         blockingLat = otherTrackLat;
       }
 
-      // Maintain clean door-to-door racing room if overlapping alongside another car
-      if (Math.abs(fwdDist) < 5.0 && Math.abs(relLat) < 3.2) {
-        const pushAway = relLat >= 0 ? -1 : 1;
-        const safeSide = THREE.MathUtils.clamp(
-          otherTrackLat + pushAway * 2.95,
-          -maxSafeEdge,
-          maxSafeEdge
-        );
-        desiredLane = safeSide;
+      // Maintain clean door-to-door racing room without pinching opponents against track edges
+      if (Math.abs(fwdDist) < 5.6 && Math.abs(relLat) < 3.45) {
+        const rightCandidate = otherTrackLat + 3.05;
+        const leftCandidate = otherTrackLat - 3.05;
+        const rightValid = rightCandidate <= maxSafeEdge;
+        const leftValid = leftCandidate >= -maxSafeEdge;
+        let safeSide = agent.aiLaneOffset;
+
+        if (relLat >= 0 && leftValid) {
+          safeSide = leftCandidate;
+        } else if (relLat < 0 && rightValid) {
+          safeSide = rightCandidate;
+        } else if (leftValid) {
+          safeSide = leftCandidate;
+        } else if (rightValid) {
+          safeSide = rightCandidate;
+        } else {
+          // Track edge pinched on the preferred side: yield toward whichever edge gives greater separation
+          const sepLeft = Math.abs(-maxSafeEdge - otherTrackLat);
+          const sepRight = Math.abs(maxSafeEdge - otherTrackLat);
+          safeSide = sepRight >= sepLeft ? maxSafeEdge : -maxSafeEdge;
+        }
+
+        desiredLane = THREE.MathUtils.clamp(safeSide, -maxSafeEdge, maxSafeEdge);
         battling = true;
         sideBySide = true;
       }
@@ -3267,10 +3468,11 @@ export class RaceEngine {
       }
     }
 
-    // Defensive logic: if player is attacking closely from behind, cover the inside cleanly (only if not overlapping)
+    // Defensive logic: only cover inside on straights when attacker is clearly behind (never chop across overlapping or rapidly closing cars)
     if (
       !battling &&
       !isLimpMode &&
+      curSample.curvature < 0.045 &&
       this.playerAgent &&
       !this.playerAgent.car.retired &&
       !this.playerAgent.car.inPitLane
@@ -3279,7 +3481,14 @@ export class RaceEngine {
       const pFwdDist = _v1.dot(curSample.tangent);
       const pRelLat = _v1.dot(curSample.right);
       const pSpeed = this.playerAgent.car.velocity.length();
-      if (pFwdDist < -2.6 && pFwdDist > -20 && pSpeed > speedMs - 1.5 && Math.abs(pRelLat) < 6.5) {
+      const closingFast = pSpeed - speedMs > 9.5;
+      if (
+        pFwdDist < -8.5 &&
+        pFwdDist > -22 &&
+        !closingFast &&
+        pSpeed > speedMs - 1.5 &&
+        Math.abs(pRelLat) < 6.5
+      ) {
         const nextTurn = samples[(curIdx + 14) % total];
         const insideSign =
           Math.abs(nextTurn.signedCurvature) > 0.025
@@ -3296,7 +3505,7 @@ export class RaceEngine {
       }
     }
 
-    agent.aiLaneOffset = THREE.MathUtils.damp(agent.aiLaneOffset, desiredLane, 4.8, dt);
+    agent.aiLaneOffset = THREE.MathUtils.damp(agent.aiLaneOffset, desiredLane, sideBySide ? 6.4 : 4.8, dt);
 
     // Interpolate lookahead point and lateral normal smoothly to match human steering continuity
     _v2.lerpVectors(steerSampleA.point, steerSampleB.point, lookFrac);
@@ -3357,10 +3566,10 @@ export class RaceEngine {
     // Apply forward traffic braking & safe gap control so AI never rams cars from behind
     let trafficBlocked = false;
     if (blockingAgent) {
-      const lateralClear = Math.abs(blockingLat - myTrackLat) >= 2.25;
-      if (!lateralClear || curSample.curvature >= 0.085) {
+      const lateralClear = Math.abs(blockingLat - myTrackLat) >= 2.65;
+      if (!lateralClear || curSample.curvature >= 0.075) {
         const otherSpeed = Math.max(0, blockingAgent.car.velocity.dot(curSample.tangent));
-        const safeGap = 4.6 + THREE.MathUtils.clamp(speedMs / 75, 0, 1) * 4.2;
+        const safeGap = 5.2 + THREE.MathUtils.clamp(speedMs / 75, 0, 1) * 4.4;
         const effectiveDist = Math.max(0, closestBlockDist - safeGap);
         const followBrakeDecel = Math.max(10.5, brakeDecelCap * 0.86);
         const safeFollowSpeed =
@@ -3547,7 +3756,7 @@ export class RaceEngine {
 
             const impactMag = Math.abs(relVn);
             if (impactMag > 2.8) {
-              if (impactMag > 5.4) {
+              if (impactMag > 6.2) {
                 // Apply identical directional crash damage to BOTH cars (AI can still DNF in Friends Non-DNF mode)
                 const aRetired = applyCollisionDamage(
                   a,
@@ -3574,17 +3783,26 @@ export class RaceEngine {
                 }
               }
 
-              // FIA Stewards Collision Fault Evaluation (without interrupting race via Safety Car)
+              // Grant forced-off track limits grace window on any meaningful AI wheel-to-wheel contact
+              if (
+                impactMag > 3.6 &&
+                (ra.isPlayer || rb.isPlayer) &&
+                this.racePhase === 'racing'
+              ) {
+                this.forcedOffGraceTimer = Math.max(this.forcedOffGraceTimer, 4.0);
+              }
+
+              // Symmetric FIA Stewards Collision Fault Evaluation (vector lateral convergence + true rear-end check)
               if (
                 impactMag > 4.6 &&
                 (ra.isPlayer || rb.isPlayer) &&
                 this.racePhase === 'racing' &&
-                this.raceElapsed > 2.2 &&
+                this.raceElapsed > 2.5 &&
                 this.config.mode !== 'test_drive'
               ) {
                 const pairKey = ra.id < rb.id ? `${ra.id}_${rb.id}` : `${rb.id}_${ra.id}`;
                 const lastEval = this.stewardPairCooldowns.get(pairKey) ?? -99;
-                if (this.raceElapsed - lastEval > 3.5) {
+                if (this.raceElapsed - lastEval > 3.8) {
                   this.stewardPairCooldowns.set(pairKey, this.raceElapsed);
                   const playerSide = ra.isPlayer ? ra : rb;
                   const aiSide = ra.isPlayer ? rb : ra;
@@ -3593,23 +3811,69 @@ export class RaceEngine {
                   const pSpd = playerSide.car.velocity.length();
                   const aiSpd = aiSide.car.velocity.length();
 
-                  const playerFault =
-                    (pLocalFront > 0.42 && pSpd > aiSpd + 1.8) ||
-                    (impactMag > 6.0 &&
-                      pLocalFront > 0.22 &&
-                      playerSide.totalProgress <= aiSide.totalProgress + 0.004);
-                  const aiFault = aiLocalFront > 0.44 && aiSpd > pSpd + 1.8;
+                  const trackSample = this.track.samples[playerSide.car.lastSampleIdx] ?? this.track.samples[0];
+                  const tRight = trackSample.right;
+                  const latToAi =
+                    (aiSide.car.position.x - playerSide.car.position.x) * tRight.x +
+                    (aiSide.car.position.z - playerSide.car.position.z) * tRight.z;
+                  const latSign = latToAi >= 0 ? 1 : -1;
 
-                  if (playerFault) {
-                    const penSec = impactMag >= 8.2 ? 10 : 5;
+                  const pLatVel =
+                    playerSide.car.velocity.x * tRight.x + playerSide.car.velocity.z * tRight.z;
+                  const aiLatVel =
+                    aiSide.car.velocity.x * tRight.x + aiSide.car.velocity.z * tRight.z;
+
+                  // Positive = moving laterally INTO the other car's line
+                  const pMoveTowardAi = pLatVel * latSign;
+                  const aiMoveTowardPlayer = -aiLatVel * latSign;
+
+                  // True rear-end: clear nose-into-gearbox impact with meaningful closing speed while lead car holds line
+                  const aiRearEndedPlayer =
+                    aiLocalFront > 0.56 && pLocalFront < -0.22 && aiSpd > pSpd + 2.0;
+                  const playerRearEndedAi =
+                    pLocalFront > 0.64 &&
+                    aiLocalFront < -0.25 &&
+                    pSpd > aiSpd + 3.4 &&
+                    aiMoveTowardPlayer < 2.0;
+
+                  // Unsafe lateral chop / swerving into opponent's established lane
+                  const aiChoppedPlayer =
+                    aiMoveTowardPlayer > 2.0 && aiMoveTowardPlayer > pMoveTowardAi + 1.3;
+                  const playerChoppedAi =
+                    pMoveTowardAi > 3.8 &&
+                    pMoveTowardAi > aiMoveTowardPlayer + 2.6 &&
+                    Math.abs(pLocalFront) < 0.58;
+
+                  if ((aiRearEndedPlayer || aiChoppedPlayer) && !playerRearEndedAi) {
+                    const aiPenSec = impactMag >= 9.2 ? 10 : 5;
+                    aiSide.stewardPenaltiesSec += aiPenSec;
+                    this.pushStewardBanner(
+                      'NO FURTHER ACTION',
+                      `${aiSide.code} handed +${aiPenSec}s penalty for causing collision`,
+                      0,
+                      'cleared',
+                      `${aiSide.code} +${aiPenSec}s for contact (NFA)`
+                    );
+                    this.recordHighlight(
+                      `Contact by ${aiSide.code} (NFA)`,
+                      this.raceElapsed,
+                      'incident'
+                    );
+                    this.pushRadio(
+                      'engineer',
+                      'RACE ENGINEER',
+                      `Stewards penalized ${aiSide.code} +${aiPenSec}s for hitting us. No penalty on our side.`
+                    );
+                  } else if (playerRearEndedAi && impactMag > 6.2) {
+                    const penSec = impactMag >= 10.5 ? 10 : 5;
                     this.stewardPenaltySec += penSec;
                     this.penaltiesSec += penSec;
                     this.pushStewardBanner(
                       `+${penSec}s TIME PENALTY`,
-                      `Causing a collision with ${aiSide.code} (${aiSide.name})`,
+                      `Rear-end collision with ${aiSide.code} (${aiSide.name})`,
                       penSec,
                       'penalty',
-                      `+${penSec}s Causing collision w/ ${aiSide.code}`
+                      `+${penSec}s Rear-end w/ ${aiSide.code}`
                     );
                     this.recordHighlight(
                       `Contact w/ ${aiSide.code} (+${penSec}s)`,
@@ -3619,28 +3883,34 @@ export class RaceEngine {
                     this.pushRadio(
                       'engineer',
                       'RACE ENGINEER',
-                      `FIA Stewards gave us a +${penSec}s penalty for contact with ${aiSide.code}. Keep it clean!`
+                      `FIA Stewards gave us a +${penSec}s penalty for rear-ending ${aiSide.code}. Keep it clean!`
                     );
-                  } else if (aiFault) {
-                    aiSide.stewardPenaltiesSec += 5;
+                  } else if (playerChoppedAi && impactMag > 6.8) {
+                    this.stewardPenaltySec += 5;
+                    this.penaltiesSec += 5;
                     this.pushStewardBanner(
-                      'NO FURTHER ACTION',
-                      `${aiSide.code} handed +5s penalty for rear-end contact`,
-                      0,
-                      'cleared',
-                      `${aiSide.code} +5s for contact (NFA)`
+                      '+5s TIME PENALTY',
+                      `Causing a collision with ${aiSide.code} (${aiSide.name})`,
+                      5,
+                      'penalty',
+                      `+5s Unsafe move w/ ${aiSide.code}`
                     );
                     this.recordHighlight(
-                      `Contact by ${aiSide.code} (NFA)`,
+                      `Contact w/ ${aiSide.code} (+5s)`,
                       this.raceElapsed,
                       'incident'
                     );
+                    this.pushRadio(
+                      'engineer',
+                      'RACE ENGINEER',
+                      `Stewards noted an unsafe lateral move on ${aiSide.code}: +5s penalty.`
+                    );
                   } else if (impactMag > 5.8) {
                     this.pushStewardBanner(
-                      'INCIDENT NOTED',
+                      'NO FURTHER ACTION',
                       `Wheel-to-wheel contact with ${aiSide.code} — Racing incident`,
                       0,
-                      'warning'
+                      'cleared'
                     );
                   }
                 }
@@ -5078,6 +5348,22 @@ export class RaceEngine {
         this.requestPitStop();
       }
     }
+    if (
+      polled.pitReleasePress &&
+      (this.pitGuidedStage === 'ready_release' || this.pitGuidedStage === 'box')
+    ) {
+      this.triggerPitRelease();
+    } else if (
+      polled.ersJustPressed &&
+      this.racePhase === 'racing' &&
+      this.playerAgent &&
+      !this.playerAgent.car.retired &&
+      this.playerAgent.car.ersBattery > 3
+    ) {
+      if (!this.assists.muted) {
+        this.audio.playErsEngageChirp();
+      }
+    }
     if (polled.radioTrigger) {
       this.triggerDriverRadio();
     }
@@ -5114,6 +5400,9 @@ export class RaceEngine {
         if (this.stewardBannerTimer <= 0) {
           this.stewardBanner = null;
         }
+      }
+      if (this.forcedOffGraceTimer > 0) {
+        this.forcedOffGraceTimer = Math.max(0, this.forcedOffGraceTimer - dt);
       }
       if (this.aiDnfRadioCooldown > 0) {
         this.aiDnfRadioCooldown = Math.max(0, this.aiDnfRadioCooldown - dt);
@@ -5430,16 +5719,21 @@ export class RaceEngine {
                 }
               }
 
-              // FIA Track Limits Warning & Penalty System (2 warnings -> +5s penalty)
+              // FIA Track Limits Warning & Penalty System (paused after being forced off by AI contact)
+              const playerCurSample =
+                this.track.samples[agent.car.lastSampleIdx] ?? this.track.samples[0];
+              const isHighSpeedCut =
+                agent.car.velocity.length() > 32 && playerCurSample.curvature > 0.03;
               if (
                 !agent.car.retired &&
                 agent.car.offTrack &&
+                this.forcedOffGraceTimer <= 0 &&
                 agent.car.velocity.length() > 28 &&
                 this.racePhase === 'racing' &&
                 this.config.mode !== 'test_drive'
               ) {
-                this.offTrackAccum += subDt;
-                if (this.offTrackAccum > 1.85) {
+                this.offTrackAccum += isHighSpeedCut ? subDt * 1.15 : subDt * 0.65;
+                if (this.offTrackAccum > 2.15) {
                   this.offTrackAccum = 0;
                   this.trackLimitsWarnings += 1;
                   if (this.trackLimitsWarnings < 3) {
@@ -5463,7 +5757,7 @@ export class RaceEngine {
                   }
                 }
               } else {
-                this.offTrackAccum = Math.max(0, this.offTrackAccum - subDt * 0.5);
+                this.offTrackAccum = Math.max(0, this.offTrackAccum - subDt * 0.65);
               }
 
               // Audio continuous update (when retired/DNF, follow active spectator car audio if running)
@@ -5937,21 +6231,55 @@ export class RaceEngine {
         const forecastList = this.getWeatherForecastWindows();
         const nextFront = forecastList[0];
 
+        const alertCross = this.simulateWeatherCrossovers(60);
+        const rainAlertKey = nextFront
+          ? `${this.isMultiplayer ? 'mp' : this.weatherPlanIdx}_${nextFront.phase}_${Math.floor(nextFront.startsInSec / 10)}`
+          : '';
+
         if (
           nextFront &&
-          (nextFront.phase === 'light_rain' || nextFront.phase === 'heavy_rain') &&
-          nextFront.startsInSec <= 24 &&
-          this.weatherAlertIdx !== this.weatherPlanIdx + 1 &&
-          onSlicks &&
+          nextFront.phase === 'heavy_rain' &&
+          nextFront.startsInSec <= 26 &&
+          this.lastWeatherAlertKey !== rainAlertKey &&
+          pCar.tires.compound !== 'wet' &&
           lapsRemaining >= 1
         ) {
-          this.weatherAlertIdx = this.weatherPlanIdx + 1;
-          const compLabel =
-            nextFront.phase === 'heavy_rain' ? 'Full Wet' : 'Intermediate';
+          this.lastWeatherAlertKey = rainAlertKey;
           this.pushRadio(
             'engineer',
             'RACE ENGINEER',
-            `Weather radar: ${nextFront.phase === 'heavy_rain' ? 'heavy rain' : 'light rain'} arriving in ~${nextFront.startsInSec}s (Lap ${nextFront.estimatedLap}). Prepare pit call for ${compLabel}s.`
+            `Weather radar: heavy rain arriving in ~${nextFront.startsInSec}s (Lap ${nextFront.estimatedLap}). ${onGroovedWet ? 'Switch from Inters to Full Wets.' : 'Prepare pit call for Full Wets.'}`
+          );
+        } else if (
+          nextFront &&
+          nextFront.phase === 'light_rain' &&
+          nextFront.startsInSec <= 26 &&
+          this.lastWeatherAlertKey !== rainAlertKey &&
+          onSlicks &&
+          lapsRemaining >= 1
+        ) {
+          this.lastWeatherAlertKey = rainAlertKey;
+          this.pushRadio(
+            'engineer',
+            'RACE ENGINEER',
+            `Weather radar: light rain arriving in ~${nextFront.startsInSec}s (Lap ${nextFront.estimatedLap}). Prepare pit call for Intermediates.`
+          );
+        } else if (
+          onGroovedWet &&
+          alertCross.dryEtaSec !== null &&
+          alertCross.dryEtaSec <= 18 &&
+          (this.weatherPhase === 'clear' || this.weatherPhase === 'overcast') &&
+          (!nextFront || nextFront.phase === 'clear' || nextFront.phase === 'overcast') &&
+          !this.dryingRadioSent &&
+          lapsRemaining >= 1
+        ) {
+          this.dryingRadioSent = true;
+          const dryLap = this.estimateArrivalLap(alertCross.dryEtaSec);
+          const recSlick = TIRE_COMPOUND_SPECS[this.getRecommendedCompound(lapsRemaining)].label;
+          this.pushRadio(
+            'engineer',
+            'RACE ENGINEER',
+            `Track dries to slick crossover in ~${alertCross.dryEtaSec}s (Lap ${dryLap}). Box for ${recSlick}s when ready.`
           );
         } else if (
           onGroovedWet &&
@@ -5962,17 +6290,20 @@ export class RaceEngine {
           lapsRemaining >= 1
         ) {
           this.dryingRadioSent = true;
+          const recSlick = TIRE_COMPOUND_SPECS[this.getRecommendedCompound(lapsRemaining)].label;
           this.pushRadio(
             'engineer',
             'RACE ENGINEER',
-            'Dry line is emerging and radar stays clear. Pit window open to switch onto slick tires.'
+            `Dry line is established and radar stays clear. Box for ${recSlick}s now.`
           );
-        } else if (this.rainIntensity > 0.25 && onSlicks && !this.rainRadioSent) {
+        } else if (this.rainIntensity > 0.20 && onSlicks && !this.rainRadioSent) {
           this.rainRadioSent = true;
+          const recWet =
+            alertCross.wetEtaSec !== null && alertCross.wetEtaSec <= 14 ? 'Full Wet' : 'Intermediate';
           this.pushRadio(
             'engineer',
             'RACE ENGINEER',
-            'Rain arriving on track! Slicks are aquaplaning — box for Intermediate or Wet tires.'
+            `Rain is hitting the surface now — slicks are losing grip. Box for ${recWet} tires.`
           );
         } else if (onGroovedWet && pMetrics.isOverheating && !this.overheatRadioSent) {
           this.overheatRadioSent = true;

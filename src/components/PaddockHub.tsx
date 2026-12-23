@@ -882,7 +882,7 @@ export default function PaddockHub({
           </div>
 
           {/* Zone 2: Clean single-line navigation links */}
-          <nav className="flex items-center gap-6 text-sm font-medium">
+          <nav data-gamepad-tabs="primary" className="flex items-center gap-6 text-sm font-medium">
             {[
               { id: 'quick_gp', label: 'Quick GP', isActive: activeTab === 'quick_gp' },
               {
@@ -911,6 +911,7 @@ export default function PaddockHub({
             ].map((tab) => (
               <button
                 key={tab.id}
+                data-active={tab.isActive && !inspectCarOnly ? 'true' : 'false'}
                 onClick={() => {
                   setInspectCarOnly(false);
                   setActiveTab(tab.id as HubTab);

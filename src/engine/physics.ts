@@ -228,14 +228,15 @@ export function applyCollisionDamage(
   localSide: number,
   disableDnf = false
 ): boolean {
-  if (car.retired || impactMag <= 5.4) return false;
+  if (car.retired || impactMag <= 6.2) return false;
 
-  if (impactMag > 8.0 && car.impactCooldown <= 0) {
+  if (impactMag > 9.4 && car.impactCooldown <= 0) {
     car.severeImpactCount += 1;
-    car.impactCooldown = 1.1;
+    car.impactCooldown = 1.6;
   }
 
-  const dmgAmount = THREE.MathUtils.clamp((impactMag - 4.7) * 1.85, 1.5, 33);
+  // ~32% tougher chassis, wings, floor, suspension, and power unit
+  const dmgAmount = THREE.MathUtils.clamp((impactMag - 5.4) * 1.26, 1.0, 24);
 
   if (localFront < -0.25) {
     if (localSide <= 0.1) {
@@ -244,28 +245,28 @@ export function applyCollisionDamage(
     if (localSide >= -0.1) {
       car.damage.frontWingLeft = Math.max(0, car.damage.frontWingLeft - dmgAmount);
     }
-    car.damage.suspension = Math.max(0, car.damage.suspension - dmgAmount * 0.44);
-    car.damage.floor = Math.max(0, car.damage.floor - dmgAmount * 0.2);
+    car.damage.suspension = Math.max(0, car.damage.suspension - dmgAmount * 0.42);
+    car.damage.floor = Math.max(0, car.damage.floor - dmgAmount * 0.18);
   } else if (localFront > 0.35) {
-    car.damage.rearWing = Math.max(0, car.damage.rearWing - dmgAmount * 0.8);
-    car.damage.powerUnit = Math.max(0, car.damage.powerUnit - dmgAmount * 0.42);
-    car.damage.suspension = Math.max(0, car.damage.suspension - dmgAmount * 0.22);
+    car.damage.rearWing = Math.max(0, car.damage.rearWing - dmgAmount * 0.78);
+    car.damage.powerUnit = Math.max(0, car.damage.powerUnit - dmgAmount * 0.4);
+    car.damage.suspension = Math.max(0, car.damage.suspension - dmgAmount * 0.2);
   } else {
-    car.damage.floor = Math.max(0, car.damage.floor - dmgAmount * 0.46);
-    car.damage.suspension = Math.max(0, car.damage.suspension - dmgAmount * 0.4);
-    car.damage.powerUnit = Math.max(0, car.damage.powerUnit - dmgAmount * 0.22);
+    car.damage.floor = Math.max(0, car.damage.floor - dmgAmount * 0.44);
+    car.damage.suspension = Math.max(0, car.damage.suspension - dmgAmount * 0.38);
+    car.damage.powerUnit = Math.max(0, car.damage.powerUnit - dmgAmount * 0.2);
     if (localSide > 0) {
-      car.damage.frontWingLeft = Math.max(0, car.damage.frontWingLeft - dmgAmount * 0.22);
+      car.damage.frontWingLeft = Math.max(0, car.damage.frontWingLeft - dmgAmount * 0.2);
     } else {
-      car.damage.frontWingRight = Math.max(0, car.damage.frontWingRight - dmgAmount * 0.22);
+      car.damage.frontWingRight = Math.max(0, car.damage.frontWingRight - dmgAmount * 0.2);
     }
   }
 
-  // First serious crash protection: car enters limp-mode rather than instant DNF
-  if (car.severeImpactCount <= 1) {
-    car.damage.powerUnit = Math.max(28, car.damage.powerUnit);
-    car.damage.suspension = Math.max(26, car.damage.suspension);
-    car.damage.floor = Math.max(28, car.damage.floor);
+  // Protect car through the first two severe crashes (recoverable limp-mode instead of early DNF)
+  if (car.severeImpactCount <= 2) {
+    car.damage.powerUnit = Math.max(26, car.damage.powerUnit);
+    car.damage.suspension = Math.max(24, car.damage.suspension);
+    car.damage.floor = Math.max(26, car.damage.floor);
     return false;
   }
 
@@ -283,15 +284,16 @@ export function applyCollisionDamage(
       car.damage.powerUnit) /
     6;
 
-  if (car.damage.powerUnit <= 6) {
+  // Only retire on extreme repeat severe hits
+  if (car.damage.powerUnit <= 4 && car.severeImpactCount >= 3) {
     car.retired = true;
     car.dnfReason = 'Power Unit Failure';
-  } else if (car.damage.suspension <= 6) {
+  } else if (car.damage.suspension <= 4 && car.severeImpactCount >= 3) {
     car.retired = true;
     car.dnfReason = 'Suspension Collapse';
   } else if (
-    (avgHealth < 32 && car.severeImpactCount >= 2) ||
-    (car.severeImpactCount >= 3 && impactMag > 12.0)
+    (avgHealth < 22 && car.severeImpactCount >= 3) ||
+    (car.severeImpactCount >= 4 && impactMag > 13.5)
   ) {
     car.retired = true;
     car.dnfReason = 'Terminal Crash Damage';

@@ -423,8 +423,7 @@ service cloud.firestore {
         && isValidDriverProfile(incoming(), userId)
         && incoming().uid == existing().uid
         && incoming().friendCode == existing().friendCode
-        && incoming().updatedAt == request.time
-        && !incoming().diff(existing()).affectedKeys().hasAny(['uid', 'friendCode']);
+        && incoming().updatedAt == request.time;
       allow delete: if isOwner(userId) && isValidId(userId);
 
       // Live Room Invites addressed to this driver (Owner-Only Read/List/Update/Delete)
@@ -491,7 +490,7 @@ service cloud.firestore {
         && isValidPairId(pairId)
         && (resource == null || request.auth.uid in existing().memberUids);
       allow list: if isSignedIn()
-        && request.auth.uid in existing().memberUids;
+        && request.auth.uid in resource.data.memberUids;
       allow create: if isSignedIn()
         && isValidPairId(pairId)
         && isValidFriendship(incoming(), pairId)

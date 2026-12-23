@@ -268,6 +268,7 @@ export interface WeatherForecastWindow {
   durationSec: number;
   rainChancePct: number;
   recommendedCompound: TireCompound;
+  note?: string;
 }
 
 export interface StewardBanner {

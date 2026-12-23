@@ -49,6 +49,7 @@ import { multiplayerClient } from './store/multiplayerClient';
 import LoginScreen from './components/LoginScreen';
 import PaddockHub, { HubTab } from './components/PaddockHub';
 import RaceHUD from './components/RaceHUD';
+import GamepadUINavigator from './components/GamepadUINavigator';
 import { useFullscreen } from './utils/fullscreen';
 
 const GUEST_SESSION_KEY = 'apex_gp_guest_mode_v1';
@@ -833,12 +834,19 @@ export default function App() {
 
   if (!firebaseUser && !isGuestMode) {
     return (
-      <LoginScreen
-        onPreferredNameOnSignup={(name) => {
-          pendingSignupNameRef.current = name;
-        }}
-        onPlayAsGuest={handleEnterGuestMode}
-      />
+      <>
+        <LoginScreen
+          onPreferredNameOnSignup={(name) => {
+            pendingSignupNameRef.current = name;
+          }}
+          onPlayAsGuest={handleEnterGuestMode}
+        />
+        <GamepadUINavigator
+          mapping={assists.gamepadMapping}
+          deadzone={assists.gamepadDeadzone}
+          muted={assists.muted}
+        />
+      </>
     );
   }
 
@@ -891,38 +899,45 @@ export default function App() {
   if (activeRace) {
     const upgrades = getUpgradeMultipliers(career, activeRace.mode === 'career_race');
     return (
-      <RaceHUD
-        key={raceSessionKey}
-        config={activeRace}
-        upgrades={upgrades}
-        assists={assists}
-        localUid={accountMeta?.uid}
-        unlockedAchievements={career.achievements}
-        onUnlockAchievements={handleUnlockAchievements}
-        onUpdateAssists={handleUpdateAssists}
-        onRaceFinished={handleRaceFinished}
-        onProceedFromQualifying={(gridPosition) => {
-          const targetMode = activeRace.weekendTarget ?? 'quick_race';
-          const gpLaps = activeRace.weekendLaps ?? CIRCUITS[activeRace.circuitId].defaultLaps;
-          handleLaunchConfiguredRace({
-            mode: targetMode,
-            circuitId: activeRace.circuitId,
-            teamId: targetMode === 'career_race' ? careerRef.current.teamId : activeRace.teamId,
-            laps: gpLaps,
-            weatherPreset: activeRace.weatherPreset,
-            startingCompound: activeRace.startingCompound,
-            gridStartPosition: Math.max(1, Math.min(10, gridPosition)),
-            driverName: activeRace.driverName,
-            driverCode: activeRace.driverCode,
-            driverNumber: activeRace.driverNumber,
-            rivalDriverCode:
-              targetMode === 'career_race' ? careerRef.current.rival?.driverCode ?? null : null,
-          });
-        }}
-        onRestartRace={() => setRaceSessionKey((k) => k + 1)}
-        onExitToPaddock={handleExitRace}
-        onReturnToMultiplayerRoom={handleReturnToMultiplayerRoom}
-      />
+      <>
+        <RaceHUD
+          key={raceSessionKey}
+          config={activeRace}
+          upgrades={upgrades}
+          assists={assists}
+          localUid={accountMeta?.uid}
+          unlockedAchievements={career.achievements}
+          onUnlockAchievements={handleUnlockAchievements}
+          onUpdateAssists={handleUpdateAssists}
+          onRaceFinished={handleRaceFinished}
+          onProceedFromQualifying={(gridPosition) => {
+            const targetMode = activeRace.weekendTarget ?? 'quick_race';
+            const gpLaps = activeRace.weekendLaps ?? CIRCUITS[activeRace.circuitId].defaultLaps;
+            handleLaunchConfiguredRace({
+              mode: targetMode,
+              circuitId: activeRace.circuitId,
+              teamId: targetMode === 'career_race' ? careerRef.current.teamId : activeRace.teamId,
+              laps: gpLaps,
+              weatherPreset: activeRace.weatherPreset,
+              startingCompound: activeRace.startingCompound,
+              gridStartPosition: Math.max(1, Math.min(10, gridPosition)),
+              driverName: activeRace.driverName,
+              driverCode: activeRace.driverCode,
+              driverNumber: activeRace.driverNumber,
+              rivalDriverCode:
+                targetMode === 'career_race' ? careerRef.current.rival?.driverCode ?? null : null,
+            });
+          }}
+          onRestartRace={() => setRaceSessionKey((k) => k + 1)}
+          onExitToPaddock={handleExitRace}
+          onReturnToMultiplayerRoom={handleReturnToMultiplayerRoom}
+        />
+        <GamepadUINavigator
+          mapping={assists.gamepadMapping}
+          deadzone={assists.gamepadDeadzone}
+          muted={assists.muted}
+        />
+      </>
     );
   }
 
@@ -988,6 +1003,11 @@ export default function App() {
           </button>
         </div>
       )}
+      <GamepadUINavigator
+        mapping={assists.gamepadMapping}
+        deadzone={assists.gamepadDeadzone}
+        muted={assists.muted}
+      />
     </div>
   );
 }

@@ -9,6 +9,8 @@ export interface PolledInputState {
   shiftDown: boolean;
   drsToggle: boolean;
   ersHold: boolean;
+  ersJustPressed: boolean;
+  pitReleasePress: boolean;
   cameraCycle: boolean;
   pitToggle: boolean;
   pauseToggle: boolean;
@@ -252,6 +254,8 @@ export class InputManager {
     let shiftDown = this.justPressedKey(['KeyQ', 'KeyE', 'ControlLeft', 'ControlRight']);
     let drsToggle = this.justPressedKey(['KeyV']);
     let ersHold = this.isAnyKeyDown(['Space']);
+    let ersJustPressed = this.justPressedKey(['Space']);
+    let pitReleasePress = ersJustPressed;
     let cameraCycle = this.justPressedKey(['KeyC']);
     let pitToggle = this.justPressedKey(['KeyP']);
     let pauseToggle = this.justPressedKey(['Escape']);
@@ -382,10 +386,20 @@ export class InputManager {
       };
 
       // Action buttons: A (0) = Camera, X (2) = Leaderboard, RB/LB = Manual Shifts
-      if (justBtn(map.shiftUpButton)) shiftUp = true;
-      if (justBtn(map.shiftDownButton)) shiftDown = true;
+      if (justBtn(map.shiftUpButton)) {
+        shiftUp = true;
+        pitReleasePress = true;
+      }
+      if (justBtn(map.shiftDownButton)) {
+        shiftDown = true;
+        pitReleasePress = true;
+      }
       if (justBtn(map.drsButton)) drsToggle = true;
       if (pad.buttons[map.ersButton]?.pressed) ersHold = true;
+      if (justBtn(map.ersButton)) {
+        ersJustPressed = true;
+        pitReleasePress = true;
+      }
       if (justBtn(map.cameraButton)) cameraCycle = true;
       if (justBtn(2)) leaderboardToggle = true;
       if (justBtn(map.pauseButton)) pauseToggle = true;
@@ -408,6 +422,8 @@ export class InputManager {
       shiftDown,
       drsToggle,
       ersHold,
+      ersJustPressed,
+      pitReleasePress,
       cameraCycle,
       pitToggle,
       pauseToggle,
