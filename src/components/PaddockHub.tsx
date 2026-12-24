@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  ArrowLeft,
   Check,
   Cloud,
   Copy,
@@ -14,7 +15,6 @@ import {
   Mic,
   Minimize2,
   Newspaper,
-  RotateCcw,
   Search,
   Send,
   Settings,
@@ -63,10 +63,12 @@ import {
   DEFAULT_GAMEPAD_MAPPING,
   generateContractOffers,
   getRnDUpgradeBreakdown,
+  getTeamSpecScore,
   getUpgradeMultipliers,
   sanitizeDriverCode,
   sanitizeDriverNumber,
   signContractOffer,
+  TEAM_RND_FLOORS,
   updateDriverProfile,
 } from '../store/careerStore';
 import {
@@ -218,6 +220,7 @@ export default function PaddockHub({
   const [showSettingsModal, setShowSettingsModal] = useState(false);
   const [showTutorialModal, setShowTutorialModal] = useState(false);
   const autoTutorialCheckedRef = useRef<string | null>(null);
+  const mainScrollRef = useRef<HTMLElement | null>(null);
   const [deletingAccount, setDeletingAccount] = useState(false);
   const [deleteAccountError, setDeleteAccountError] = useState<string | null>(null);
   const [inspectCarOnly, setInspectCarOnly] = useState(false);
@@ -235,6 +238,12 @@ export default function PaddockHub({
       setActiveTab(initialTab);
     }
   }, [initialTab]);
+
+  useEffect(() => {
+    if (mainScrollRef.current) {
+      mainScrollRef.current.scrollTop = 0;
+    }
+  }, [activeTab, careerSubView]);
 
   useEffect(() => {
     onActiveTabChange?.(activeTab);
@@ -1036,20 +1045,21 @@ export default function PaddockHub({
         </div>
       )}
 
-      {/* Main Content Dock (Top-anchored scroll on mobile so nothing clips; bottom-anchored on PC) */}
+      {/* Main Content Dock (justify-start + mt-auto keeps short panels bottom-anchored while tall panels stay fully scrollable to the top) */}
       {!inspectCarOnly && (
         <main
+          ref={mainScrollRef}
           className={
             isMobileHome
               ? 'relative z-10 h-[calc(100%-56px)] flex flex-col justify-start px-3 pt-28 pb-24 overflow-y-auto'
-              : 'relative z-10 h-[calc(100%-65px)] flex flex-col justify-end p-6 overflow-y-auto'
+              : 'relative z-10 h-[calc(100%-65px)] flex flex-col justify-start px-6 pb-6 pt-0 overflow-y-auto'
           }
         >
           <div
             className={
               isMobileHome
                 ? 'w-full max-w-6xl mx-auto bg-[#131720]/95 border border-white/10 rounded-xl p-3.5 shadow-2xl'
-                : 'w-full max-w-6xl mx-auto bg-[#131720]/95 border border-white/10 rounded-xl p-6 shadow-2xl'
+                : 'mt-auto w-full max-w-6xl mx-auto bg-[#131720]/95 border border-white/10 rounded-xl p-6 shadow-2xl'
             }
           >
             {/* TAB 1: QUICK GRAND PRIX */}
@@ -1361,10 +1371,27 @@ export default function PaddockHub({
               </div>
             )}
 
-            {/* TAB 2: CHAMPIONSHIP MODE (with sub-tabs for Race & R&D, Story & Inbox, Standings) */}
+            {/* TAB 2: CHAMPIONSHIP MODE (with sticky sub-tabs for Race & R&D, Story & Inbox, Standings) */}
             {(activeTab === 'career' || activeTab === 'standings') && (
-              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/10 pb-3 mb-4">
+              <div
+                className={
+                  isMobileHome
+                    ? 'sticky top-0 z-20 -mx-3.5 -mt-3.5 px-3.5 pt-3 pb-3 mb-4 rounded-t-xl bg-[#131720]/95 backdrop-blur-md border-b border-white/10 flex flex-wrap items-center justify-between gap-2'
+                    : 'sticky top-0 z-20 -mx-6 -mt-6 px-6 pt-4 pb-3 mb-4 rounded-t-xl bg-[#131720]/95 backdrop-blur-md border-b border-white/10 flex flex-wrap items-center justify-between gap-2'
+                }
+              >
                 <div className="flex flex-wrap items-center gap-2">
+                  {activeTab === 'career' && careerSubView === 'story' && (
+                    <button
+                      type="button"
+                      data-gamepad-back="true"
+                      onClick={() => setCareerSubView('prep')}
+                      className="px-3 py-1.5 rounded-md text-xs font-semibold transition-colors cursor-pointer flex items-center gap-1.5 bg-[#1B202C] hover:bg-[#252c3b] text-slate-100 border border-white/15"
+                    >
+                      <ArrowLeft className="w-3.5 h-3.5" />
+                      Back to Race Prep
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={() => {
@@ -1845,13 +1872,6 @@ export default function PaddockHub({
                       >
                         Qualify (Q1–Q3)
                       </button>
-                      <button
-                        onClick={onResetCareer}
-                        title="Start New Championship"
-                        className="p-2.5 bg-[#1B202C] hover:bg-[#252c3b] border border-white/15 rounded-md text-slate-300 hover:text-white cursor-pointer"
-                      >
-                        <RotateCcw className="w-4 h-4" />
-                      </button>
                     </div>
                   </div>
 
@@ -1985,17 +2005,43 @@ export default function PaddockHub({
                       })}
                     </div>
 
-                    {/* Multi-Season Contract Offers */}
+                    {/* Multi-Season Contract Offers & Performance-Based Promotions */}
                     <div>
-                      <div className="flex items-center justify-between text-xs font-medium text-slate-400 mb-2">
-                        <span>Constructor Contract Offers (Role · Salary · Target)</span>
-                        <span className="font-mono text-[10px]">
-                          Reputation: {career.reputation}/100
+                      <div className="flex flex-wrap items-center justify-between gap-1 text-xs font-medium text-slate-400 mb-2">
+                        <span>
+                          Promotions &amp; Contracts (Spec Jump · Factory Floor · Target)
+                        </span>
+                        <span className="font-mono text-[10px] tabular-nums">
+                          Rep {career.reputation}/100
+                          {(() => {
+                            const graded = career.raceHistory.filter(
+                              (r) => typeof r.performanceScore === 'number'
+                            );
+                            if (graded.length === 0) return '';
+                            const avg = Math.round(
+                              graded.reduce((s, r) => s + (r.performanceScore ?? 0), 0) /
+                                graded.length
+                            );
+                            return ` · Avg Rating ${avg}/100`;
+                          })()}
                         </span>
                       </div>
                       <div className="grid grid-cols-1 sm:grid-cols-5 gap-2">
                         {contractOffers.map((offer) => {
-                          const active = career.teamId === offer.teamId && !activeContract?.pendingSeasonDecision;
+                          const active =
+                            career.teamId === offer.teamId &&
+                            !activeContract?.pendingSeasonDecision;
+                          const targetTeam = TEAMS.find((t) => t.id === offer.teamId);
+                          const currentAvg = getTeamSpecScore(careerTeam);
+                          const targetAvg = targetTeam ? getTeamSpecScore(targetTeam) : currentAvg;
+                          const specDeltaPct = Math.round((targetAvg - currentAvg) * 100);
+                          const floor = TEAM_RND_FLOORS[offer.teamId];
+                          const minFloorLvl = floor
+                            ? Math.max(floor.aero, floor.powertrain, floor.chassis)
+                            : 1;
+                          const isUpgrade = specDeltaPct > 0;
+                          const tierBadge =
+                            offer.tier === 1 ? 'T1 TOP' : offer.tier === 2 ? 'T2 MID' : 'T3 ROOKIE';
                           return (
                             <button
                               key={offer.teamId}
@@ -2005,7 +2051,9 @@ export default function PaddockHub({
                                 active
                                   ? 'border-[#E10600] bg-[#1B202C]'
                                   : offer.unlocked
-                                    ? 'border-white/10 bg-[#0B0D11]/70 hover:border-white/35 cursor-pointer'
+                                    ? isUpgrade
+                                      ? 'border-[#D4AF37]/50 bg-[#14120B] hover:border-[#D4AF37] cursor-pointer'
+                                      : 'border-white/10 bg-[#0B0D11]/70 hover:border-white/35 cursor-pointer'
                                     : 'border-white/5 bg-[#0B0D11]/30 opacity-45 cursor-not-allowed'
                               }`}
                             >
@@ -2013,22 +2061,37 @@ export default function PaddockHub({
                                 className="h-1.5 w-full rounded-sm mb-1.5"
                                 style={{ backgroundColor: offer.teamColor }}
                               />
-                              <div className="flex items-center justify-between">
+                              <div className="flex items-center justify-between gap-1">
                                 <span className="font-mono text-xs font-bold text-white">
                                   {offer.shortName}
                                 </span>
                                 <span className="font-mono text-[9px] text-cyan-300">
-                                  {offer.role === 'Lead Driver' ? 'LEAD' : 'NO.2'}
+                                  {tierBadge}
                                 </span>
                               </div>
-                              <div className="text-[10px] font-mono text-slate-300 mt-0.5">
+                              <div className="text-[10px] font-mono text-slate-300 mt-0.5 tabular-nums">
                                 {offer.salaryPerRace} CR/R · P{offer.targetPosition}+
+                              </div>
+                              <div
+                                className={`text-[9.5px] font-mono mt-0.5 tabular-nums ${
+                                  specDeltaPct > 0
+                                    ? 'text-emerald-300'
+                                    : specDeltaPct < 0
+                                      ? 'text-amber-300/80'
+                                      : 'text-slate-400'
+                                }`}
+                              >
+                                {specDeltaPct > 0
+                                  ? `+${specDeltaPct}% car · L${minFloorLvl}+ floor`
+                                  : specDeltaPct < 0
+                                    ? `${specDeltaPct}% car`
+                                    : 'Current spec'}
                               </div>
                               <div className="text-[9.5px] text-slate-400 mt-0.5 truncate">
                                 {active
-                                  ? 'Active Seat'
+                                  ? `Active (${offer.role === 'Lead Driver' ? 'Lead' : 'No.2'})`
                                   : offer.unlocked
-                                    ? `+${offer.signingBonus.toLocaleString()} Sign`
+                                    ? `${isUpgrade ? 'Promote' : 'Sign'} · +${offer.signingBonus.toLocaleString()} CR`
                                     : `Need ${offer.requiredReputation} Rep`}
                               </div>
                             </button>

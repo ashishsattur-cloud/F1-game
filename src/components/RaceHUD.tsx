@@ -128,6 +128,7 @@ export default function RaceHUD({
   onReturnToMultiplayerRoom,
 }: RaceHUDProps) {
   const isMultiplayer = config.mode === 'multiplayer_race';
+  const isCareerRace = config.mode === 'career_race';
   const isSpectateOnly = isMultiplayer && Boolean(config.spectateOnly);
   const isTestDrive = config.mode === 'test_drive';
   const isQualifying = config.mode === 'qualifying';
@@ -2394,7 +2395,7 @@ export default function RaceHUD({
               >
                 {isTestDrive ? 'Resume Test' : 'Resume Race'}
               </button>
-              {!isMultiplayer && (
+              {!isMultiplayer && !isCareerRace && (
                 <button
                   onClick={onRestartRace}
                   className="py-2.5 px-4 bg-[#1B202C] hover:bg-[#252c3b] border border-white/15 text-slate-200 text-xs font-semibold uppercase rounded-md cursor-pointer"
@@ -2493,7 +2494,7 @@ export default function RaceHUD({
 
             {/* Clean Primary & Secondary Actions */}
             <div className="flex items-center gap-2 shrink-0">
-              {!isMultiplayer && (
+              {!isMultiplayer && !isCareerRace && (
                 <button
                   onClick={onRestartRace}
                   className="px-4 py-2 bg-[#E10600] hover:bg-[#c50500] text-white text-xs font-semibold rounded-lg cursor-pointer flex items-center gap-1.5 whitespace-nowrap"
@@ -3037,7 +3038,7 @@ export default function RaceHUD({
                     Watch Cool-Down Lap
                   </button>
                 )}
-                {isDnfModal && !isMultiplayer && (
+                {isDnfModal && !isMultiplayer && !isCareerRace && (
                   <button
                     onClick={onRestartRace}
                     className="px-4 py-2.5 bg-[#1B202C] hover:bg-[#252c3b] border border-white/15 text-white text-xs font-semibold uppercase tracking-wide rounded-md cursor-pointer flex items-center gap-1.5 whitespace-nowrap"

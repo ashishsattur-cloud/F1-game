@@ -354,6 +354,7 @@ export class RaceEngine {
   private replayHighlightSeq = 0;
   private prevPlayerRacePos = 0;
   private lastOvertakeBookmarkTime = -10;
+  private playerOvertakesCount = 0;
   private replaySavedLivePoses: Array<{
     x: number;
     y: number;
@@ -4973,6 +4974,7 @@ export class RaceEngine {
       ) {
         const passed = mappedStandings.find((s) => s.position === playerStandingPos + 1);
         if (passed && !passed.pitting && !passed.retired) {
+          this.playerOvertakesCount += Math.min(2, this.prevPlayerRacePos - playerStandingPos);
           this.lastOvertakeBookmarkTime = this.raceElapsed;
           this.recordHighlight(
             `Overtake P${playerStandingPos} on ${passed.code}`,
@@ -5212,6 +5214,7 @@ export class RaceEngine {
       hadPurpleSector: this.hadPurpleSector,
       maxSpeedKmhReached: Math.round(this.playerTopSpeedKmh),
       hadWetConditions: this.hadWetConditions,
+      overtakesCount: this.playerOvertakesCount,
     };
 
     this.onTelemetry(snap);

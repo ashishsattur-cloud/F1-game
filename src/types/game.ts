@@ -447,6 +447,7 @@ export interface TelemetrySnapshot {
   hadPurpleSector?: boolean;
   maxSpeedKmhReached?: number;
   hadWetConditions?: boolean;
+  overtakesCount?: number;
 }
 
 export interface RnDLevels {
@@ -565,6 +566,24 @@ export interface ConstructorStandingEntry {
   fastestLaps: number;
 }
 
+export type PerformanceGrade = 'S' | 'A' | 'B' | 'C' | 'D';
+
+export interface DriverPerformanceSummary {
+  score: number; // 0..100
+  grade: PerformanceGrade;
+  cleanPts: number; // 0..25
+  targetTeammatePts: number; // 0..30
+  racecraftPts: number; // 0..25
+  paceConsistencyPts: number; // 0..20
+  overtakes: number;
+  positionsGained: number;
+  penaltiesSec: number;
+  beatTeammate: boolean;
+  teammateCode: string | null;
+  consistencyStdSec: number | null;
+  cleanRace: boolean;
+}
+
 export interface CareerRaceRecord {
   round: number;
   season: number;
@@ -578,6 +597,12 @@ export interface CareerRaceRecord {
   weather: WeatherPhase;
   gridStart?: number;
   beatRival?: boolean;
+  performanceScore?: number;
+  performanceGrade?: PerformanceGrade;
+  overtakes?: number;
+  cleanRace?: boolean;
+  beatTeammate?: boolean;
+  penaltiesSec?: number;
 }
 
 export interface SeasonChampionSummary {

@@ -6,11 +6,14 @@ import {
   CircuitId,
   ConstructorStandingEntry,
   ContractOffer,
+  DriverPerformanceSummary,
   DriverStandingEntry,
   GamepadMapping,
   PendingQualiGrid,
+  PerformanceGrade,
   RivalState,
   SeasonChampionSummary,
+  TeamSpecs,
   TelemetrySnapshot,
   WeatherPhase,
 } from '../types/game';
@@ -27,10 +30,33 @@ import {
   evolveStoryAfterRace,
   getBreakthroughSpecInfo,
   getMoraleLabel,
+  getTeamBossName,
   MAX_INBOX_ITEMS,
   MAX_RND_LEVEL,
   sanitizeStoryState,
 } from '../engine/careerStory';
+
+export const STARTING_TEAM_ID = 'emerald_aston';
+
+export const TEAM_REQUIRED_REP: Record<string, number> = {
+  emerald_aston: 0,
+  silver_arrows: 38,
+  papaya_gp: 48,
+  scuderia_rosso: 68,
+  cobalt_bull: 78,
+};
+
+export const TEAM_RND_FLOORS: Record<string, CareerState['rnd']> = {
+  emerald_aston: { aero: 1, powertrain: 1, chassis: 1, tirePreservation: 1 },
+  silver_arrows: { aero: 2, powertrain: 2, chassis: 2, tirePreservation: 2 },
+  papaya_gp: { aero: 3, powertrain: 2, chassis: 2, tirePreservation: 2 },
+  scuderia_rosso: { aero: 4, powertrain: 4, chassis: 4, tirePreservation: 3 },
+  cobalt_bull: { aero: 5, powertrain: 5, chassis: 4, tirePreservation: 4 },
+};
+
+export function getTeamSpecScore(team: TeamSpecs): number {
+  return (team.baseAero + team.basePower + team.baseChassis + team.baseTireWear) / 4;
+}
 
 const CAREER_STORAGE_KEY = 'apex_grid_gp_career_v1';
 const ASSISTS_STORAGE_KEY = 'apex_grid_gp_assists_v1';
@@ -202,15 +228,18 @@ export function sanitizeCareerTotals(
 
 export function generateContractOffers(career: CareerState): ContractOffer[] {
   const playerRank = Math.max(1, career.driverStandings.findIndex((d) => d.isPlayer) + 1);
-  return TEAMS.map((t) => {
-    const reqRep = t.tier === 1 ? 60 : t.tier === 2 ? 35 : 0;
+  const orderedTeams = [...TEAMS].sort(
+    (a, b) => (TEAM_REQUIRED_REP[a.id] ?? 0) - (TEAM_REQUIRED_REP[b.id] ?? 0)
+  );
+  return orderedTeams.map((t) => {
+    const reqRep = TEAM_REQUIRED_REP[t.id] ?? (t.tier === 1 ? 68 : t.tier === 2 ? 38 : 0);
     const unlocked = career.reputation >= reqRep || t.id === career.teamId;
     const isLead =
-      career.reputation >= reqRep + 22 ||
+      career.reputation >= reqRep + 20 ||
       (career.season > 1 && playerRank <= 3 && t.tier >= 2) ||
       (t.id === career.teamId && career.reputation >= reqRep + 12);
     const role: ContractOffer['role'] = isLead ? 'Lead Driver' : 'Second Driver';
-    const baseSalary = t.tier === 1 ? 950 : t.tier === 2 ? 750 : 550;
+    const baseSalary = t.tier === 1 ? 1050 : t.tier === 2 ? 780 : 520;
     return {
       teamId: t.id,
       teamName: t.name,
@@ -220,8 +249,11 @@ export function generateContractOffers(career: CareerState): ContractOffer[] {
       role,
       targetPosition: isLead ? Math.max(1, t.contractTargetPosition - 1) : t.contractTargetPosition,
       salaryPerRace: baseSalary + (isLead ? 150 : 0),
-      winBonus: t.tier === 1 ? 1600 : t.tier === 2 ? 1400 : 1200,
-      signingBonus: t.id === career.teamId ? Math.round(t.signingBonus * 0.4) : Math.round(t.signingBonus * 0.65),
+      winBonus: t.tier === 1 ? 1700 : t.tier === 2 ? 1400 : 1100,
+      signingBonus:
+        t.id === career.teamId
+          ? Math.round(t.signingBonus * 0.4)
+          : Math.round(t.signingBonus * 0.65),
       durationSeasons: t.tier === 1 ? 1 : 2,
       requiredReputation: reqRep,
       unlocked,
@@ -237,6 +269,20 @@ export function signContractOffer(career: CareerState, offer: ContractOffer): Ca
   const isTeamChange = offer.teamId !== career.teamId;
   const isRenewalDecision = Boolean(career.contract?.pendingSeasonDecision);
   const bonusCredits = isTeamChange || isRenewalDecision ? offer.signingBonus : 0;
+  const floor = TEAM_RND_FLOORS[target.id] ?? {
+    aero: 1,
+    powertrain: 1,
+    chassis: 1,
+    tirePreservation: 1,
+  };
+  const nextRnd = isTeamChange
+    ? {
+        aero: Math.max(career.rnd.aero, floor.aero),
+        powertrain: Math.max(career.rnd.powertrain, floor.powertrain),
+        chassis: Math.max(career.rnd.chassis, floor.chassis),
+        tirePreservation: Math.max(career.rnd.tirePreservation, floor.tirePreservation),
+      }
+    : career.rnd;
 
   let nextStandings = career.driverStandings.map((d) =>
     d.isPlayer
@@ -249,7 +295,7 @@ export function signContractOffer(career: CareerState, offer: ContractOffer): Ca
       : d
   );
 
-  // If changing teams mid-season, rebuild clean 2-driver constructor lineups preserving player's points
+  // If changing teams before Round 1, rebuild clean 2-driver constructor lineups
   if (isTeamChange && career.roundIndex === 0) {
     nextStandings = buildInitialStandings(career.driverName, career.driverCode, target.id);
   }
@@ -258,6 +304,7 @@ export function signContractOffer(career: CareerState, offer: ContractOffer): Ca
     ...career,
     teamId: target.id,
     credits: career.credits + bonusCredits,
+    rnd: nextRnd,
     driverStandings: nextStandings,
     constructorStandings: computeConstructorStandings(nextStandings),
     contract: {
@@ -428,15 +475,15 @@ export function computeConstructorStandings(
 export function createNewCareer(
   driverName = 'Alex Mercer',
   driverCode = 'MER',
-  driverNumber = 27,
-  teamId = 'emerald_aston'
+  driverNumber = 27
 ): CareerState {
-  const team = TEAMS.find((t) => t.id === teamId) ?? TEAMS[4];
+  // Every new Championship career always starts on the single weakest Tier 3 constructor
+  const team = TEAMS.find((t) => t.id === STARTING_TEAM_ID) ?? TEAMS[TEAMS.length - 1];
   const cleanName = driverName.trim() || 'Alex Mercer';
   const cleanCode = sanitizeDriverCode(driverCode);
   const cleanNum = sanitizeDriverNumber(driverNumber);
   const driverStandings = buildInitialStandings(cleanName, cleanCode, team.id);
-  const reputation = 25;
+  const reputation = 15;
   return {
     driverName: cleanName,
     driverCode: cleanCode,
@@ -729,6 +776,140 @@ export function getUpgradeMultipliers(career: CareerState, isCareerMode: boolean
   };
 }
 
+export function evaluateDriverPerformance(params: {
+  playerTeamId: string;
+  standings: TelemetrySnapshot['standings'];
+  finishPos: number;
+  playerRetired: boolean;
+  targetPosition: number;
+  gridStartPosition?: number;
+  playerFlBonus: boolean;
+  playerBestLap: number | null;
+  penaltiesSec?: number;
+  overtakesCount?: number;
+  offTrackCount?: number;
+  lapTimesSec?: number[];
+  winnerBestLapSec?: number | null;
+}): DriverPerformanceSummary {
+  const {
+    playerTeamId,
+    standings,
+    finishPos,
+    playerRetired,
+    targetPosition,
+    gridStartPosition,
+    playerFlBonus,
+    playerBestLap,
+    penaltiesSec = 0,
+    overtakesCount = 0,
+    offTrackCount = 0,
+    lapTimesSec = [],
+    winnerBestLapSec = null,
+  } = params;
+
+  const cleanPen = Math.max(0, Math.round(penaltiesSec));
+  const cleanOffTrack = Math.max(0, Math.round(offTrackCount));
+  const overtakes = Math.max(0, Math.round(overtakesCount));
+  const positionsGained =
+    typeof gridStartPosition === 'number' && !playerRetired
+      ? Math.max(0, gridStartPosition - finishPos)
+      : 0;
+
+  // 1) Clean racing & steward discipline (0..25)
+  const penPenalty = Math.min(20, Math.round(cleanPen * 1.4));
+  const offPenalty = Math.min(8, Math.max(0, cleanOffTrack - 2) * 1.5);
+  const dnfPenalty = playerRetired ? 6 : 0;
+  const cleanPts = Math.max(0, Math.min(25, Math.round(25 - penPenalty - offPenalty - dnfPenalty)));
+  const cleanRace = cleanPen === 0 && cleanOffTrack <= 3 && !playerRetired;
+
+  // 2) Beating teammate & meeting constructor target (0..30)
+  const team = TEAMS.find((t) => t.id === playerTeamId);
+  const teammateCode = team?.drivers[0]?.code ?? null;
+  const teammateEntry = teammateCode
+    ? standings.find((s) => !s.isPlayer && s.code === teammateCode)
+    : undefined;
+  const effectivePlayerPos = playerRetired ? 99 : finishPos;
+  const effectiveTeammatePos = teammateEntry?.retired ? 99 : (teammateEntry?.position ?? 99);
+  const beatTeammate = Boolean(teammateEntry && !playerRetired && effectivePlayerPos < effectiveTeammatePos);
+
+  let targetPts = 0;
+  if (!playerRetired) {
+    if (finishPos <= targetPosition) {
+      targetPts = Math.min(16, 12 + (targetPosition - finishPos) * 2);
+    } else {
+      const miss = finishPos - targetPosition;
+      targetPts = Math.max(0, 10 - miss * 3);
+    }
+  }
+  const matePts = beatTeammate ? 14 : !playerRetired && teammateEntry && effectivePlayerPos - effectiveTeammatePos === 1 ? 6 : 0;
+  const targetTeammatePts = Math.min(30, targetPts + matePts);
+
+  // 3) Racecraft & overtakes / grid progression (0..25)
+  const overtakePts = Math.min(16, overtakes * 4);
+  const gainPts = Math.min(10, Math.round(positionsGained * 2.5));
+  const frontHoldBonus =
+    !playerRetired &&
+    typeof gridStartPosition === 'number' &&
+    gridStartPosition <= 3 &&
+    finishPos <= gridStartPosition + 1
+      ? 10
+      : 0;
+  const racecraftPts = Math.min(25, overtakePts + Math.max(gainPts, frontHoldBonus));
+
+  // 4) Pace & lap-to-lap consistency (0..20)
+  let pacePts = 4;
+  if (playerFlBonus) {
+    pacePts = 10;
+  } else if (
+    playerBestLap !== null &&
+    winnerBestLapSec !== null &&
+    winnerBestLapSec > 0
+  ) {
+    const ratio = (playerBestLap - winnerBestLapSec) / winnerBestLapSec;
+    pacePts =
+      ratio <= 0.01 ? 9 : ratio <= 0.025 ? 7 : ratio <= 0.045 ? 5 : ratio <= 0.07 ? 3 : 2;
+  } else if (!playerRetired && finishPos <= 5) {
+    pacePts = 7;
+  }
+
+  const validLaps = lapTimesSec.filter((t) => Number.isFinite(t) && t > 10 && t < 400);
+  let consistencyStdSec: number | null = null;
+  let consistencyPts = playerRetired ? 2 : 5;
+  if (validLaps.length >= 2) {
+    const mean = validLaps.reduce((a, b) => a + b, 0) / validLaps.length;
+    const variance =
+      validLaps.reduce((sum, t) => sum + (t - mean) * (t - mean), 0) / validLaps.length;
+    const std = Math.sqrt(variance);
+    consistencyStdSec = Number(std.toFixed(2));
+    consistencyPts =
+      std <= 0.8 ? 10 : std <= 1.6 ? 8 : std <= 2.8 ? 6 : std <= 4.5 ? 4 : 2;
+  }
+  const paceConsistencyPts = Math.min(20, pacePts + consistencyPts);
+
+  const score = Math.max(
+    0,
+    Math.min(100, cleanPts + targetTeammatePts + racecraftPts + paceConsistencyPts)
+  );
+  const grade: PerformanceGrade =
+    score >= 86 ? 'S' : score >= 72 ? 'A' : score >= 56 ? 'B' : score >= 40 ? 'C' : 'D';
+
+  return {
+    score,
+    grade,
+    cleanPts,
+    targetTeammatePts,
+    racecraftPts,
+    paceConsistencyPts,
+    overtakes,
+    positionsGained,
+    penaltiesSec: cleanPen,
+    beatTeammate,
+    teammateCode,
+    consistencyStdSec,
+    cleanRace,
+  };
+}
+
 export function applyRaceResultToCareer(
   career: CareerState,
   circuitId: CircuitId,
@@ -736,7 +917,8 @@ export function applyRaceResultToCareer(
   playerBestLap: number | null,
   weather: WeatherPhase,
   fastestLapDriverId: string | null = null,
-  gridStartPosition?: number
+  gridStartPosition?: number,
+  raceMetrics?: Partial<Pick<TelemetrySnapshot, 'penaltiesSec' | 'overtakesCount' | 'analytics'>>
 ): {
   updated: CareerState;
   creditsEarned: number;
@@ -746,10 +928,15 @@ export function applyRaceResultToCareer(
   beatRival: boolean;
   rivalCode: string | null;
   seasonCompleted: boolean;
+  performance: DriverPerformanceSummary;
+  unlockedOffers: Array<{ teamId: string; teamName: string; shortName: string; tier: 1 | 2 | 3 }>;
 } {
   const activeContract = sanitizeContract(career.contract, career.teamId, career.reputation);
   const activeRival = sanitizeRival(career.rival, career.teamId, career.driverStandings);
   const totals = sanitizeCareerTotals(career.careerTotals, career);
+  const beforeOffers = generateContractOffers(career);
+  const beforeUnlocked = new Set(beforeOffers.filter((o) => o.unlocked).map((o) => o.teamId));
+  const currentTeam = TEAMS.find((t) => t.id === career.teamId) ?? TEAMS[TEAMS.length - 1];
 
   const playerEntry = standings.find((s) => s.isPlayer);
   const playerRetired = Boolean(playerEntry?.retired);
@@ -766,16 +953,60 @@ export function applyRaceResultToCareer(
   const flEligible = Boolean(flRaceEntry && !flRaceEntry.retired && flRaceEntry.position <= 10);
   const playerFlBonus = Boolean(flEligible && flRaceEntry?.isPlayer);
 
-  const pointsEarned = (playerRetired ? 0 : (F1_POINTS_TABLE[finishPos - 1] ?? 0)) + (playerFlBonus ? 1 : 0);
+  const lapTimesSec =
+    raceMetrics?.analytics?.lapHistory?.map((l) => l.timeSec) ?? [];
+  const winnerLaps =
+    raceMetrics?.analytics?.winnerLapHistory
+      ?.map((l) => l.timeSec)
+      .filter((t) => Number.isFinite(t) && t > 10) ?? [];
+  const winnerBestLapSec = winnerLaps.length > 0 ? Math.min(...winnerLaps) : null;
+
+  const performance = evaluateDriverPerformance({
+    playerTeamId: career.teamId,
+    standings,
+    finishPos,
+    playerRetired,
+    targetPosition: activeContract.targetPosition,
+    gridStartPosition,
+    playerFlBonus,
+    playerBestLap,
+    penaltiesSec: raceMetrics?.penaltiesSec ?? playerEntry?.penaltiesSec ?? 0,
+    overtakesCount: raceMetrics?.overtakesCount ?? 0,
+    offTrackCount: raceMetrics?.analytics?.offTrackCount ?? 0,
+    lapTimesSec,
+    winnerBestLapSec,
+  });
+
+  const pointsEarned =
+    (playerRetired ? 0 : (F1_POINTS_TABLE[finishPos - 1] ?? 0)) + (playerFlBonus ? 1 : 0);
   const targetMet = !playerRetired && finishPos <= activeContract.targetPosition;
 
-  const basePrize = playerRetired ? 250 : Math.max(600, (11 - finishPos) * 420);
+  const basePrize = playerRetired ? 200 : Math.max(550, (11 - finishPos) * 400);
   const salaryPrize = activeContract.salaryPerRace;
   const winPrize = !playerRetired && finishPos === 1 ? activeContract.winBonus : 0;
-  const contractBonus = targetMet ? 900 : 0;
+  const contractBonus = targetMet ? 850 : 0;
   const flPrize = playerFlBonus ? 300 : 0;
-  const rivalBonus = beatRival ? 450 : 0;
-  let creditsEarned = basePrize + salaryPrize + winPrize + contractBonus + flPrize + rivalBonus;
+  const rivalBonus = beatRival ? 400 : 0;
+  const perfBonusCredits =
+    performance.grade === 'S'
+      ? 700
+      : performance.grade === 'A'
+        ? 450
+        : performance.grade === 'B'
+          ? 200
+          : 0;
+  const perfEngPts =
+    performance.grade === 'S'
+      ? 12
+      : performance.grade === 'A'
+        ? 8
+        : performance.grade === 'B'
+          ? 5
+          : performance.grade === 'C'
+            ? 2
+            : 0;
+  let creditsEarned =
+    basePrize + salaryPrize + winPrize + contractBonus + flPrize + rivalBonus + perfBonusCredits;
 
   const nextStandings = career.driverStandings.map((ds) => {
     const raceEntry = standings.find((s) =>
@@ -783,7 +1014,9 @@ export function applyRaceResultToCareer(
     );
     const retired = Boolean(raceEntry?.retired);
     const pos = raceEntry?.position ?? 10;
-    const isFlHolder = Boolean(flEligible && flRaceEntry && raceEntry && raceEntry.id === flRaceEntry.id);
+    const isFlHolder = Boolean(
+      flEligible && flRaceEntry && raceEntry && raceEntry.id === flRaceEntry.id
+    );
     const pts = (retired ? 0 : (F1_POINTS_TABLE[pos - 1] ?? 0)) + (isFlHolder ? 1 : 0);
     return {
       ...ds,
@@ -833,7 +1066,13 @@ export function applyRaceResultToCareer(
     const pIdx = nextStandings.findIndex((d) => d.isPlayer);
     const playerFinalRank = pIdx >= 0 ? pIdx + 1 : 10;
     const seasonPrize =
-      playerFinalRank === 1 ? 6000 : playerFinalRank === 2 ? 4200 : playerFinalRank === 3 ? 3000 : 1800;
+      playerFinalRank === 1
+        ? 6000
+        : playerFinalRank === 2
+          ? 4200
+          : playerFinalRank === 3
+            ? 3000
+            : 1800;
     creditsEarned += seasonPrize;
 
     lastSeasonSummary = {
@@ -875,8 +1114,7 @@ export function applyRaceResultToCareer(
   }
 
   const isFirstWin = !playerRetired && finishPos === 1 && totals.wins === 0;
-  const playerRankAfter =
-    Math.max(1, nextStandings.findIndex((d) => d.isPlayer) + 1);
+  const playerRankAfter = Math.max(1, nextStandings.findIndex((d) => d.isPlayer) + 1);
   const playerChampionAfter = seasonCompleted && Boolean(nextStandings[0]?.isPlayer);
 
   const storyEvo = evolveStoryAfterRace({
@@ -913,22 +1151,35 @@ export function applyRaceResultToCareer(
       ...lastSeasonSummary,
       definingHeadline: storyEvo.definingHeadline,
     };
-    nextSeasonHistory = [
-      lastSeasonSummary,
-      ...nextSeasonHistory.slice(1),
-    ].slice(0, 6);
+    nextSeasonHistory = [lastSeasonSummary, ...nextSeasonHistory.slice(1)].slice(0, 6);
   }
 
+  // Holistic Reputation growth based on driving performance (not just wins)
+  const perfRep =
+    performance.grade === 'S'
+      ? 12
+      : performance.grade === 'A'
+        ? 8
+        : performance.grade === 'B'
+          ? 4
+          : performance.grade === 'C'
+            ? 0
+            : -4;
   const repDelta =
-    (playerRetired ? -4 : targetMet ? 11 : finishPos <= 6 ? 4 : -3) +
-    (beatRival ? 4 : rivalRaceEntry ? -1 : 0);
+    perfRep +
+    (targetMet ? 3 : 0) +
+    (performance.beatTeammate ? 2 : 0) +
+    (performance.cleanRace ? 2 : performance.penaltiesSec >= 10 ? -3 : 0) +
+    (beatRival ? 2 : 0);
 
-  const updated: CareerState = {
+  const nextReputation = Math.max(10, Math.min(100, career.reputation + repDelta));
+
+  const interimUpdated: CareerState = {
     ...career,
     season: nextSeason,
     roundIndex: nextRound,
     credits: career.credits + creditsEarned,
-    reputation: Math.max(10, Math.min(100, career.reputation + repDelta)),
+    reputation: nextReputation,
     rnd: nextRnd,
     driverStandings: finalStandings,
     constructorStandings: finalConstructors,
@@ -940,6 +1191,7 @@ export function applyRaceResultToCareer(
     careerTotals: nextTotals,
     story: {
       ...storyEvo.nextStory,
+      engPoints: storyEvo.nextStory.engPoints + perfEngPts,
       activeRacePerk: null,
     },
     raceHistory: [
@@ -956,9 +1208,63 @@ export function applyRaceResultToCareer(
         weather,
         gridStart: gridStartPosition,
         beatRival,
+        performanceScore: performance.score,
+        performanceGrade: performance.grade,
+        overtakes: performance.overtakes,
+        cleanRace: performance.cleanRace,
+        beatTeammate: performance.beatTeammate,
+        penaltiesSec: performance.penaltiesSec,
       },
       ...career.raceHistory,
     ].slice(0, 24),
+  };
+
+  // Detect newly unlocked stronger seats & deliver mid-season scout promotion alerts in Story & Inbox
+  const afterOffers = generateContractOffers(interimUpdated);
+  const currentSpecAvg = getTeamSpecScore(currentTeam);
+  const unlockedOffers = afterOffers
+    .filter((o) => {
+      if (!o.unlocked || beforeUnlocked.has(o.teamId) || o.teamId === career.teamId) return false;
+      const t = TEAMS.find((team) => team.id === o.teamId);
+      return Boolean(t && getTeamSpecScore(t) >= currentSpecAvg);
+    })
+    .map((o) => ({
+      teamId: o.teamId,
+      teamName: o.teamName,
+      shortName: o.shortName,
+      tier: o.tier,
+    }));
+
+  let finalStory = interimUpdated.story!;
+  if (unlockedOffers.length > 0 && !seasonCompleted) {
+    const scoutInbox = unlockedOffers.map((offer) => {
+      const targetTeam = TEAMS.find((t) => t.id === offer.teamId);
+      const specJumpPct = targetTeam
+        ? Math.round((getTeamSpecScore(targetTeam) - currentSpecAvg) * 100)
+        : 0;
+      const floor = TEAM_RND_FLOORS[offer.teamId];
+      const floorLabel = floor ? `Level ${floor.aero}+ factory specs` : 'upgraded specs';
+      return {
+        id: `promo_${offer.teamId}_s${career.season}r${career.roundIndex + 1}`,
+        category: 'boss' as const,
+        sender: getTeamBossName(offer.teamId),
+        role: `${offer.shortName} Team Principal`,
+        title: `Mid-season promotion offer: ${offer.teamName}`,
+        body: `Your Grade ${performance.grade} (${performance.score}/100) drive caught our board's attention. Our seat is unlocked now in Race Prep & Contracts — step up for +${Math.max(1, specJumpPct)}% car specs and ${floorLabel}.`,
+        round: career.roundIndex + 1,
+        season: career.season,
+        read: false,
+      };
+    });
+    finalStory = {
+      ...finalStory,
+      inbox: [...scoutInbox, ...finalStory.inbox].slice(0, MAX_INBOX_ITEMS),
+    };
+  }
+
+  const updated: CareerState = {
+    ...interimUpdated,
+    story: finalStory,
   };
 
   saveCareer(updated);
@@ -971,5 +1277,7 @@ export function applyRaceResultToCareer(
     beatRival,
     rivalCode: rivalRaceEntry ? activeRival.driverCode : null,
     seasonCompleted,
+    performance,
+    unlockedOffers,
   };
 }

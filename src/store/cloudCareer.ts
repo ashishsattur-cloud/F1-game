@@ -219,7 +219,7 @@ function hydrateCareerDoc(
   if (!parsed || !parsed.driverStandings || parsed.driverStandings.length === 0) {
     const cleanName = clampString(fallbackName, 32, 'Alex Mercer');
     const code = sanitizeDriverCode(cleanName.slice(0, 3) || 'MER');
-    return createNewCareer(cleanName, code, 27, 'emerald_aston');
+    return createNewCareer(cleanName, code, 27);
   }
 
   const cleanName = clampString(parsed.driverName || fallbackName, 32, 'Alex Mercer');

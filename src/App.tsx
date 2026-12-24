@@ -7,6 +7,7 @@ import {
   CareerState,
   CircuitId,
   CloudAccountMeta,
+  DriverPerformanceSummary,
   PendingQualiGrid,
   PublicDriverProfile,
   RaceLaunchConfig,
@@ -91,6 +92,8 @@ export default function App() {
     beatRival: boolean;
     rivalCode: string | null;
     seasonCompleted: boolean;
+    performance: DriverPerformanceSummary;
+    unlockedOffers: Array<{ teamId: string; teamName: string; shortName: string; tier: 1 | 2 | 3 }>;
   } | null>(null);
 
   const pendingSignupNameRef = useRef<string | undefined>(undefined);
@@ -579,7 +582,12 @@ export default function App() {
         snap.bestLapTime,
         snap.weatherPhase,
         snap.fastestLapDriverId,
-        activeRace.gridStartPosition
+        activeRace.gridStartPosition,
+        {
+          penaltiesSec: snap.penaltiesSec,
+          overtakesCount: snap.overtakesCount,
+          analytics: snap.analytics,
+        }
       );
       if (pendingQualiGrid?.mode === 'career_race') {
         setPendingQualiGrid(null);
@@ -610,6 +618,8 @@ export default function App() {
         beatRival: res.beatRival,
         rivalCode: res.rivalCode,
         seasonCompleted: res.seasonCompleted,
+        performance: res.performance,
+        unlockedOffers: res.unlockedOffers,
       });
       if (accountMetaRef.current) {
         if (careerDebounceRef.current !== null) {
@@ -977,27 +987,54 @@ export default function App() {
       />
 
       {lastCareerPayout && (
-        <div className="fixed bottom-6 right-6 z-40 bg-[#131720] border border-emerald-500/40 rounded-lg px-4 py-3 shadow-xl flex items-center gap-4 text-xs">
-          <div>
-            <div className="font-display font-bold text-white">
-              {lastCareerPayout.seasonCompleted ? 'Season Finale · ' : 'Championship Payout · '}
-              +{lastCareerPayout.pointsEarned} PTS
-              {lastCareerPayout.fastestLapBonus ? ' (incl. +1 FL)' : ''} · +
-              {lastCareerPayout.creditsEarned.toLocaleString()} CR
+        <div className="fixed bottom-6 right-6 z-40 max-w-md bg-[#131720]/95 backdrop-blur-md border border-emerald-500/40 rounded-lg px-4 py-3 shadow-2xl flex items-start gap-4 text-xs">
+          <div className="space-y-1">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="font-mono text-[11px] font-bold px-1.5 py-0.5 rounded bg-[#D4AF37] text-[#090B10] tabular-nums">
+                {lastCareerPayout.performance.grade} · {lastCareerPayout.performance.score}
+              </span>
+              <span className="font-display font-bold text-white">
+                {lastCareerPayout.seasonCompleted ? 'Season Finale · ' : 'Race Review · '}
+                +{lastCareerPayout.pointsEarned} PTS
+                {lastCareerPayout.fastestLapBonus ? ' (FL)' : ''} · +
+                {lastCareerPayout.creditsEarned.toLocaleString()} CR
+              </span>
             </div>
-            <div className="text-slate-400">
-              {lastCareerPayout.targetMet ? 'Contract target met' : 'Championship standings updated'}
-              {lastCareerPayout.rivalCode
-                ? lastCareerPayout.beatRival
-                  ? ` · Beat rival ${lastCareerPayout.rivalCode} (+450 CR)`
-                  : ` · Behind rival ${lastCareerPayout.rivalCode}`
+            <div className="text-slate-300 font-mono text-[11px] tabular-nums">
+              {lastCareerPayout.performance.cleanRace ? 'Clean' : `${lastCareerPayout.performance.penaltiesSec}s pen`}
+              {' · '}
+              {lastCareerPayout.performance.beatTeammate
+                ? `Beat ${lastCareerPayout.performance.teammateCode ?? 'mate'}`
+                : 'Behind mate'}
+              {lastCareerPayout.performance.overtakes > 0
+                ? ` · ${lastCareerPayout.performance.overtakes} ovt`
                 : ''}
-              {lastCareerPayout.seasonCompleted ? ' · New Season & Contracts Ready' : ''}
+              {lastCareerPayout.performance.positionsGained > 0
+                ? ` · +${lastCareerPayout.performance.positionsGained} pos`
+                : ''}
+              {lastCareerPayout.targetMet ? ' · Target met' : ''}
             </div>
+            {lastCareerPayout.unlockedOffers.length > 0 && (
+              <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                <span className="text-[#D4AF37] font-semibold">
+                  Promotion unlocked: {lastCareerPayout.unlockedOffers.map((o) => o.teamName).join(', ')}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPaddockTab('career');
+                    setLastCareerPayout(null);
+                  }}
+                  className="underline text-white hover:text-[#D4AF37] cursor-pointer"
+                >
+                  View Offer
+                </button>
+              </div>
+            )}
           </div>
           <button
             onClick={() => setLastCareerPayout(null)}
-            className="text-slate-400 hover:text-white cursor-pointer"
+            className="text-slate-400 hover:text-white cursor-pointer shrink-0"
           >
             Dismiss
           </button>

@@ -262,7 +262,7 @@ export default function CareerStoryPanel({
             <button
               type="button"
               onClick={onOpenPressConference}
-              className="px-3.5 py-2 rounded-md bg-[#D4AF37] hover:bg-[#e5c14d] text-[#090B10] text-xs font-semibold transition-colors flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
+              className="scroll-mt-24 px-3.5 py-2 rounded-md bg-[#D4AF37] hover:bg-[#e5c14d] text-[#090B10] text-xs font-semibold transition-colors flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
             >
               <Mic className="w-3.5 h-3.5" />
               Press Conference
@@ -294,7 +294,7 @@ export default function CareerStoryPanel({
                 key={item.id}
                 type="button"
                 onClick={() => setFilter(item.id)}
-                className={`px-3 py-1 rounded text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                className={`scroll-mt-24 px-3 py-1 rounded text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
                   filter === item.id
                     ? 'bg-[#E10600] text-white'
                     : 'text-slate-400 hover:text-white'
@@ -309,7 +309,7 @@ export default function CareerStoryPanel({
             <button
               type="button"
               onClick={handleMarkAllRead}
-              className="text-xs text-slate-400 hover:text-white underline cursor-pointer whitespace-nowrap"
+              className="scroll-mt-24 text-xs text-slate-400 hover:text-white underline cursor-pointer whitespace-nowrap"
             >
               Mark all read
             </button>
@@ -363,7 +363,7 @@ export default function CareerStoryPanel({
                               key={ch.id}
                               type="button"
                               onClick={() => handleChoose(msg.id, ch.id)}
-                              className={`px-3 py-1.5 rounded-md border text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                              className={`scroll-mt-24 px-3 py-1.5 rounded-md border text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
                                 ch.tone === 'bold'
                                   ? 'border-[#E10600]/60 bg-[#1B0F12] text-red-100 hover:bg-[#E10600] hover:text-white'
                                   : ch.tone === 'composed'
