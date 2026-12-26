@@ -118,15 +118,15 @@ export function createDefaultContract(teamId: string, reputation = 25): ActiveCo
   const team = TEAMS.find((t) => t.id === teamId) ?? TEAMS[4];
   const isLead = reputation >= 65 || (team.tier === 3 && reputation >= 42);
   const role: ActiveContract['role'] = isLead ? 'Lead Driver' : 'Second Driver';
-  const baseSalary = team.tier === 1 ? 950 : team.tier === 2 ? 750 : 550;
+  const baseSalary = team.tier === 1 ? 560 : team.tier === 2 ? 390 : 240;
   return {
     teamId: team.id,
     role,
     targetPosition: isLead
       ? Math.max(1, team.contractTargetPosition - 1)
       : team.contractTargetPosition,
-    salaryPerRace: baseSalary + (isLead ? 150 : 0),
-    winBonus: team.tier === 1 ? 1600 : team.tier === 2 ? 1400 : 1200,
+    salaryPerRace: baseSalary + (isLead ? 90 : 0),
+    winBonus: team.tier === 1 ? 750 : team.tier === 2 ? 600 : 450,
     seasonsRemaining: 2,
     pendingSeasonDecision: false,
   };
@@ -239,7 +239,7 @@ export function generateContractOffers(career: CareerState): ContractOffer[] {
       (career.season > 1 && playerRank <= 3 && t.tier >= 2) ||
       (t.id === career.teamId && career.reputation >= reqRep + 12);
     const role: ContractOffer['role'] = isLead ? 'Lead Driver' : 'Second Driver';
-    const baseSalary = t.tier === 1 ? 1050 : t.tier === 2 ? 780 : 520;
+    const baseSalary = t.tier === 1 ? 560 : t.tier === 2 ? 390 : 240;
     return {
       teamId: t.id,
       teamName: t.name,
@@ -248,8 +248,8 @@ export function generateContractOffers(career: CareerState): ContractOffer[] {
       tier: t.tier,
       role,
       targetPosition: isLead ? Math.max(1, t.contractTargetPosition - 1) : t.contractTargetPosition,
-      salaryPerRace: baseSalary + (isLead ? 150 : 0),
-      winBonus: t.tier === 1 ? 1700 : t.tier === 2 ? 1400 : 1100,
+      salaryPerRace: baseSalary + (isLead ? 90 : 0),
+      winBonus: t.tier === 1 ? 750 : t.tier === 2 ? 600 : 450,
       signingBonus:
         t.id === career.teamId
           ? Math.round(t.signingBonus * 0.4)
@@ -630,11 +630,11 @@ export function updateDriverProfile(
   };
 }
 
-const RND_BASE_COSTS = [0, 900, 1350, 2100, 2600, 3300, 4400, 5600];
+const RND_BASE_COSTS = [0, 1250, 1950, 2900, 3850, 5100, 6800, 8800];
 
 export function getRnDUpgradeCost(currentLevel: number): number {
   const idx = Math.max(1, Math.min(MAX_RND_LEVEL - 1, Math.round(currentLevel)));
-  return RND_BASE_COSTS[idx] ?? 5600;
+  return RND_BASE_COSTS[idx] ?? 8800;
 }
 
 export function getRnDUpgradeBreakdown(
@@ -647,22 +647,27 @@ export function getRnDUpgradeBreakdown(
   moraleAdjustedCost: number;
   engPtsUsed: number;
   engDiscountCr: number;
+  engCoveragePct: number;
   finalCreditCost: number;
 } {
   const baseCost = getRnDUpgradeCost(currentLevel);
   const { costModPct } = getMoraleLabel(morale);
-  const moraleAdjustedCost = Math.max(400, Math.round((baseCost * (100 + costModPct)) / 100));
-  const maxDiscount = Math.round(moraleAdjustedCost * 0.45);
+  const moraleAdjustedCost = Math.max(500, Math.round((baseCost * (100 + costModPct)) / 100));
+  // Driving-earned Engineering Points can now cover up to 65% of an upgrade
+  const maxDiscount = Math.round(moraleAdjustedCost * 0.65);
   const maxPts = Math.floor(maxDiscount / ENG_POINT_VALUE_CR);
   const engPtsUsed = Math.max(0, Math.min(Math.round(availableEngPoints), maxPts));
   const engDiscountCr = engPtsUsed * ENG_POINT_VALUE_CR;
-  const finalCreditCost = Math.max(250, moraleAdjustedCost - engDiscountCr);
+  const engCoveragePct =
+    moraleAdjustedCost > 0 ? Math.round((engDiscountCr / moraleAdjustedCost) * 100) : 0;
+  const finalCreditCost = Math.max(300, moraleAdjustedCost - engDiscountCr);
   return {
     baseCost,
     moralePct: costModPct,
     moraleAdjustedCost,
     engPtsUsed,
     engDiscountCr,
+    engCoveragePct,
     finalCreditCost,
   };
 }
@@ -981,29 +986,29 @@ export function applyRaceResultToCareer(
     (playerRetired ? 0 : (F1_POINTS_TABLE[finishPos - 1] ?? 0)) + (playerFlBonus ? 1 : 0);
   const targetMet = !playerRetired && finishPos <= activeContract.targetPosition;
 
-  const basePrize = playerRetired ? 200 : Math.max(550, (11 - finishPos) * 400);
+  const basePrize = playerRetired ? 100 : Math.max(220, (11 - finishPos) * 145);
   const salaryPrize = activeContract.salaryPerRace;
   const winPrize = !playerRetired && finishPos === 1 ? activeContract.winBonus : 0;
-  const contractBonus = targetMet ? 850 : 0;
-  const flPrize = playerFlBonus ? 300 : 0;
-  const rivalBonus = beatRival ? 400 : 0;
+  const contractBonus = targetMet ? 300 : 0;
+  const flPrize = playerFlBonus ? 150 : 0;
+  const rivalBonus = beatRival ? 200 : 0;
   const perfBonusCredits =
     performance.grade === 'S'
-      ? 700
+      ? 320
       : performance.grade === 'A'
-        ? 450
+        ? 200
         : performance.grade === 'B'
-          ? 200
+          ? 90
           : 0;
   const perfEngPts =
     performance.grade === 'S'
-      ? 12
+      ? 16
       : performance.grade === 'A'
-        ? 8
+        ? 11
         : performance.grade === 'B'
-          ? 5
+          ? 7
           : performance.grade === 'C'
-            ? 2
+            ? 3
             : 0;
   let creditsEarned =
     basePrize + salaryPrize + winPrize + contractBonus + flPrize + rivalBonus + perfBonusCredits;
@@ -1067,12 +1072,12 @@ export function applyRaceResultToCareer(
     const playerFinalRank = pIdx >= 0 ? pIdx + 1 : 10;
     const seasonPrize =
       playerFinalRank === 1
-        ? 6000
+        ? 2600
         : playerFinalRank === 2
-          ? 4200
+          ? 1800
           : playerFinalRank === 3
-            ? 3000
-            : 1800;
+            ? 1250
+            : 700;
     creditsEarned += seasonPrize;
 
     lastSeasonSummary = {

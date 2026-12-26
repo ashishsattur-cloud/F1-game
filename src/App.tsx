@@ -28,6 +28,7 @@ import {
   saveAssists,
   saveCareer,
   savePendingQualiGrid,
+  sanitizeCareerTotals,
 } from './store/careerStore';
 import {
   evaluateCareerStateAchievements,
@@ -35,9 +36,11 @@ import {
 } from './data/achievements';
 import {
   acceptFriendRequest,
+  cleanupExpiredMultiplayerResults,
   deleteDriverAccountAndData,
   fetchFriendDriverProfiles,
   hydrateUserAccountAndCareer,
+  isCircuitRecordBroken,
   removeFriendship,
   respondToRoomInvite,
   sendFriendRequest,
@@ -95,6 +98,7 @@ export default function App() {
     performance: DriverPerformanceSummary;
     unlockedOffers: Array<{ teamId: string; teamName: string; shortName: string; tier: 1 | 2 | 3 }>;
   } | null>(null);
+  const [recordNotice, setRecordNotice] = useState<{ title: string; detail: string } | null>(null);
 
   const pendingSignupNameRef = useRef<string | undefined>(undefined);
   const assistsDebounceRef = useRef<number | null>(null);
@@ -160,6 +164,7 @@ export default function App() {
           document.hidden ? 'idle' : 'in_paddock',
           true
         );
+        void cleanupExpiredMultiplayerResults(hydrated.accountMeta.uid);
       } catch (err) {
         if (!active) return;
         setHydrationError(
@@ -649,6 +654,8 @@ export default function App() {
       let updated = careerRef.current;
       let changed = false;
       let leaderboardBest: { circuitId: CircuitId; bestLapSec: number } | undefined;
+      const isMpRace = activeRace.mode === 'multiplayer_race';
+      let pbBroken = false;
       if (snap.bestLapTime !== null && activeRace.mode !== 'test_drive') {
         const prev = updated.bestLapsByCircuit[activeRace.circuitId];
         if (prev === undefined || snap.bestLapTime < prev) {
@@ -660,8 +667,25 @@ export default function App() {
             },
           };
           changed = true;
+          pbBroken = true;
           leaderboardBest = { circuitId: activeRace.circuitId, bestLapSec: snap.bestLapTime };
         }
+      }
+      if (isMpRace) {
+        const playerStanding = snap.standings.find((s) => s.isPlayer);
+        const mpRetired = Boolean(playerStanding?.retired);
+        const mpPos = playerStanding?.position ?? snap.position ?? 10;
+        const totals = sanitizeCareerTotals(updated.careerTotals, updated);
+        updated = {
+          ...updated,
+          careerTotals: {
+            ...totals,
+            races: totals.races + 1,
+            wins: totals.wins + (!mpRetired && mpPos === 1 ? 1 : 0),
+            podiums: totals.podiums + (!mpRetired && mpPos <= 3 ? 1 : 0),
+          },
+        };
+        changed = true;
       }
       const postUnlocked = evaluatePostRaceAchievements(
         snap,
@@ -681,9 +705,37 @@ export default function App() {
       if (changed) {
         setCareer(updated);
         saveCareer(updated);
+        const capturedPb = leaderboardBest;
         if (accountMetaRef.current) {
+          if (isMpRace && capturedPb) {
+            void isCircuitRecordBroken(capturedPb.circuitId, capturedPb.bestLapSec).then(
+              (isCircuitRec) => {
+                setRecordNotice({
+                  title: isCircuitRec
+                    ? 'New Circuit Record Saved'
+                    : 'New Personal Best Saved',
+                  detail: `${CIRCUITS[capturedPb.circuitId].name} · ${capturedPb.bestLapSec.toFixed(3)}s saved permanently (match result expires in 7d).`,
+                });
+              }
+            );
+          } else if (isMpRace && postUnlocked.length > 0) {
+            setRecordNotice({
+              title: 'Milestone Saved Permanently',
+              detail: `Unlocked ${postUnlocked.map((a) => a.title).join(', ')} (match result expires in 7d).`,
+            });
+          } else if (isMpRace && pbBroken && capturedPb) {
+            setRecordNotice({
+              title: 'New Personal Best Saved',
+              detail: `${CIRCUITS[capturedPb.circuitId].name} · ${capturedPb.bestLapSec.toFixed(3)}s saved permanently.`,
+            });
+          }
           void persistCloudSnapshot(updated, assistsRef.current, 'in_paddock', {
             leaderboardBest,
+          });
+        } else if (isMpRace && pbBroken && capturedPb) {
+          setRecordNotice({
+            title: 'New Personal Best Saved',
+            detail: `${CIRCUITS[capturedPb.circuitId].name} · ${capturedPb.bestLapSec.toFixed(3)}s saved locally.`,
           });
         }
       }
@@ -1034,6 +1086,21 @@ export default function App() {
           </div>
           <button
             onClick={() => setLastCareerPayout(null)}
+            className="text-slate-400 hover:text-white cursor-pointer shrink-0"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
+      {recordNotice && (
+        <div className="fixed bottom-6 left-6 z-40 max-w-sm bg-[#131720]/95 backdrop-blur-md border border-[#D4AF37]/50 rounded-lg px-4 py-3 shadow-2xl flex items-start gap-3 text-xs">
+          <div className="space-y-0.5">
+            <div className="font-display font-bold text-[#D4AF37]">{recordNotice.title}</div>
+            <div className="text-slate-300 leading-relaxed">{recordNotice.detail}</div>
+          </div>
+          <button
+            type="button"
+            onClick={() => setRecordNotice(null)}
             className="text-slate-400 hover:text-white cursor-pointer shrink-0"
           >
             Dismiss

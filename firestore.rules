@@ -307,7 +307,7 @@ service cloud.firestore {
         && data.keys().hasOnly([
           'resultId', 'roomCode', 'hostUid', 'circuitId', 'laps',
           'participantUids', 'fastestLapDriverId', 'fastestLapDriverCode',
-          'fastestLapTime', 'standings', 'finishedAtMs', 'createdAt'
+          'fastestLapTime', 'standings', 'finishedAtMs', 'expiresAtMs', 'createdAt'
         ])
         && data.resultId is string && data.resultId == resultId
         && data.resultId.size() >= 1 && data.resultId.size() <= 64
@@ -324,6 +324,7 @@ service cloud.firestore {
         && data.standings is list && data.standings.size() >= 1 && data.standings.size() <= 10
         && data.standings[0] is map
         && data.finishedAtMs is number && data.finishedAtMs >= 0
+        && (!('expiresAtMs' in data) || (data.expiresAtMs is number && data.expiresAtMs >= data.finishedAtMs && data.expiresAtMs <= data.finishedAtMs + 691200000))
         && data.createdAt is timestamp;
     }
 
@@ -557,7 +558,14 @@ service cloud.firestore {
         && incoming().hostUid == request.auth.uid
         && request.auth.uid in incoming().participantUids
         && incoming().createdAt == request.time;
-      allow update, delete: if false;
+      allow update: if false;
+      allow delete: if isSignedIn()
+        && isValidId(resultId)
+        && request.auth.uid in existing().participantUids
+        && (
+          ('expiresAtMs' in existing() && existing().expiresAtMs is number && existing().expiresAtMs <= request.time.toMillis())
+          || (!('expiresAtMs' in existing()) && existing().finishedAtMs + 604800000 <= request.time.toMillis())
+        );
     }
   }
 }

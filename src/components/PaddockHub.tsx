@@ -1970,15 +1970,23 @@ export default function PaddockHub({
                                   Next: {nextBt.specName} (Breakthrough)
                                 </div>
                               )}
-                              {!maxed && (breakdown.engPtsUsed > 0 || breakdown.moralePct !== 0) && (
-                                <div className="text-[10px] font-mono text-slate-400 tabular-nums mt-0.5">
-                                  {breakdown.moralePct !== 0
-                                    ? `Morale ${breakdown.moralePct > 0 ? '+' : ''}${breakdown.moralePct}%`
-                                    : ''}
-                                  {breakdown.moralePct !== 0 && breakdown.engPtsUsed > 0 ? ' · ' : ''}
-                                  {breakdown.engPtsUsed > 0
-                                    ? `-${breakdown.engPtsUsed} Eng Pts (-${breakdown.engDiscountCr} CR)`
-                                    : ''}
+                              {!maxed && (
+                                <div className="text-[10px] font-mono text-slate-400 tabular-nums mt-0.5 space-y-0.5">
+                                  <div>
+                                    List {breakdown.baseCost.toLocaleString()} CR
+                                    {breakdown.moralePct !== 0
+                                      ? ` · Morale ${breakdown.moralePct > 0 ? '+' : ''}${breakdown.moralePct}%`
+                                      : ''}
+                                  </div>
+                                  {breakdown.engPtsUsed > 0 ? (
+                                    <div className="text-[#D4AF37]">
+                                      -{breakdown.engPtsUsed} Eng Pts (-{breakdown.engDiscountCr.toLocaleString()} CR · {breakdown.engCoveragePct}% earned)
+                                    </div>
+                                  ) : (
+                                    <div className="text-slate-500">
+                                      Drive cleanly to earn Eng Pts (up to 65% off)
+                                    </div>
+                                  )}
                                 </div>
                               )}
                             </div>

@@ -14,7 +14,7 @@ import {
 import { CIRCUIT_ORDER, CIRCUITS, TEAMS } from '../data/teamsAndCircuits';
 
 export const MAX_RND_LEVEL = 8;
-export const ENG_POINT_VALUE_CR = 18;
+export const ENG_POINT_VALUE_CR = 45;
 export const MAX_INBOX_ITEMS = 8;
 
 export interface CareerChapterInfo {
@@ -513,11 +513,11 @@ export function evolveStoryAfterRace(params: PostRaceStoryParams): {
   const targetStreak = targetMet ? prev.targetStreak + 1 : 0;
   const bestWinStreak = Math.max(prev.bestWinStreak, winStreak);
 
-  // Reward streaks with real bonus cash & morale feel
+  // Reward streaks with modest bonus cash & morale feel
   const streakBonusCredits =
-    (winStreak >= 2 ? 450 * Math.min(4, winStreak - 1) : 0) +
-    (podiumStreak >= 3 ? 300 : 0) +
-    (targetStreak >= 3 ? 250 : 0);
+    (winStreak >= 2 ? 150 * Math.min(3, winStreak - 1) : 0) +
+    (podiumStreak >= 3 ? 120 : 0) +
+    (targetStreak >= 3 ? 100 : 0);
 
   // Engineering points fuel R&D discounts & breakthrough grind
   const engPointsEarned =

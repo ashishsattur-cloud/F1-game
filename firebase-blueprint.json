@@ -507,6 +507,7 @@
         "fastestLapTime": { "type": "number" },
         "standings": { "type": "array" },
         "finishedAtMs": { "type": "number" },
+        "expiresAtMs": { "type": "number" },
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": [
@@ -557,7 +558,7 @@
     },
     "/multiplayerResults/{resultId}": {
       "schema": { "$ref": "#/entities/MultiplayerResult" },
-      "description": "Archived final results for finished Colyseus multiplayer races, readable strictly by participating drivers."
+      "description": "Temporary final results for finished Colyseus multiplayer races (7-day TTL, auto-deleted on expiry); broken personal bests and circuit records are promoted permanently."
     }
   }
 }

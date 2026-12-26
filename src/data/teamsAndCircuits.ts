@@ -76,7 +76,7 @@ export const TEAMS: TeamSpecs[] = [
     baseChassis: 1.03,
     baseTireWear: 1.02,
     contractTargetPosition: 2,
-    signingBonus: 1800,
+    signingBonus: 1100,
     drivers: [
       { name: 'Max Vermeer', code: 'VER', number: 1, skill: 1.03 },
       { name: 'Liam Navarro', code: 'NAV', number: 30, skill: 0.99 },
@@ -96,7 +96,7 @@ export const TEAMS: TeamSpecs[] = [
     baseChassis: 1.01,
     baseTireWear: 1.0,
     contractTargetPosition: 3,
-    signingBonus: 2200,
+    signingBonus: 1300,
     drivers: [
       { name: 'Charles Laurent', code: 'LAU', number: 16, skill: 1.02 },
       { name: 'Lewis Sterling', code: 'STE', number: 44, skill: 1.01 },
@@ -116,7 +116,7 @@ export const TEAMS: TeamSpecs[] = [
     baseChassis: 1.01,
     baseTireWear: 1.02,
     contractTargetPosition: 4,
-    signingBonus: 2800,
+    signingBonus: 1450,
     drivers: [
       { name: 'Lando Mercer', code: 'MER', number: 4, skill: 1.01 },
       { name: 'Oscar Vance', code: 'VAN', number: 81, skill: 0.99 },
@@ -136,7 +136,7 @@ export const TEAMS: TeamSpecs[] = [
     baseChassis: 0.99,
     baseTireWear: 0.98,
     contractTargetPosition: 5,
-    signingBonus: 3200,
+    signingBonus: 1600,
     drivers: [
       { name: 'George Kent', code: 'KEN', number: 63, skill: 0.99 },
       { name: 'Andrea Bellini', code: 'BEL', number: 12, skill: 0.96 },
@@ -156,7 +156,7 @@ export const TEAMS: TeamSpecs[] = [
     baseChassis: 0.91,
     baseTireWear: 0.92,
     contractTargetPosition: 8,
-    signingBonus: 1800,
+    signingBonus: 950,
     drivers: [
       { name: 'Fernando Vega', code: 'VEG', number: 14, skill: 0.97 },
       { name: 'Lance Thorne', code: 'THO', number: 18, skill: 0.93 },

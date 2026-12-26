@@ -1412,6 +1412,7 @@ export async function saveFinalMultiplayerResult(params: {
     params.fastestLapTime <= 3600
       ? Number(params.fastestLapTime.toFixed(3))
       : null;
+  const finishedAtMs = Date.now();
   try {
     await setDoc(doc(db, 'multiplayerResults', resultId), {
       resultId,
@@ -1442,11 +1443,76 @@ export async function saveFinalMultiplayerResult(params: {
         finished: Boolean(s.finished),
         finishTime: typeof s.finishTime === 'number' ? Number(s.finishTime.toFixed(3)) : null,
       })),
-      finishedAtMs: Date.now(),
+      finishedAtMs,
+      expiresAtMs: finishedAtMs + MULTIPLAYER_RESULT_TTL_MS,
       createdAt: serverTimestamp(),
     });
   } catch (err) {
     console.warn(`Multiplayer final result archive skipped (${path}):`, err);
+  }
+}
+
+export const MULTIPLAYER_RESULT_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+
+/**
+ * Deletes expired temporary multiplayerResults documents (older than 7 days)
+ * belonging to the signed-in participant. Strictly bounded to protect quotas.
+ */
+export async function cleanupExpiredMultiplayerResults(uid: string): Promise<number> {
+  if (!uid || auth.currentUser?.uid !== uid) return 0;
+  try {
+    const now = Date.now();
+    const snap = await getDocs(
+      query(
+        collection(db, 'multiplayerResults'),
+        where('participantUids', 'array-contains', uid),
+        limit(25)
+      )
+    );
+    const expiredDocs = snap.docs.filter((d) => {
+      const data = d.data() as { expiresAtMs?: unknown; finishedAtMs?: unknown };
+      const exp =
+        typeof data.expiresAtMs === 'number' && Number.isFinite(data.expiresAtMs)
+          ? data.expiresAtMs
+          : typeof data.finishedAtMs === 'number' && Number.isFinite(data.finishedAtMs)
+            ? data.finishedAtMs + MULTIPLAYER_RESULT_TTL_MS
+            : null;
+      return exp !== null && exp <= now;
+    });
+    if (expiredDocs.length === 0) return 0;
+    const batch = writeBatch(db);
+    expiredDocs.forEach((d) => batch.delete(d.ref));
+    await batch.commit();
+    return expiredDocs.length;
+  } catch (err) {
+    console.warn('Expired multiplayer result cleanup skipped:', err);
+    return 0;
+  }
+}
+
+/**
+ * Checks if a newly set lap breaks the current #1 permanent record on circuitLeaderboards.
+ */
+export async function isCircuitRecordBroken(
+  circuitId: CircuitId,
+  lapSec: number
+): Promise<boolean> {
+  if (!Number.isFinite(lapSec) || lapSec < 12 || lapSec > 3600) return false;
+  try {
+    const safeCircuitId = clampString(String(circuitId), 40, 'monza');
+    const snap = await getDocs(
+      query(
+        collection(db, 'circuitLeaderboards'),
+        where('circuitId', '==', safeCircuitId),
+        orderBy('bestLapSec', 'asc'),
+        limit(1)
+      )
+    );
+    if (snap.empty) return true;
+    const top = snap.docs[0].data() as { bestLapSec?: unknown };
+    return typeof top.bestLapSec === 'number' ? lapSec < top.bestLapSec - 0.0005 : true;
+  } catch {
+    return false;
   }
 }
 
