@@ -205,7 +205,7 @@ class ColyseusMultiplayerClient {
   private isRoomGoneError(err: unknown): boolean {
     if (!err || typeof err !== 'object') return false;
     const rec = err as { code?: unknown; message?: unknown };
-    if (rec.code === 4004 || rec.code === 523) return true;
+    if (rec.code === 4004 || rec.code === 522) return true;
     return (
       typeof rec.message === 'string' &&
       /has been disposed|not found|invalid room/i.test(rec.message)
@@ -440,29 +440,82 @@ class ColyseusMultiplayerClient {
     this.setStatus('connecting', 0);
     this.intentionalLeave = false;
 
-    const tryJoin = async () => {
+    type JoinAttemptResult = {
+      errorMessage: string | null;
+      keepConnected: boolean;
+      room: Room<any, ApexRoomSchemaType> | null;
+    };
+
+    const tryJoin = async (): Promise<JoinAttemptResult> => {
       const resolveResp = await fetch(
         `${getMultiplayerServerHttpUrl()}/api/rooms/resolve/${encodeURIComponent(cleanCode)}`
       );
-      if (attemptId !== this.connectAttemptId) return { notFound: false, room: null as Room<any, ApexRoomSchemaType> | null };
-      if (!resolveResp.ok) {
-        return { notFound: true, room: null as Room<any, ApexRoomSchemaType> | null };
+      if (attemptId !== this.connectAttemptId) {
+        return { errorMessage: null, keepConnected: false, room: null };
       }
-      const resolved = (await resolveResp.json()) as { roomId: string };
+      if (!resolveResp.ok) {
+        if (resolveResp.status === 404) {
+          return {
+            errorMessage: `Room ${cleanCode} was not found or has ended.`,
+            keepConnected: true,
+            room: null,
+          };
+        }
+        if (resolveResp.status === 429) {
+          return {
+            errorMessage: 'Too many room lookup attempts. Please wait a moment and try again.',
+            keepConnected: true,
+            room: null,
+          };
+        }
+        let serverError: string | null = null;
+        try {
+          const ct = resolveResp.headers.get('content-type') || '';
+          if (ct.includes('application/json')) {
+            const payload = (await resolveResp.json()) as { error?: unknown };
+            if (typeof payload?.error === 'string' && payload.error.trim()) {
+              serverError = payload.error.trim();
+            }
+          }
+        } catch {
+          // Fall through to generic lookup error message
+        }
+        return {
+          errorMessage: serverError ?? `Unable to look up room ${cleanCode}. Please try again.`,
+          keepConnected: true,
+          room: null,
+        };
+      }
+      const contentType = resolveResp.headers.get('content-type') || '';
+      if (!contentType.includes('application/json')) {
+        return {
+          errorMessage: `Unable to reach the multiplayer server for room ${cleanCode}. Please refresh and try again.`,
+          keepConnected: false,
+          room: null,
+        };
+      }
+      const resolved = (await resolveResp.json()) as { roomId?: string };
+      if (!resolved?.roomId) {
+        return {
+          errorMessage: `Room ${cleanCode} was not found or has ended.`,
+          keepConnected: true,
+          room: null,
+        };
+      }
       const token = await this.user!.getIdToken();
       if (attemptId !== this.connectAttemptId || !this.profile) {
-        return { notFound: false, room: null as Room<any, ApexRoomSchemaType> | null };
+        return { errorMessage: null, keepConnected: false, room: null };
       }
       const room = await this.getClient().joinById<ApexRoomSchemaType>(resolved.roomId, {
         token,
         profile: this.profile,
         startingCompound,
       });
-      return { notFound: false, room };
+      return { errorMessage: null, keepConnected: true, room };
     };
 
     try {
-      let result: { notFound: boolean; room: Room<any, ApexRoomSchemaType> | null };
+      let result: JoinAttemptResult;
       try {
         result = await tryJoin();
       } catch (err) {
@@ -476,9 +529,9 @@ class ColyseusMultiplayerClient {
         if (result.room) void result.room.leave(true).catch(() => {});
         return;
       }
-      if (result.notFound) {
-        this.setStatus('connected', this.pingMs);
-        this.emitError(`Room ${cleanCode} was not found or has ended.`);
+      if (result.errorMessage) {
+        this.setStatus(result.keepConnected ? 'connected' : 'disconnected', result.keepConnected ? this.pingMs : 0);
+        this.emitError(result.errorMessage);
         return;
       }
       if (!result.room) return;
@@ -801,7 +854,7 @@ class ColyseusMultiplayerClient {
         return;
       }
 
-      // Unexpected drop: attempt exponential-backoff Colyseus reconnection inside the 30s server window
+      // Unexpected drop: attempt exponential-backoff Colyseus reconnection inside the 20s race grace window
       this.setStatus('connecting', this.pingMs);
       void this.attemptReconnectWithBackoff(room.reconnectionToken);
     });
@@ -818,7 +871,8 @@ class ColyseusMultiplayerClient {
     }
 
     const attemptId = ++this.connectAttemptId;
-    const delays = [350, 1000, 2200, 4000, 6000];
+    // Totals ~18.15s (+ RTT) so transient drops stay inside the 20s server grace window
+    const delays = [350, 800, 1500, 2500, 3500, 4500, 5000];
     let lastError: unknown = null;
     for (const delay of delays) {
       await new Promise((r) => {
@@ -857,7 +911,7 @@ class ColyseusMultiplayerClient {
     this.emitError(
       this.isRoomGoneError(lastError) || this.isSeatExpiredError(lastError)
         ? 'Your room session expired. Please create or rejoin a room.'
-        : 'Lost connection to the multiplayer room for over 30s.'
+        : 'Lost connection to the multiplayer room for over 20s.'
     );
   }
 

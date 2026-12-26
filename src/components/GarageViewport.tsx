@@ -25,6 +25,7 @@ export default function GarageViewport({
 }: GarageViewportProps) {
   const mountRef = useRef<HTMLDivElement>(null);
   const sceneRef = useRef<THREE.Scene | null>(null);
+  const rendererRef = useRef<THREE.WebGLRenderer | null>(null);
   const carRef = useRef<F1CarRig | null>(null);
   const texturesRef = useRef<ReturnType<typeof createProceduralTextures> | null>(null);
 
@@ -37,6 +38,7 @@ export default function GarageViewport({
       antialias: !isSoftwareGl,
       powerPreference: 'high-performance',
     });
+    rendererRef.current = renderer;
     renderer.outputColorSpace = THREE.SRGBColorSpace;
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
     renderer.toneMappingExposure = 1.15;
@@ -154,40 +156,129 @@ export default function GarageViewport({
     const resizeObserver = new ResizeObserver(onResize);
     resizeObserver.observe(container);
 
-    let frameId = 0;
+    let rafId = 0;
+    let timeoutId = 0;
+    let pendingSync: WebGLSync | null = null;
     let disposed = false;
     let contextLost = false;
     let lastTime = performance.now();
 
+    const clearScheduledTimeout = () => {
+      if (timeoutId) {
+        window.clearTimeout(timeoutId);
+        timeoutId = 0;
+      }
+    };
+
+    const clearPendingSync = () => {
+      if (!pendingSync) return;
+      const sync = pendingSync;
+      pendingSync = null;
+      try {
+        const gl = renderer.getContext() as Partial<WebGL2RenderingContext> | null;
+        if (
+          gl &&
+          typeof gl.deleteSync === 'function' &&
+          !(typeof gl.isContextLost === 'function' && gl.isContextLost())
+        ) {
+          gl.deleteSync(sync);
+        }
+      } catch {
+        // Context may already be torn down
+      }
+    };
+
     const onContextLost = (e: Event) => {
       e.preventDefault();
       contextLost = true;
+      clearScheduledTimeout();
+      clearPendingSync();
+      if (!disposed && !rafId) {
+        rafId = requestAnimationFrame(tick);
+      }
     };
     const onContextRestored = () => {
       contextLost = false;
+      clearPendingSync();
       lastTime = performance.now();
     };
     renderer.domElement.addEventListener('webglcontextlost', onContextLost);
     renderer.domElement.addEventListener('webglcontextrestored', onContextRestored);
 
+    const scheduleFallbackTick = (cb: () => void, delayMs: number) => {
+      clearScheduledTimeout();
+      timeoutId = window.setTimeout(() => {
+        timeoutId = 0;
+        if (!disposed) cb();
+      }, delayMs);
+    };
+
     const afterDraw = (cb: () => void) => {
-      const gl = renderer.getContext() as WebGL2RenderingContext;
-      const sync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
-      gl.flush();
+      if (disposed || contextLost) return;
+      clearScheduledTimeout();
+      clearPendingSync();
+
+      const gl = renderer.getContext() as Partial<WebGL2RenderingContext> | null;
+      const canUseFence =
+        Boolean(gl) &&
+        typeof gl?.fenceSync === 'function' &&
+        typeof gl?.getSyncParameter === 'function' &&
+        typeof gl?.deleteSync === 'function' &&
+        typeof gl?.flush === 'function' &&
+        typeof gl?.SYNC_GPU_COMMANDS_COMPLETE === 'number' &&
+        typeof gl?.SYNC_STATUS === 'number' &&
+        typeof gl?.UNSIGNALED === 'number' &&
+        !(typeof gl?.isContextLost === 'function' && gl.isContextLost());
+
+      if (!canUseFence || !gl) {
+        scheduleFallbackTick(cb, 80);
+        return;
+      }
+
+      let sync: WebGLSync | null = null;
+      try {
+        sync = gl.fenceSync!(gl.SYNC_GPU_COMMANDS_COMPLETE!, 0);
+        gl.flush!();
+      } catch {
+        scheduleFallbackTick(cb, 80);
+        return;
+      }
+      if (!sync) {
+        scheduleFallbackTick(cb, 80);
+        return;
+      }
+      pendingSync = sync;
+
       const poll = () => {
-        if (disposed) return;
-        const state = sync && gl.getSyncParameter(sync, gl.SYNC_STATUS);
+        timeoutId = 0;
+        if (disposed || contextLost || pendingSync !== sync) {
+          if (pendingSync === sync) clearPendingSync();
+          return;
+        }
+        if (typeof gl.isContextLost === 'function' && gl.isContextLost()) {
+          clearPendingSync();
+          return;
+        }
+        let state: number | null = null;
+        try {
+          state = gl.getSyncParameter!(sync!, gl.SYNC_STATUS!) as number;
+        } catch {
+          clearPendingSync();
+          scheduleFallbackTick(cb, 80);
+          return;
+        }
         if (state === gl.UNSIGNALED) {
-          frameId = window.setTimeout(poll, 5);
+          scheduleFallbackTick(poll, 5);
         } else {
-          if (sync) gl.deleteSync(sync);
-          frameId = window.setTimeout(cb, 80);
+          clearPendingSync();
+          scheduleFallbackTick(cb, 80);
         }
       };
-      frameId = window.setTimeout(poll, 5);
+      scheduleFallbackTick(poll, 5);
     };
 
     const tick = () => {
+      rafId = 0;
       if (disposed) return;
       const now = performance.now();
       const dt = Math.min(0.05, (now - lastTime) / 1000);
@@ -204,28 +295,39 @@ export default function GarageViewport({
       if (isSoftwareGl && !document.hidden && !contextLost) {
         afterDraw(tick);
       } else {
-        frameId = requestAnimationFrame(tick);
+        rafId = requestAnimationFrame(tick);
       }
     };
     tick();
 
     return () => {
       disposed = true;
-      cancelAnimationFrame(frameId);
-      clearTimeout(frameId);
+      if (rafId) {
+        cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
+      clearScheduledTimeout();
+      clearPendingSync();
       renderer.domElement.removeEventListener('webglcontextlost', onContextLost);
       renderer.domElement.removeEventListener('webglcontextrestored', onContextRestored);
       window.removeEventListener('resize', onResize);
       resizeObserver.disconnect();
       carRef.current?.dispose();
+      carRef.current = null;
       textures.dispose();
+      texturesRef.current = null;
       floorMat.dispose();
       floor.geometry.dispose();
       pedestalGeo.dispose();
       pedestalMat.dispose();
       ringGeo.dispose();
       ringMat.dispose();
+      (scene.environment as THREE.Texture | null | undefined)?.dispose();
+      scene.environment = null;
+      sceneRef.current = null;
+      renderer.renderLists?.dispose();
       renderer.dispose();
+      rendererRef.current = null;
       if (renderer.domElement.parentNode === container) {
         container.removeChild(renderer.domElement);
       }
@@ -258,6 +360,8 @@ export default function GarageViewport({
     if (carRef.current) {
       scene.remove(carRef.current.root);
       carRef.current.dispose();
+      carRef.current = null;
+      rendererRef.current?.renderLists?.dispose();
     }
     const nextBaseTeam = TEAMS.find((t) => t.id === teamId) ?? TEAMS[0];
     const effectiveAdmin =

@@ -94,6 +94,11 @@ interface ServerPlayerRuntime {
   gapExtrapolatedSec: number;
   maxProgress: number;
   finishOrder: number | null;
+  lapStartElapsedSec: number;
+  completedLaps: number;
+  minObservedServerLapSec: number | null;
+  lapCrossedHalfway: boolean;
+  reconnectedThisLap: boolean;
 }
 
 interface ServerAiAgent {
@@ -131,16 +136,25 @@ const _v3 = new THREE.Vector3();
 // Global roomCode -> Colyseus roomId lookup for instant 6-character code joins
 const activeRoomsByCode = new Map<string, string>();
 
-export function resolveRoomIdByCode(rawCode: string): string | null {
+export async function resolveRoomIdByCode(rawCode: string): Promise<string | null> {
   const code = (rawCode || '').trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
   if (code.length !== 6) return null;
   const roomId = activeRoomsByCode.get(code) ?? null;
-  if (!roomId) return null;
-  if (!matchMaker.getLocalRoomById(roomId)) {
+  if (roomId) {
+    if (matchMaker.getLocalRoomById(roomId)) {
+      return roomId;
+    }
     activeRoomsByCode.delete(code);
+  }
+  try {
+    const matched = await matchMaker.getRoomById(code);
+    if (matched?.roomId) {
+      return matched.roomId;
+    }
+  } catch {
     return null;
   }
-  return roomId;
+  return null;
 }
 
 function allocateRoomCode(): string {
@@ -266,7 +280,18 @@ export class ApexRaceRoom extends Room<{
   private spline: TrackSplineData | null = null;
   private collisionCooldowns = new Map<string, number>();
 
+  private static readonly FIXED_PHYSICS_DT = 1 / 120;
   private lastTickMs = 0;
+  private physicsAccumSec = 0;
+  private serverAiRivalsPool: Array<{
+    id: string;
+    x: number;
+    z: number;
+    vx: number;
+    vz: number;
+    retired: boolean;
+  }> = [];
+  private serverAiRivalsCount = 0;
   private snapshotAccum = 0;
   private countdownTimer = 0;
   private weatherCycleIdx = 0;
@@ -537,6 +562,11 @@ export class ApexRaceRoom extends Room<{
       gapExtrapolatedSec: 0,
       maxProgress: -0.05,
       finishOrder: null,
+      lapStartElapsedSec: 0,
+      completedLaps: 0,
+      minObservedServerLapSec: null,
+      lapCrossedHalfway: false,
+      reconnectedThisLap: false,
     });
     this.sessionToUid.set(client.sessionId, auth.uid);
 
@@ -571,6 +601,9 @@ export class ApexRaceRoom extends Room<{
     const runtime = this.runtimePlayers.get(uid);
     if (runtime) {
       runtime.sessionId = client.sessionId;
+      if (this.state.status === 'racing') {
+        runtime.reconnectedThisLap = true;
+      }
     }
     if (p) {
       p.connected = true;
@@ -1169,6 +1202,7 @@ export class ApexRaceRoom extends Room<{
     this.countdownTimer = 0;
     this.state.countdownLights = 0;
     this.state.raceElapsed = 0;
+    this.physicsAccumSec = 0;
     this.state.fastestLapDriverId = '';
     this.state.fastestLapDriverCode = '';
     this.state.fastestLapTime = 0;
@@ -1209,6 +1243,11 @@ export class ApexRaceRoom extends Room<{
           runtime.gapExtrapolatedSec = 0;
           runtime.maxProgress = initialProg;
           runtime.finishOrder = null;
+          runtime.lapStartElapsedSec = 0;
+          runtime.completedLaps = 0;
+          runtime.minObservedServerLapSec = null;
+          runtime.lapCrossedHalfway = false;
+          runtime.reconnectedThisLap = false;
         }
       } else {
         const team = TEAMS.find((t) => t.id === entry.teamId) ?? TEAMS[0];
@@ -1281,6 +1320,7 @@ export class ApexRaceRoom extends Room<{
     this.countdownTimer = 0;
     this.state.countdownLights = 0;
     this.state.raceElapsed = 0;
+    this.physicsAccumSec = 0;
     this.state.resultsJson = '[]';
     this.results = [];
     this.nextFinishOrder = 1;
@@ -1379,23 +1419,6 @@ export class ApexRaceRoom extends Room<{
         ? rawProg
         : prev.totalProgress + 0.55;
 
-    const nextBestLap =
-      typeof frame.bestLapTime === 'number' &&
-      Number.isFinite(frame.bestLapTime) &&
-      frame.bestLapTime >= 12 &&
-      frame.bestLapTime <= 3600
-        ? prev.bestLapTime === null
-          ? frame.bestLapTime
-          : Math.min(prev.bestLapTime, frame.bestLapTime)
-        : prev.bestLapTime;
-    const nextLastLap =
-      typeof frame.lastLapTime === 'number' &&
-      Number.isFinite(frame.lastLapTime) &&
-      frame.lastLapTime >= 12 &&
-      frame.lastLapTime <= 3600
-        ? frame.lastLapTime
-        : prev.lastLapTime;
-
     // Server-enforced finish validation on 0-indexed progress scale:
     // On a 3-lap race, final lap runs from 2.0 to ~2.999 and wraps to ~2.002 on crossing.
     const reachedFinalSector =
@@ -1403,7 +1426,10 @@ export class ApexRaceRoom extends Room<{
       (runtime.maxProgress >= maxLaps - 0.14 ||
         prev.totalProgress >= maxLaps - 0.14 ||
         rawProg >= maxLaps - 0.08);
-    const minRaceDurationSec = maxLaps * 10;
+    const minPossibleLapSec = this.spline
+      ? Math.max(12, Math.floor(this.spline.totalLength / 115))
+      : 12;
+    const minRaceDurationSec = maxLaps * minPossibleLapSec;
     const canFinish =
       this.state.status === 'racing' &&
       this.state.raceElapsed >= minRaceDurationSec &&
@@ -1417,6 +1443,61 @@ export class ApexRaceRoom extends Room<{
     } else if (!isFinished) {
       runtime.maxProgress = Math.max(runtime.maxProgress, validatedProg);
     }
+
+    // Track server-side lap transitions & halfway checkpoint so spoofed lap times are rejected
+    const currentLapStartProg = validatedLap - 1;
+    if (
+      validatedProg >= currentLapStartProg + 0.45 &&
+      validatedProg <= currentLapStartProg + 0.99
+    ) {
+      runtime.lapCrossedHalfway = true;
+    }
+    const crossedNewLap = !prev.finished && (validatedLap > prev.lap || newlyFinished);
+    if (crossedNewLap && this.state.status === 'racing') {
+      const serverLapElapsed = Math.max(0, this.state.raceElapsed - runtime.lapStartElapsedSec);
+      const plausibleLapCrossing =
+        serverLapElapsed >= minPossibleLapSec &&
+        (runtime.lapCrossedHalfway || reachedFinalSector || newlyFinished);
+      if (plausibleLapCrossing) {
+        runtime.completedLaps += 1;
+        if (!runtime.reconnectedThisLap) {
+          runtime.minObservedServerLapSec =
+            runtime.minObservedServerLapSec === null
+              ? serverLapElapsed
+              : Math.min(runtime.minObservedServerLapSec, serverLapElapsed);
+        }
+      }
+      runtime.lapStartElapsedSec = this.state.raceElapsed;
+      runtime.lapCrossedHalfway = false;
+      runtime.reconnectedThisLap = false;
+    }
+
+    const lapTimeFloorSec =
+      runtime.minObservedServerLapSec !== null
+        ? Math.max(minPossibleLapSec, runtime.minObservedServerLapSec - 8.0)
+        : minPossibleLapSec;
+    const isPlausibleLapTime = (t: unknown): t is number =>
+      typeof t === 'number' &&
+      Number.isFinite(t) &&
+      runtime.completedLaps >= 1 &&
+      t >= lapTimeFloorSec &&
+      t <= 3600 &&
+      t <= this.state.raceElapsed + 2.0;
+
+    const nextBestLap =
+      typeof frame.bestLapTime === 'number' && frame.bestLapTime === prev.bestLapTime
+        ? prev.bestLapTime
+        : isPlausibleLapTime(frame.bestLapTime)
+          ? prev.bestLapTime === null
+            ? frame.bestLapTime
+            : Math.min(prev.bestLapTime, frame.bestLapTime)
+          : prev.bestLapTime;
+    const nextLastLap =
+      typeof frame.lastLapTime === 'number' && frame.lastLapTime === prev.lastLapTime
+        ? prev.lastLapTime
+        : isPlausibleLapTime(frame.lastLapTime)
+          ? frame.lastLapTime
+          : prev.lastLapTime;
 
     const finishTime = isFinished
       ? prev.finishTime ?? round3(this.state.raceElapsed)
@@ -1506,9 +1587,63 @@ export class ApexRaceRoom extends Room<{
       this.state.raceElapsed = round2(this.state.raceElapsed + dt);
       this.updateRoomWeather(dt);
 
-      const subSteps = 2;
-      const subDt = dt / subSteps;
+      const subDt = ApexRaceRoom.FIXED_PHYSICS_DT;
+      this.physicsAccumSec = Math.min(0.05, this.physicsAccumSec + dt);
+      const subSteps = Math.min(6, Math.floor(this.physicsAccumSec / subDt));
+      this.physicsAccumSec -= subSteps * subDt;
+
       for (let s = 0; s < subSteps; s++) {
+        // Rebuild reusable rivals list once per substep (zero per-car array allocations)
+        let rIdx = 0;
+        const pushRival = (
+          id: string,
+          x: number,
+          z: number,
+          vx: number,
+          vz: number,
+          retired: boolean
+        ) => {
+          const slot = this.serverAiRivalsPool[rIdx];
+          if (slot) {
+            slot.id = id;
+            slot.x = x;
+            slot.z = z;
+            slot.vx = vx;
+            slot.vz = vz;
+            slot.retired = retired;
+          } else {
+            this.serverAiRivalsPool.push({ id, x, z, vx, vz, retired });
+          }
+          rIdx += 1;
+        };
+        for (const p of this.state.players.values()) {
+          if (!p.connected) continue;
+          const rt = this.runtimePlayers.get(p.uid);
+          if (rt && !rt.telemetry.pitting) {
+            pushRival(
+              p.uid,
+              rt.telemetry.x,
+              rt.telemetry.z,
+              rt.telemetry.vx,
+              rt.telemetry.vz,
+              rt.telemetry.retired
+            );
+          }
+        }
+        for (const other of this.aiAgents) {
+          if (!other.car.inPitLane) {
+            pushRival(
+              other.id,
+              other.car.position.x,
+              other.car.position.z,
+              other.car.velocity.x,
+              other.car.velocity.z,
+              other.car.retired
+            );
+          }
+        }
+        this.serverAiRivalsCount = rIdx;
+
         for (const agent of this.aiAgents) {
           const pInputs = this.computeServerAiInputs(agent, subDt);
           stepVehiclePhysics(
@@ -1750,37 +1885,8 @@ export class ApexRaceRoom extends Room<{
       car.damage.suspension < 45 ||
       car.damage.floor < 45;
 
-    const rivals: Array<{
-      x: number;
-      z: number;
-      vx: number;
-      vz: number;
-      retired: boolean;
-    }> = [];
-    for (const p of this.state.players.values()) {
-      if (!p.connected) continue;
-      const rt = this.runtimePlayers.get(p.uid);
-      if (rt && !rt.telemetry.pitting) {
-        rivals.push({
-          x: rt.telemetry.x,
-          z: rt.telemetry.z,
-          vx: rt.telemetry.vx,
-          vz: rt.telemetry.vz,
-          retired: rt.telemetry.retired,
-        });
-      }
-    }
-    for (const other of this.aiAgents) {
-      if (other !== agent && !other.car.inPitLane) {
-        rivals.push({
-          x: other.car.position.x,
-          z: other.car.position.z,
-          vx: other.car.velocity.x,
-          vz: other.car.velocity.z,
-          retired: other.car.retired,
-        });
-      }
-    }
+    const rivals = this.serverAiRivalsPool;
+    const rivalsCount = this.serverAiRivalsCount;
 
     const sampleDist = spline.totalLength / total;
     const lookDistMeters = THREE.MathUtils.lerp(
@@ -1821,7 +1927,9 @@ export class ApexRaceRoom extends Room<{
     let blockingRival: (typeof rivals)[number] | null = null;
     let blockingLat = 0;
 
-    for (const r of rivals) {
+    for (let rIdx = 0; rIdx < rivalsCount; rIdx++) {
+      const r = rivals[rIdx];
+      if (r.id === agent.id) continue;
       const dx = r.x - car.position.x;
       const dz = r.z - car.position.z;
       const fwdDist = dx * curSample.tangent.x + dz * curSample.tangent.z;

@@ -223,7 +223,14 @@ export class RaceEngine {
   private paused = false;
   private disposed = false;
   private contextLost = false;
-  private frameId = 0;
+  private static readonly FIXED_PHYSICS_DT = 1 / 120;
+  private rafId = 0;
+  private timeoutId = 0;
+  private pendingGpuSync: WebGLSync | null = null;
+  private physicsAccumSec = 0;
+  private pendingShiftUp = false;
+  private pendingShiftDown = false;
+  private pendingDrsToggle = false;
   private lastFrameMs = 0;
 
   // Adaptive Graphics Quality & Frame Pacing Governor (0 = low, 1 = medium, 2 = high)
@@ -289,30 +296,36 @@ export class RaceEngine {
   private sprayPositions!: Float32Array;
   private sprayVelocities: Float32Array = new Float32Array(240 * 3);
   private sprayCursor = 0;
+  private sprayActive = false;
   private sparkPoints!: THREE.Points;
   private sparkPositions!: Float32Array;
   private sparkVelocities: Float32Array = new Float32Array(220 * 3);
   private sparkCursor = 0;
+  private sparkActive = false;
   private sparkTexture?: THREE.CanvasTexture;
   private damageSmokePoints!: THREE.Points;
   private damageSmokePositions!: Float32Array;
   private damageSmokeVelocities: Float32Array = new Float32Array(180 * 3);
   private damageSmokeLife: Float32Array = new Float32Array(180);
   private damageSmokeCursor = 0;
+  private damageSmokeActive = false;
   private smokeTexture?: THREE.CanvasTexture;
   private gravelDustPoints!: THREE.Points;
   private gravelDustPositions!: Float32Array;
   private gravelDustVelocities: Float32Array = new Float32Array(220 * 3);
   private gravelDustLife: Float32Array = new Float32Array(220);
   private gravelDustCursor = 0;
+  private gravelDustActive = false;
   private gravelDustTexture?: THREE.CanvasTexture;
   private gravelPebblePoints!: THREE.Points;
   private gravelPebblePositions!: Float32Array;
   private gravelPebbleVelocities: Float32Array = new Float32Array(200 * 3);
   private gravelPebbleCursor = 0;
+  private gravelPebbleActive = false;
   private resizeObserver?: ResizeObserver;
   private debrisPool: DebrisParticle[] = [];
   private debrisCursor = 0;
+  private debrisActive = false;
   private debrisGroup = new THREE.Group();
   private debrisGeo?: THREE.BoxGeometry;
   private debrisMat?: THREE.MeshStandardMaterial;
@@ -573,10 +586,17 @@ export class RaceEngine {
   private handleContextLost = (e: Event) => {
     e.preventDefault();
     this.contextLost = true;
+    this.clearScheduledTimeout();
+    this.clearPendingGpuSync();
+    if (!this.disposed && !this.rafId) {
+      this.rafId = requestAnimationFrame(this.tick);
+    }
   };
 
   private handleContextRestored = () => {
     this.contextLost = false;
+    this.physicsAccumSec = 0;
+    this.clearPendingGpuSync();
     this.lastFrameMs = performance.now();
     this.applyGraphicsTier(this.resolvedQuality);
   };
@@ -1021,6 +1041,7 @@ export class RaceEngine {
     });
     this.sprayPoints = new THREE.Points(sprayGeo, sprayMat);
     this.sprayPoints.frustumCulled = false;
+    this.sprayPoints.visible = false;
     this.scene.add(this.sprayPoints);
 
     // Dedicated Titanium Skid-Plank Sparks (additive hot amber-orange glow)
@@ -1054,6 +1075,7 @@ export class RaceEngine {
     });
     this.sparkPoints = new THREE.Points(sparkGeo, sparkMat);
     this.sparkPoints.frustumCulled = false;
+    this.sparkPoints.visible = false;
     this.scene.add(this.sparkPoints);
 
     // Pre-allocated Dark Damage Smoke Plume Buffer (power unit / collision damage smoke)
@@ -1085,6 +1107,7 @@ export class RaceEngine {
     });
     this.damageSmokePoints = new THREE.Points(smokeGeo, smokeMat);
     this.damageSmokePoints.frustumCulled = false;
+    this.damageSmokePoints.visible = false;
     this.scene.add(this.damageSmokePoints);
 
     // Pre-allocated Gravel Trap Dust Plume Buffer (golden-tan billowing clouds)
@@ -1116,6 +1139,7 @@ export class RaceEngine {
     });
     this.gravelDustPoints = new THREE.Points(dustGeo, dustMat);
     this.gravelDustPoints.frustumCulled = false;
+    this.gravelDustPoints.visible = false;
     this.scene.add(this.gravelDustPoints);
 
     // Pre-allocated Flying Gravel Pebbles Buffer (crisp bouncing stones kicked up behind tires)
@@ -1133,6 +1157,7 @@ export class RaceEngine {
     });
     this.gravelPebblePoints = new THREE.Points(pebbleGeo, pebbleMat);
     this.gravelPebblePoints.frustumCulled = false;
+    this.gravelPebblePoints.visible = false;
     this.scene.add(this.gravelPebblePoints);
   }
 
@@ -2043,7 +2068,11 @@ export class RaceEngine {
 
   public setPaused(paused: boolean) {
     this.paused = paused;
+    this.physicsAccumSec = 0;
     if (paused) {
+      this.pendingShiftUp = false;
+      this.pendingShiftDown = false;
+      this.pendingDrsToggle = false;
       this.inputManager.clearTouchInput();
     }
   }
@@ -2598,7 +2627,9 @@ export class RaceEngine {
   private spawnDebris(worldPos: THREE.Vector3, count: number) {
     const poolLen = this.debrisPool.length;
     if (poolLen === 0) return;
-    const spawnCount = Math.min(count, poolLen);
+    const scaled = this.resolvedQuality === 0 ? Math.max(1, Math.ceil(count * 0.55)) : count;
+    const spawnCount = Math.min(scaled, poolLen);
+    this.debrisActive = true;
     for (let i = 0; i < spawnCount; i++) {
       const slot = this.debrisPool[this.debrisCursor];
       this.debrisCursor = (this.debrisCursor + 1) % poolLen;
@@ -2632,12 +2663,15 @@ export class RaceEngine {
     this.sprayVelocities[idx + 1] = isSpark ? 3.5 : 1.8 + Math.random() * 2.2;
     this.sprayVelocities[idx + 2] = (Math.random() - 0.5) * 2.4;
     this.sprayCursor = (this.sprayCursor + 1) % 240;
+    this.sprayActive = true;
+    this.sprayPoints.visible = true;
   }
 
   private emitSparks(pos: THREE.Vector3, heading: number, vel: THREE.Vector3, count = 4) {
     const sinH = Math.sin(heading);
     const cosH = Math.cos(heading);
-    for (let i = 0; i < count; i++) {
+    const burst = this.resolvedQuality === 0 ? Math.max(1, Math.ceil(count * 0.5)) : count;
+    for (let i = 0; i < burst; i++) {
       const idx = this.sparkCursor * 3;
       this.sparkPositions[idx] = pos.x + sinH * (1.2 + Math.random() * 0.9) + (Math.random() - 0.5) * 0.65;
       this.sparkPositions[idx + 1] = pos.y + 0.09 + Math.random() * 0.08;
@@ -2648,6 +2682,8 @@ export class RaceEngine {
       this.sparkVelocities[idx + 2] = vel.z * 0.35 + cosH * (5 + Math.random() * 5) + (Math.random() - 0.5) * 4.5;
       this.sparkCursor = (this.sparkCursor + 1) % 220;
     }
+    this.sparkActive = true;
+    this.sparkPoints.visible = true;
   }
 
   private emitTireSmoke(pos: THREE.Vector3, heading: number, isFront: boolean) {
@@ -2667,6 +2703,8 @@ export class RaceEngine {
       this.sprayVelocities[idx + 2] = (Math.random() - 0.5) * 2.2;
       this.sprayCursor = (this.sprayCursor + 1) % 240;
     }
+    this.sprayActive = true;
+    this.sprayPoints.visible = true;
   }
 
   private emitDamageSmoke(pos: THREE.Vector3, heading: number, count = 1) {
@@ -2684,6 +2722,8 @@ export class RaceEngine {
       this.damageSmokeLife[this.damageSmokeCursor] = 1.15 + Math.random() * 0.55;
       this.damageSmokeCursor = (this.damageSmokeCursor + 1) % 180;
     }
+    this.damageSmokeActive = true;
+    this.damageSmokePoints.visible = true;
   }
 
   private emitGravelSpray(pos: THREE.Vector3, heading: number, vel: THREE.Vector3, speedMs: number) {
@@ -2703,8 +2743,11 @@ export class RaceEngine {
       this.gravelDustLife[this.gravelDustCursor] = 0.9 + Math.random() * 0.55;
       this.gravelDustCursor = (this.gravelDustCursor + 1) % 220;
     }
+    this.gravelDustActive = true;
+    this.gravelDustPoints.visible = true;
     // Bouncing stones kicked backward
-    const pebbleBurst = Math.round(2 + intensity * 3);
+    const basePebbles = Math.round(2 + intensity * 3);
+    const pebbleBurst = this.resolvedQuality === 0 ? Math.max(1, Math.ceil(basePebbles * 0.5)) : basePebbles;
     for (let i = 0; i < pebbleBurst; i++) {
       const idx = this.gravelPebbleCursor * 3;
       const sideX = (Math.random() > 0.5 ? 1 : -1) * (0.75 + Math.random() * 0.45);
@@ -2716,6 +2759,8 @@ export class RaceEngine {
       this.gravelPebbleVelocities[idx + 2] = vel.z * 0.18 + cosH * (3.5 + Math.random() * 4.5) + (Math.random() - 0.5) * 5.2;
       this.gravelPebbleCursor = (this.gravelPebbleCursor + 1) % 200;
     }
+    this.gravelPebbleActive = true;
+    this.gravelPebblePoints.visible = true;
   }
 
   private updateWeather(dt: number) {
@@ -2825,136 +2870,168 @@ export class RaceEngine {
       this.rainPoints.geometry.attributes.position.needsUpdate = true;
     }
 
-    // Update spray particles (upload buffer only when active)
-    let sprayMoved = false;
-    for (let i = 0; i < 240; i++) {
-      const idx = i * 3;
-      if (this.sprayPositions[idx + 1] > -100) {
-        sprayMoved = true;
-        this.sprayPositions[idx] += this.sprayVelocities[idx] * dt;
-        this.sprayPositions[idx + 1] += this.sprayVelocities[idx + 1] * dt;
-        this.sprayPositions[idx + 2] += this.sprayVelocities[idx + 2] * dt;
-        this.sprayVelocities[idx + 1] -= 5.5 * dt;
-        if (this.sprayPositions[idx + 1] < -1) {
-          this.sprayPositions[idx + 1] = -9999;
+    // Update spray particles (skip loop and hide Points when idle)
+    if (this.sprayActive) {
+      let sprayMoved = false;
+      for (let i = 0; i < 240; i++) {
+        const idx = i * 3;
+        if (this.sprayPositions[idx + 1] > -100) {
+          sprayMoved = true;
+          this.sprayPositions[idx] += this.sprayVelocities[idx] * dt;
+          this.sprayPositions[idx + 1] += this.sprayVelocities[idx + 1] * dt;
+          this.sprayPositions[idx + 2] += this.sprayVelocities[idx + 2] * dt;
+          this.sprayVelocities[idx + 1] -= 5.5 * dt;
+          if (this.sprayPositions[idx + 1] < -1) {
+            this.sprayPositions[idx + 1] = -9999;
+          }
         }
       }
-    }
-    if (sprayMoved) {
-      this.sprayPoints.geometry.attributes.position.needsUpdate = true;
+      if (sprayMoved) {
+        this.sprayPoints.geometry.attributes.position.needsUpdate = true;
+      } else {
+        this.sprayActive = false;
+        this.sprayPoints.visible = false;
+      }
     }
 
     // Update titanium skid-plank sparks with crisp asphalt bounce
-    let sparkMoved = false;
-    for (let i = 0; i < 220; i++) {
-      const idx = i * 3;
-      if (this.sparkPositions[idx + 1] > -100) {
-        sparkMoved = true;
-        this.sparkPositions[idx] += this.sparkVelocities[idx] * dt;
-        this.sparkPositions[idx + 1] += this.sparkVelocities[idx + 1] * dt;
-        this.sparkPositions[idx + 2] += this.sparkVelocities[idx + 2] * dt;
-        this.sparkVelocities[idx + 1] -= 13.5 * dt;
-        this.sparkVelocities[idx] *= 1 - 1.4 * dt;
-        this.sparkVelocities[idx + 2] *= 1 - 1.4 * dt;
-        if (this.sparkPositions[idx + 1] < 0.03 && this.sparkVelocities[idx + 1] < 0) {
-          this.sparkPositions[idx + 1] = 0.03;
-          this.sparkVelocities[idx + 1] *= -0.35;
-          if (Math.abs(this.sparkVelocities[idx + 1]) < 0.45) {
+    if (this.sparkActive) {
+      let sparkMoved = false;
+      for (let i = 0; i < 220; i++) {
+        const idx = i * 3;
+        if (this.sparkPositions[idx + 1] > -100) {
+          sparkMoved = true;
+          this.sparkPositions[idx] += this.sparkVelocities[idx] * dt;
+          this.sparkPositions[idx + 1] += this.sparkVelocities[idx + 1] * dt;
+          this.sparkPositions[idx + 2] += this.sparkVelocities[idx + 2] * dt;
+          this.sparkVelocities[idx + 1] -= 13.5 * dt;
+          this.sparkVelocities[idx] *= 1 - 1.4 * dt;
+          this.sparkVelocities[idx + 2] *= 1 - 1.4 * dt;
+          if (this.sparkPositions[idx + 1] < 0.03 && this.sparkVelocities[idx + 1] < 0) {
+            this.sparkPositions[idx + 1] = 0.03;
+            this.sparkVelocities[idx + 1] *= -0.35;
+            if (Math.abs(this.sparkVelocities[idx + 1]) < 0.45) {
+              this.sparkPositions[idx + 1] = -9999;
+            }
+          } else if (this.sparkPositions[idx + 1] < -1) {
             this.sparkPositions[idx + 1] = -9999;
           }
-        } else if (this.sparkPositions[idx + 1] < -1) {
-          this.sparkPositions[idx + 1] = -9999;
         }
       }
-    }
-    if (sparkMoved) {
-      this.sparkPoints.geometry.attributes.position.needsUpdate = true;
+      if (sparkMoved) {
+        this.sparkPoints.geometry.attributes.position.needsUpdate = true;
+      } else {
+        this.sparkActive = false;
+        this.sparkPoints.visible = false;
+      }
     }
 
     // Update billowing gravel trap dust plumes
-    let dustMoved = false;
-    for (let i = 0; i < 220; i++) {
-      if (this.gravelDustLife[i] > 0) {
-        dustMoved = true;
-        this.gravelDustLife[i] -= dt;
-        const idx = i * 3;
-        if (this.gravelDustLife[i] <= 0) {
-          this.gravelDustPositions[idx + 1] = -9999;
-        } else {
-          this.gravelDustPositions[idx] += this.gravelDustVelocities[idx] * dt;
-          this.gravelDustPositions[idx + 1] += this.gravelDustVelocities[idx + 1] * dt;
-          this.gravelDustPositions[idx + 2] += this.gravelDustVelocities[idx + 2] * dt;
-          this.gravelDustVelocities[idx] *= 1 - 1.5 * dt;
-          this.gravelDustVelocities[idx + 2] *= 1 - 1.5 * dt;
-          this.gravelDustVelocities[idx + 1] = Math.max(0.25, this.gravelDustVelocities[idx + 1] - 1.4 * dt);
-        }
-      }
-    }
-    if (dustMoved) {
-      this.gravelDustPoints.geometry.attributes.position.needsUpdate = true;
-    }
-
-    // Update bouncing gravel pebbles
-    let pebbleMoved = false;
-    for (let i = 0; i < 200; i++) {
-      const idx = i * 3;
-      if (this.gravelPebblePositions[idx + 1] > -100) {
-        pebbleMoved = true;
-        this.gravelPebblePositions[idx] += this.gravelPebbleVelocities[idx] * dt;
-        this.gravelPebblePositions[idx + 1] += this.gravelPebbleVelocities[idx + 1] * dt;
-        this.gravelPebblePositions[idx + 2] += this.gravelPebbleVelocities[idx + 2] * dt;
-        this.gravelPebbleVelocities[idx + 1] -= 15.0 * dt;
-        if (this.gravelPebblePositions[idx + 1] < 0.04 && this.gravelPebbleVelocities[idx + 1] < 0) {
-          this.gravelPebblePositions[idx + 1] = 0.04;
-          this.gravelPebbleVelocities[idx + 1] *= -0.32;
-          this.gravelPebbleVelocities[idx] *= 0.65;
-          this.gravelPebbleVelocities[idx + 2] *= 0.65;
-          if (Math.abs(this.gravelPebbleVelocities[idx + 1]) < 0.5) {
-            this.gravelPebblePositions[idx + 1] = -9999;
+    if (this.gravelDustActive) {
+      let dustMoved = false;
+      for (let i = 0; i < 220; i++) {
+        if (this.gravelDustLife[i] > 0) {
+          dustMoved = true;
+          this.gravelDustLife[i] -= dt;
+          const idx = i * 3;
+          if (this.gravelDustLife[i] <= 0) {
+            this.gravelDustPositions[idx + 1] = -9999;
+          } else {
+            this.gravelDustPositions[idx] += this.gravelDustVelocities[idx] * dt;
+            this.gravelDustPositions[idx + 1] += this.gravelDustVelocities[idx + 1] * dt;
+            this.gravelDustPositions[idx + 2] += this.gravelDustVelocities[idx + 2] * dt;
+            this.gravelDustVelocities[idx] *= 1 - 1.5 * dt;
+            this.gravelDustVelocities[idx + 2] *= 1 - 1.5 * dt;
+            this.gravelDustVelocities[idx + 1] = Math.max(0.25, this.gravelDustVelocities[idx + 1] - 1.4 * dt);
           }
         }
       }
+      if (dustMoved) {
+        this.gravelDustPoints.geometry.attributes.position.needsUpdate = true;
+      } else {
+        this.gravelDustActive = false;
+        this.gravelDustPoints.visible = false;
+      }
     }
-    if (pebbleMoved) {
-      this.gravelPebblePoints.geometry.attributes.position.needsUpdate = true;
+
+    // Update bouncing gravel pebbles
+    if (this.gravelPebbleActive) {
+      let pebbleMoved = false;
+      for (let i = 0; i < 200; i++) {
+        const idx = i * 3;
+        if (this.gravelPebblePositions[idx + 1] > -100) {
+          pebbleMoved = true;
+          this.gravelPebblePositions[idx] += this.gravelPebbleVelocities[idx] * dt;
+          this.gravelPebblePositions[idx + 1] += this.gravelPebbleVelocities[idx + 1] * dt;
+          this.gravelPebblePositions[idx + 2] += this.gravelPebbleVelocities[idx + 2] * dt;
+          this.gravelPebbleVelocities[idx + 1] -= 15.0 * dt;
+          if (this.gravelPebblePositions[idx + 1] < 0.04 && this.gravelPebbleVelocities[idx + 1] < 0) {
+            this.gravelPebblePositions[idx + 1] = 0.04;
+            this.gravelPebbleVelocities[idx + 1] *= -0.32;
+            this.gravelPebbleVelocities[idx] *= 0.65;
+            this.gravelPebbleVelocities[idx + 2] *= 0.65;
+            if (Math.abs(this.gravelPebbleVelocities[idx + 1]) < 0.5) {
+              this.gravelPebblePositions[idx + 1] = -9999;
+            }
+          }
+        }
+      }
+      if (pebbleMoved) {
+        this.gravelPebblePoints.geometry.attributes.position.needsUpdate = true;
+      } else {
+        this.gravelPebbleActive = false;
+        this.gravelPebblePoints.visible = false;
+      }
     }
 
     // Update dark engine/crash damage smoke plumes
-    let smokeMoved = false;
-    for (let i = 0; i < 180; i++) {
-      if (this.damageSmokeLife[i] > 0) {
-        smokeMoved = true;
-        this.damageSmokeLife[i] -= dt;
-        const idx = i * 3;
-        if (this.damageSmokeLife[i] <= 0) {
-          this.damageSmokePositions[idx + 1] = -9999;
-        } else {
-          this.damageSmokePositions[idx] += this.damageSmokeVelocities[idx] * dt;
-          this.damageSmokePositions[idx + 1] += this.damageSmokeVelocities[idx + 1] * dt;
-          this.damageSmokePositions[idx + 2] += this.damageSmokeVelocities[idx + 2] * dt;
-          this.damageSmokeVelocities[idx] *= 1 - 1.2 * dt;
-          this.damageSmokeVelocities[idx + 1] += 0.35 * dt;
-          this.damageSmokeVelocities[idx + 2] *= 1 - 1.2 * dt;
+    if (this.damageSmokeActive) {
+      let smokeMoved = false;
+      for (let i = 0; i < 180; i++) {
+        if (this.damageSmokeLife[i] > 0) {
+          smokeMoved = true;
+          this.damageSmokeLife[i] -= dt;
+          const idx = i * 3;
+          if (this.damageSmokeLife[i] <= 0) {
+            this.damageSmokePositions[idx + 1] = -9999;
+          } else {
+            this.damageSmokePositions[idx] += this.damageSmokeVelocities[idx] * dt;
+            this.damageSmokePositions[idx + 1] += this.damageSmokeVelocities[idx + 1] * dt;
+            this.damageSmokePositions[idx + 2] += this.damageSmokeVelocities[idx + 2] * dt;
+            this.damageSmokeVelocities[idx] *= 1 - 1.2 * dt;
+            this.damageSmokeVelocities[idx + 1] += 0.35 * dt;
+            this.damageSmokeVelocities[idx + 2] *= 1 - 1.2 * dt;
+          }
         }
       }
-    }
-    if (smokeMoved) {
-      this.damageSmokePoints.geometry.attributes.position.needsUpdate = true;
+      if (smokeMoved) {
+        this.damageSmokePoints.geometry.attributes.position.needsUpdate = true;
+      } else {
+        this.damageSmokeActive = false;
+        this.damageSmokePoints.visible = false;
+      }
     }
 
     // Update pre-allocated carbon-fiber debris ring buffer (zero allocations/removals)
-    for (let i = 0; i < this.debrisPool.length; i++) {
-      const d = this.debrisPool[i];
-      if (d.life <= 0) continue;
-      d.life -= dt;
-      if (d.life <= 0) {
-        d.mesh.visible = false;
-        continue;
+    if (this.debrisActive) {
+      let debrisMoved = false;
+      for (let i = 0; i < this.debrisPool.length; i++) {
+        const d = this.debrisPool[i];
+        if (d.life <= 0) continue;
+        debrisMoved = true;
+        d.life -= dt;
+        if (d.life <= 0) {
+          d.mesh.visible = false;
+          continue;
+        }
+        d.mesh.position.addScaledVector(d.vel, dt);
+        d.vel.y -= 16 * dt;
+        d.mesh.rotation.x += d.rotVel.x * dt;
+        d.mesh.rotation.y += d.rotVel.y * dt;
       }
-      d.mesh.position.addScaledVector(d.vel, dt);
-      d.vel.y -= 16 * dt;
-      d.mesh.rotation.x += d.rotVel.x * dt;
-      d.mesh.rotation.y += d.rotVel.y * dt;
+      if (!debrisMoved) {
+        this.debrisActive = false;
+      }
     }
   }
 
@@ -5220,24 +5297,105 @@ export class RaceEngine {
     this.onTelemetry(snap);
   }
 
+  private clearScheduledTimeout() {
+    if (this.timeoutId) {
+      window.clearTimeout(this.timeoutId);
+      this.timeoutId = 0;
+    }
+  }
+
+  private scheduleFallbackTimeout(cb: () => void, delayMs: number) {
+    this.clearScheduledTimeout();
+    this.timeoutId = window.setTimeout(() => {
+      this.timeoutId = 0;
+      if (!this.disposed) cb();
+    }, delayMs);
+  }
+
+  private clearPendingGpuSync() {
+    if (!this.pendingGpuSync) return;
+    const sync = this.pendingGpuSync;
+    this.pendingGpuSync = null;
+    try {
+      const gl = this.renderer.getContext() as Partial<WebGL2RenderingContext> | null;
+      if (
+        gl &&
+        typeof gl.deleteSync === 'function' &&
+        !(typeof gl.isContextLost === 'function' && gl.isContextLost())
+      ) {
+        gl.deleteSync(sync);
+      }
+    } catch {
+      // Context may already be lost or disposed
+    }
+  }
+
   private afterDraw(cb: () => void) {
-    const gl = this.renderer.getContext() as WebGL2RenderingContext;
-    const sync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
-    gl.flush();
+    if (this.disposed || this.contextLost) return;
+    this.clearScheduledTimeout();
+    this.clearPendingGpuSync();
+
+    const gl = this.renderer.getContext() as Partial<WebGL2RenderingContext> | null;
+    const canUseFence =
+      Boolean(gl) &&
+      typeof gl?.fenceSync === 'function' &&
+      typeof gl?.getSyncParameter === 'function' &&
+      typeof gl?.deleteSync === 'function' &&
+      typeof gl?.flush === 'function' &&
+      typeof gl?.SYNC_GPU_COMMANDS_COMPLETE === 'number' &&
+      typeof gl?.SYNC_STATUS === 'number' &&
+      typeof gl?.UNSIGNALED === 'number' &&
+      !(typeof gl?.isContextLost === 'function' && gl.isContextLost());
+
+    if (!canUseFence || !gl) {
+      this.scheduleFallbackTimeout(cb, 80);
+      return;
+    }
+
+    let sync: WebGLSync | null = null;
+    try {
+      sync = gl.fenceSync!(gl.SYNC_GPU_COMMANDS_COMPLETE!, 0);
+      gl.flush!();
+    } catch {
+      this.scheduleFallbackTimeout(cb, 80);
+      return;
+    }
+    if (!sync) {
+      this.scheduleFallbackTimeout(cb, 80);
+      return;
+    }
+    this.pendingGpuSync = sync;
+
     const poll = () => {
-      if (this.disposed) return;
-      const state = sync && gl.getSyncParameter(sync, gl.SYNC_STATUS);
+      this.timeoutId = 0;
+      if (this.disposed || this.contextLost || this.pendingGpuSync !== sync) {
+        if (this.pendingGpuSync === sync) this.clearPendingGpuSync();
+        return;
+      }
+      if (typeof gl.isContextLost === 'function' && gl.isContextLost()) {
+        this.clearPendingGpuSync();
+        return;
+      }
+      let state: number | null = null;
+      try {
+        state = gl.getSyncParameter!(sync!, gl.SYNC_STATUS!) as number;
+      } catch {
+        this.clearPendingGpuSync();
+        this.scheduleFallbackTimeout(cb, 80);
+        return;
+      }
       if (state === gl.UNSIGNALED) {
-        this.frameId = window.setTimeout(poll, 5);
+        this.scheduleFallbackTimeout(poll, 5);
       } else {
-        if (sync) gl.deleteSync(sync);
-        this.frameId = window.setTimeout(cb, 80);
+        this.clearPendingGpuSync();
+        this.scheduleFallbackTimeout(cb, 80);
       }
     };
-    this.frameId = window.setTimeout(poll, 5);
+    this.scheduleFallbackTimeout(poll, 5);
   }
 
   private tick = () => {
+    this.rafId = 0;
     if (this.disposed) return;
 
     const now = performance.now();
@@ -5333,7 +5491,7 @@ export class RaceEngine {
       if (this.isSoftwareGl && !this.contextLost && !tabHidden) {
         this.afterDraw(this.tick);
       } else {
-        this.frameId = requestAnimationFrame(this.tick);
+        this.rafId = requestAnimationFrame(this.tick);
       }
       return;
     }
@@ -5497,11 +5655,26 @@ export class RaceEngine {
           }
         }
 
-        // Sub-stepped 120Hz physics (keeps cool-down lap cars rolling smoothly post-finish)
-        const subSteps = 2;
-        const subDt = dt / subSteps;
+        // Fixed 120Hz physics accumulator (consistent braking/grip across 30-240Hz displays)
+        if (activeInputs.shiftUp) this.pendingShiftUp = true;
+        if (activeInputs.shiftDown) this.pendingShiftDown = true;
+        if (activeInputs.drsToggle) this.pendingDrsToggle = true;
+
+        const subDt = RaceEngine.FIXED_PHYSICS_DT;
+        this.physicsAccumSec = Math.min(0.05, this.physicsAccumSec + dt);
+        const subSteps = Math.min(6, Math.floor(this.physicsAccumSec / subDt));
+        this.physicsAccumSec -= subSteps * subDt;
 
         for (let s = 0; s < subSteps; s++) {
+          const stepShiftUp = s === 0 && this.pendingShiftUp;
+          const stepShiftDown = s === 0 && this.pendingShiftDown;
+          const stepDrsToggle = s === 0 && this.pendingDrsToggle;
+          if (s === 0) {
+            this.pendingShiftUp = false;
+            this.pendingShiftDown = false;
+            this.pendingDrsToggle = false;
+          }
+
           for (const agent of this.racers) {
             // Remote cars (and local car during Watch Live spectateOnly) are driven by server snapshots
             if (this.isMultiplayer && (!agent.isPlayer || this.spectateOnly)) {
@@ -5538,9 +5711,9 @@ export class RaceEngine {
                   throttle: activeInputs.throttle,
                   brake: activeInputs.brake,
                   steer: activeInputs.steer,
-                  shiftUp: s === 0 && activeInputs.shiftUp,
-                  shiftDown: s === 0 && activeInputs.shiftDown,
-                  drsToggle: s === 0 && activeInputs.drsToggle,
+                  shiftUp: stepShiftUp,
+                  shiftDown: stepShiftDown,
+                  drsToggle: stepDrsToggle,
                   ersHold: activeInputs.ersHold,
                   slipstream: this.computeSlipstreamFactor(agent),
                   usingGamepadSteer: activeInputs.usingGamepadSteer,
@@ -6403,14 +6576,18 @@ export class RaceEngine {
     if (this.isSoftwareGl && !this.contextLost && !tabHidden) {
       this.afterDraw(this.tick);
     } else {
-      this.frameId = requestAnimationFrame(this.tick);
+      this.rafId = requestAnimationFrame(this.tick);
     }
   };
 
   public dispose() {
     this.disposed = true;
-    cancelAnimationFrame(this.frameId);
-    clearTimeout(this.frameId);
+    if (this.rafId) {
+      cancelAnimationFrame(this.rafId);
+      this.rafId = 0;
+    }
+    this.clearScheduledTimeout();
+    this.clearPendingGpuSync();
     this.renderer.domElement.removeEventListener('webglcontextlost', this.handleContextLost);
     this.renderer.domElement.removeEventListener('webglcontextrestored', this.handleContextRestored);
     window.removeEventListener('resize', this.handleResize);

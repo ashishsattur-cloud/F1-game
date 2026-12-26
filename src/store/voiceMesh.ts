@@ -91,6 +91,9 @@ class VoiceMeshService {
   private listeners = new Set<(snap: VoiceMeshSnapshot) => void>();
   private vadTimer: number | null = null;
   private initialized = false;
+  private domListenersBound = false;
+  private deviceChangeBound = false;
+  private unsubscribeMultiplayer: (() => void) | null = null;
   private currentRoom: MultiplayerRoomState | null = null;
   private audioHostEl: HTMLDivElement | null = null;
 
@@ -111,30 +114,57 @@ class VoiceMeshService {
     return this.audioHostEl;
   }
 
-  private ensureInitialized() {
-    if (this.initialized) return;
-    this.initialized = true;
+  private handleResumeAudio = () => {
+    this.resumeAudioPlayback();
+  };
 
-    multiplayerClient.subscribe({
-      onRoomState: (room) => {
-        this.syncWithRoom(room);
-      },
-      onVoiceSignal: (fromUid, payload) => {
-        void this.handleIncomingSignal(fromUid, payload);
-      },
-    });
-
-    if (typeof window !== 'undefined') {
-      const resumeAudio = () => {
-        this.resumeAudioPlayback();
-      };
-      window.addEventListener('pointerdown', resumeAudio, { passive: true });
-      window.addEventListener('keydown', resumeAudio, { passive: true });
+  private bindGlobalListeners() {
+    if (typeof window !== 'undefined' && !this.domListenersBound) {
+      window.addEventListener('pointerdown', this.handleResumeAudio, { passive: true });
+      window.addEventListener('keydown', this.handleResumeAudio, { passive: true });
+      this.domListenersBound = true;
     }
 
-    if (typeof navigator !== 'undefined' && navigator.mediaDevices?.addEventListener) {
+    if (
+      typeof navigator !== 'undefined' &&
+      navigator.mediaDevices?.addEventListener &&
+      !this.deviceChangeBound
+    ) {
       navigator.mediaDevices.addEventListener('devicechange', this.handleDeviceChange);
+      this.deviceChangeBound = true;
     }
+  }
+
+  private detachGlobalListeners() {
+    if (typeof window !== 'undefined' && this.domListenersBound) {
+      window.removeEventListener('pointerdown', this.handleResumeAudio);
+      window.removeEventListener('keydown', this.handleResumeAudio);
+      this.domListenersBound = false;
+    }
+
+    if (
+      typeof navigator !== 'undefined' &&
+      navigator.mediaDevices?.removeEventListener &&
+      this.deviceChangeBound
+    ) {
+      navigator.mediaDevices.removeEventListener('devicechange', this.handleDeviceChange);
+      this.deviceChangeBound = false;
+    }
+  }
+
+  private ensureInitialized() {
+    if (!this.initialized) {
+      this.initialized = true;
+      this.unsubscribeMultiplayer = multiplayerClient.subscribe({
+        onRoomState: (room) => {
+          this.syncWithRoom(room);
+        },
+        onVoiceSignal: (fromUid, payload) => {
+          void this.handleIncomingSignal(fromUid, payload);
+        },
+      });
+    }
+    this.bindGlobalListeners();
   }
 
   private handleDeviceChange = () => {
@@ -572,6 +602,7 @@ class VoiceMeshService {
     if (this.roomCode !== room.roomCode) {
       this.teardownAll();
       this.roomCode = room.roomCode;
+      this.bindGlobalListeners();
       this.startVadLoop();
     }
 
@@ -1113,6 +1144,7 @@ class VoiceMeshService {
 
   private teardownAll() {
     this.stopVadLoop();
+    this.detachGlobalListeners();
     for (const uid of Array.from(this.peers.keys())) {
       this.closePeer(uid);
     }
@@ -1153,6 +1185,15 @@ class VoiceMeshService {
     }
 
     this.emitSnapshot();
+  }
+
+  public dispose() {
+    this.teardownAll();
+    if (this.unsubscribeMultiplayer) {
+      this.unsubscribeMultiplayer();
+      this.unsubscribeMultiplayer = null;
+    }
+    this.initialized = false;
   }
 }
 

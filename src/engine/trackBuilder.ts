@@ -629,28 +629,54 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
   const fenceMat = trackMat(
     new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.4, metalness: 0.75 })
   );
+  const wallBlockMatrices: THREE.Matrix4[] = [];
+  const fencePostMatrices: THREE.Matrix4[] = [];
+  const fenceRailMatrices: THREE.Matrix4[] = [];
+  const instDummy = new THREE.Object3D();
   for (let i = 0; i < sampleCount; i += 2) {
     const sp = samples[i];
     if (!pitWallFilter(sp)) continue;
     const wp = sp.point.clone().addScaledVector(sp.right, wallCenterFn(sp));
     const yaw = Math.atan2(-sp.tangent.x, -sp.tangent.z);
-    const block = new THREE.Mesh(wallPostGeo, pitWallBodyMat);
-    block.position.set(wp.x, wp.y + 0.57, wp.z);
-    block.rotation.y = yaw;
-    block.castShadow = true;
-    block.receiveShadow = true;
-    group.add(block);
+    instDummy.position.set(wp.x, wp.y + 0.57, wp.z);
+    instDummy.rotation.set(0, yaw, 0);
+    instDummy.scale.set(1, 1, 1);
+    instDummy.updateMatrix();
+    wallBlockMatrices.push(instDummy.matrix.clone());
     if (i % 4 === 0) {
-      const fp = new THREE.Mesh(fencePostGeo, fenceMat);
-      fp.position.set(wp.x, wp.y + 1.88, wp.z);
-      fp.rotation.y = yaw;
-      group.add(fp);
-      const fr = new THREE.Mesh(fenceRailGeo, fenceMat);
-      fr.position.set(wp.x, wp.y + 2.55, wp.z);
-      fr.rotation.y = yaw;
-      group.add(fr);
+      instDummy.position.set(wp.x, wp.y + 1.88, wp.z);
+      instDummy.updateMatrix();
+      fencePostMatrices.push(instDummy.matrix.clone());
+      instDummy.position.set(wp.x, wp.y + 2.55, wp.z);
+      instDummy.updateMatrix();
+      fenceRailMatrices.push(instDummy.matrix.clone());
     }
   }
+  const staticInstancedMeshes: THREE.InstancedMesh[] = [];
+  const addStaticInstanced = (
+    geo: THREE.BufferGeometry,
+    mat: THREE.Material,
+    matrices: THREE.Matrix4[],
+    castShadow = false,
+    receiveShadow = false
+  ) => {
+    if (matrices.length === 0) return;
+    const mesh = new THREE.InstancedMesh(geo, mat, matrices.length);
+    for (let i = 0; i < matrices.length; i++) {
+      mesh.setMatrixAt(i, matrices[i]);
+    }
+    mesh.instanceMatrix.needsUpdate = true;
+    mesh.computeBoundingSphere();
+    mesh.castShadow = castShadow;
+    mesh.receiveShadow = receiveShadow;
+    mesh.matrixAutoUpdate = false;
+    mesh.updateMatrix();
+    staticInstancedMeshes.push(mesh);
+    group.add(mesh);
+  };
+  addStaticInstanced(wallPostGeo, pitWallBodyMat, wallBlockMatrices, true, true);
+  addStaticInstanced(fencePostGeo, fenceMat, fencePostMatrices);
+  addStaticInstanced(fenceRailGeo, fenceMat, fenceRailMatrices);
 
   // Pit-Wall Command Stand / Timing Perch overlooking the start/finish & pit boxes
   const standSample = samples[Math.floor(circuit.pitLaneRange.boxT * sampleCount) % sampleCount];
@@ -748,6 +774,10 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
     }
   }
 
+  const pitBollardGeo = trackGeo(new THREE.CylinderGeometry(0.18, 0.22, 1.9, 10));
+  const pitArchLegGeo = trackGeo(new THREE.BoxGeometry(0.45, 4.6, 0.45));
+  const pitArchBeamGeo = trackGeo(new THREE.BoxGeometry(8.2, 0.85, 0.5));
+  const pitArchLedGeo = trackGeo(new THREE.BoxGeometry(7.6, 0.34, 0.56));
   for (let a = 0; a < 4; a++) {
     const sp = pitSeparatedSamples[a * 3];
     if (!sp) break;
@@ -767,10 +797,7 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
     // Side glowing bollards (verify each bollard stays strictly outside main road edge)
     [-3.6, 3.6].forEach((sideX) => {
       if (Math.abs(sp.pitOffset + sideX) < sp.halfWidth + 0.55) return;
-      const bollard = new THREE.Mesh(
-        trackGeo(new THREE.CylinderGeometry(0.18, 0.22, 1.9, 10)),
-        chevMat
-      );
+      const bollard = new THREE.Mesh(pitBollardGeo, chevMat);
       const bPos = center.clone().addScaledVector(sp.right, sideX);
       bollard.position.set(bPos.x, bPos.y + 0.95, bPos.z);
       group.add(bollard);
@@ -784,17 +811,17 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
 
       [-3.7, 3.7].forEach((px) => {
         if (Math.abs(sp.pitOffset + px) < sp.halfWidth + 0.55) return;
-        const leg = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.45, 4.6, 0.45)), archSteelMat);
+        const leg = new THREE.Mesh(pitArchLegGeo, archSteelMat);
         leg.position.set(px, 2.3, 0);
         arch.add(leg);
       });
 
-      const beam = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(8.2, 0.85, 0.5)), archSteelMat);
+      const beam = new THREE.Mesh(pitArchBeamGeo, archSteelMat);
       beam.position.set(0, 4.6, 0);
       arch.add(beam);
 
       const ledStrip = new THREE.Mesh(
-        trackGeo(new THREE.BoxGeometry(7.6, 0.34, 0.56)),
+        pitArchLedGeo,
         a === 0 ? chevMat : speedLimitMat
       );
       ledStrip.position.set(0, 4.6, 0);
@@ -1176,11 +1203,17 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
   const brakePostMat = trackMat(new THREE.MeshStandardMaterial({ color: 0x475569, roughness: 0.7, metalness: 0.4 }));
   const brakePostGeo = trackGeo(new THREE.CylinderGeometry(0.055, 0.055, 1.5, 6));
 
+  const board150Matrices: THREE.Matrix4[] = [];
+  const board100Matrices: THREE.Matrix4[] = [];
+  const board50Matrices: THREE.Matrix4[] = [];
+  const chevronMatrices: THREE.Matrix4[] = [];
+  const brakePostMatrices: THREE.Matrix4[] = [];
+
   const placeTracksideBoard = (
     sp: TrackSample,
     side: -1 | 1,
     mat: THREE.Material,
-    geo: THREE.BufferGeometry,
+    _geo: THREE.BufferGeometry,
     heightY: number,
     flipChevron = false
   ) => {
@@ -1190,15 +1223,27 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
     const bz = sp.point.z + sp.right.z * lat;
     const by = sp.point.y + sp.normal.y * 0.2;
 
-    const panel = new THREE.Mesh(geo, mat);
-    panel.position.set(bx, by + heightY, bz);
-    panel.lookAt(bx - sp.tangent.x * 8, by + heightY, bz - sp.tangent.z * 8);
-    if (flipChevron) panel.rotateZ(Math.PI);
-    group.add(panel);
+    instDummy.position.set(bx, by + heightY, bz);
+    instDummy.rotation.set(0, 0, 0);
+    instDummy.scale.set(1, 1, 1);
+    instDummy.lookAt(bx - sp.tangent.x * 8, by + heightY, bz - sp.tangent.z * 8);
+    if (flipChevron) instDummy.rotateZ(Math.PI);
+    instDummy.updateMatrix();
+    const panelMatrix = instDummy.matrix.clone();
+    if (mat === boardMat150) {
+      board150Matrices.push(panelMatrix);
+    } else if (mat === boardMat100) {
+      board100Matrices.push(panelMatrix);
+    } else if (mat === boardMat50) {
+      board50Matrices.push(panelMatrix);
+    } else {
+      chevronMatrices.push(panelMatrix);
+    }
 
-    const post = new THREE.Mesh(brakePostGeo, brakePostMat);
-    post.position.set(bx, by + 0.65, bz);
-    group.add(post);
+    instDummy.position.set(bx, by + 0.65, bz);
+    instDummy.rotation.set(0, 0, 0);
+    instDummy.updateMatrix();
+    brakePostMatrices.push(instDummy.matrix.clone());
   };
 
   // Detect distinct braking corner peaks and step backward by real arc-length meters for 150/100/50 boards
@@ -1239,6 +1284,12 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
       placeTracksideBoard(sp, outsideSide, mat, brakeBoardGeo, 1.55, false);
     }
   }
+
+  addStaticInstanced(brakeBoardGeo, boardMat150, board150Matrices);
+  addStaticInstanced(brakeBoardGeo, boardMat100, board100Matrices);
+  addStaticInstanced(brakeBoardGeo, boardMat50, board50Matrices);
+  addStaticInstanced(turnChevronGeo, chevronMat, chevronMatrices);
+  addStaticInstanced(brakePostGeo, brakePostMat, brakePostMatrices);
 
   // 8. Continuous Perimeter Barriers (Armco / Street Walls aligned to per-sample wallDist & banking)
   const buildBarrierWall = (side: -1 | 1, height: number) => {
@@ -2749,6 +2800,16 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
     })
   );
 
+  const mechTorsoGeo = trackGeo(new THREE.BoxGeometry(0.42, 0.78, 0.26));
+  const mechLegsGeo = trackGeo(new THREE.BoxGeometry(0.36, 0.72, 0.22));
+  const mechHeadGeo = trackGeo(new THREE.SphereGeometry(0.16, 10, 10));
+  const mechMuffsGeo = trackGeo(new THREE.BoxGeometry(0.38, 0.14, 0.14));
+  const mechFanGeo = trackGeo(new THREE.CylinderGeometry(0.18, 0.22, 0.48, 10));
+  const mechPoleGeo = trackGeo(new THREE.CylinderGeometry(0.025, 0.025, 1.75, 6));
+  const mechCanopyGeo = trackGeo(new THREE.ConeGeometry(0.78, 0.28, 8));
+  const trolleyFrameGeo = trackGeo(new THREE.BoxGeometry(0.75, 0.85, 1.15));
+  const trolleySpareGeo = trackGeo(new THREE.CylinderGeometry(0.34, 0.34, 0.36, 14));
+
   for (let slot = 0; slot < 6; slot++) {
     const rowOffsetSamples = -(slot * 3 + 4);
     const sIdx = (rowOffsetSamples + sampleCount * 4) % sampleCount;
@@ -2765,36 +2826,33 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
     mech.position.set(crewPos.x, crewPos.y, crewPos.z);
     mech.rotation.y = yaw + outerSign * 1.1;
 
-    const torso = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.42, 0.78, 0.26)), darkOverallMat);
+    const torso = new THREE.Mesh(mechTorsoGeo, darkOverallMat);
     torso.position.y = 1.05;
     mech.add(torso);
 
-    const legs = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.36, 0.72, 0.22)), darkOverallMat);
+    const legs = new THREE.Mesh(mechLegsGeo, darkOverallMat);
     legs.position.y = 0.36;
     mech.add(legs);
 
-    const head = new THREE.Mesh(trackGeo(new THREE.SphereGeometry(0.16, 10, 10)), skinMat);
+    const head = new THREE.Mesh(mechHeadGeo, skinMat);
     head.position.y = 1.58;
     mech.add(head);
 
-    const muffs = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.38, 0.14, 0.14)), headsetMat);
+    const muffs = new THREE.Mesh(mechMuffsGeo, headsetMat);
     muffs.position.y = 1.58;
     mech.add(muffs);
 
     // Cooling blower / umbrella on alternating mechanics
     if (slot % 2 === 0) {
-      const fanUnit = new THREE.Mesh(
-        trackGeo(new THREE.CylinderGeometry(0.18, 0.22, 0.48, 10)),
-        fanAccentMat
-      );
+      const fanUnit = new THREE.Mesh(mechFanGeo, fanAccentMat);
       fanUnit.rotation.z = Math.PI / 2;
       fanUnit.position.set(-outerSign * 0.28, 1.08, 0.26);
       mech.add(fanUnit);
     } else {
-      const pole = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(0.025, 0.025, 1.75, 6)), archSteelMat);
+      const pole = new THREE.Mesh(mechPoleGeo, archSteelMat);
       pole.position.set(0.22, 1.55, 0.15);
       mech.add(pole);
-      const canopy = new THREE.Mesh(trackGeo(new THREE.ConeGeometry(0.78, 0.28, 8)), tallyRedMat);
+      const canopy = new THREE.Mesh(mechCanopyGeo, tallyRedMat);
       canopy.position.set(0.22, 2.42, 0.15);
       mech.add(canopy);
     }
@@ -2810,11 +2868,11 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
       const trolley = new THREE.Group();
       trolley.position.set(trolleyPos.x, trolleyPos.y, trolleyPos.z);
       trolley.rotation.y = yaw;
-      const frame = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.75, 0.85, 1.15)), archSteelMat);
+      const frame = new THREE.Mesh(trolleyFrameGeo, archSteelMat);
       frame.position.y = 0.55;
       trolley.add(frame);
       for (let t = 0; t < 2; t++) {
-        const spare = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(0.34, 0.34, 0.36, 14)), tireStandMat);
+        const spare = new THREE.Mesh(trolleySpareGeo, tireStandMat);
         spare.rotation.z = Math.PI / 2;
         spare.position.set(0, 0.62, -0.26 + t * 0.52);
         trolley.add(spare);
@@ -3673,6 +3731,7 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
       signTextures.forEach((t) => t.dispose());
       extraTextures.forEach((t) => t.dispose());
       Object.values(pitBoxes).forEach((b) => b.crew.dispose());
+      staticInstancedMeshes.forEach((m) => m.dispose());
       geometries.forEach((g) => g.dispose());
       materials.forEach((m) => m.dispose());
     },
