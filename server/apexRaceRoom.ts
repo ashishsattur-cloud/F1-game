@@ -157,6 +157,10 @@ export async function resolveRoomIdByCode(rawCode: string): Promise<string | nul
   return null;
 }
 
+export function getActiveRoomCount(): number {
+  return activeRoomsByCode.size;
+}
+
 function allocateRoomCode(): string {
   for (let attempt = 0; attempt < 50; attempt++) {
     let code = '';

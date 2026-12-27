@@ -6,7 +6,7 @@ import { fileURLToPath } from 'url';
 import { matchMaker, Server, WebSocketTransport } from 'colyseus';
 import { getApp, getApps, initializeApp } from 'firebase-admin/app';
 import { getAuth } from 'firebase-admin/auth';
-import { ApexRaceRoom, resolveRoomIdByCode } from './server/apexRaceRoom.ts';
+import { ApexRaceRoom, getActiveRoomCount, resolveRoomIdByCode } from './server/apexRaceRoom.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -187,13 +187,18 @@ async function startServer() {
       app.use(express.json({ limit: '64kb' }));
 
       app.get('/api/health', (_req, res) => {
+        res.setHeader('Cache-Control', 'no-store');
         res.json({ ok: true, engine: 'colyseus' });
       });
 
       app.get('/api/rooms/resolve/:code', roomResolveLimiter, async (req, res) => {
+        res.setHeader('Cache-Control', 'no-store');
         try {
           const roomId = await resolveRoomIdByCode(req.params.code || '');
           if (!roomId) {
+            console.warn(
+              `[MP] Room lookup miss (activeRooms=${getActiveRoomCount()}, prod=${isProduction})`
+            );
             res.status(404).json({ error: 'Room not found or already closed.' });
             return;
           }

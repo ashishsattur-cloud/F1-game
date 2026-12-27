@@ -128,6 +128,14 @@ interface RacerAgent {
     heading: number;
     steerAngle: number;
   }>;
+  prevPosX?: number;
+  prevPosY?: number;
+  prevPosZ?: number;
+  prevHeading?: number;
+  prevRoadPitch?: number;
+  prevRoadRoll?: number;
+  hasPrevPose?: boolean;
+  cachedAiInputs?: PhysicsInputs;
 }
 
 const REPLAY_CAPACITY = 600; // 30s @ 20Hz
@@ -232,6 +240,15 @@ export class RaceEngine {
   private pendingShiftDown = false;
   private pendingDrsToggle = false;
   private lastFrameMs = 0;
+  private lastPlayerLateralSlip = 0;
+  private touchAssistCache: AssistSettings | null = null;
+  private aiAssistCache: AssistSettings | null = null;
+  private static readonly NEUTRAL_UPGRADES: UpgradeMultipliers = {
+    aero: 1,
+    power: 1,
+    chassis: 1,
+    tireWear: 1,
+  };
 
   // Adaptive Graphics Quality & Frame Pacing Governor (0 = low, 1 = medium, 2 = high)
   private resolvedQuality: 0 | 1 | 2 = 2;
@@ -593,12 +610,19 @@ export class RaceEngine {
     }
   };
 
+  private resetPhysicsInterpolation() {
+    this.physicsAccumSec = 0;
+    for (const r of this.racers) {
+      r.hasPrevPose = false;
+    }
+  }
+
   private handleContextRestored = () => {
     this.contextLost = false;
-    this.physicsAccumSec = 0;
+    this.resetPhysicsInterpolation();
     this.clearPendingGpuSync();
     this.lastFrameMs = performance.now();
-    this.applyGraphicsTier(this.resolvedQuality);
+    this.applyGraphicsTier(this.resolvedQuality, true);
   };
 
   private resolveInitialQuality(preset: AssistSettings['graphicsQuality']): 0 | 1 | 2 {
@@ -611,49 +635,56 @@ export class RaceEngine {
     return cores >= 8 && dpr <= 1.5 ? 2 : 1;
   }
 
-  private applyGraphicsTier(tier: 0 | 1 | 2) {
+  private applyGraphicsTier(tier: 0 | 1 | 2, forceResize = false) {
     this.resolvedQuality = tier;
     const dpr = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1;
+    let targetDpr = 1;
+    let shadowSize = 0;
 
     if (tier === 0 || this.isSoftwareGl) {
-      this.renderer.setPixelRatio(1);
-      this.renderer.shadowMap.enabled = false;
-      this.sunLight.castShadow = false;
+      targetDpr = 1;
+      shadowSize = 0;
       this.activeRainCount = 200;
     } else if (tier === 1) {
-      this.renderer.setPixelRatio(Math.min(dpr, 1.15));
-      this.renderer.shadowMap.enabled = true;
-      this.renderer.shadowMap.autoUpdate = false;
-      this.renderer.shadowMap.needsUpdate = true;
-      this.sunLight.castShadow = true;
-      if (this.sunLight.shadow.mapSize.x !== 768) {
-        this.sunLight.shadow.map?.dispose();
-        this.sunLight.shadow.map = null;
-        this.sunLight.shadow.mapSize.set(768, 768);
-      }
+      targetDpr = Math.min(dpr, 1.15);
+      shadowSize = 768;
       this.activeRainCount = 380;
     } else {
-      this.renderer.setPixelRatio(Math.min(dpr, 1.4));
+      targetDpr = Math.min(dpr, 1.4);
+      shadowSize = 1024;
+      this.activeRainCount = 650;
+    }
+
+    const dprChanged = Math.abs(this.renderer.getPixelRatio() - targetDpr) > 0.01;
+    if (dprChanged || forceResize) {
+      this.renderer.setPixelRatio(targetDpr);
+    }
+
+    if (shadowSize === 0) {
+      this.renderer.shadowMap.enabled = false;
+      this.sunLight.castShadow = false;
+    } else {
       this.renderer.shadowMap.enabled = true;
       this.renderer.shadowMap.autoUpdate = false;
       this.renderer.shadowMap.needsUpdate = true;
       this.sunLight.castShadow = true;
-      if (this.sunLight.shadow.mapSize.x !== 1024) {
+      if (this.sunLight.shadow.mapSize.x !== shadowSize) {
         this.sunLight.shadow.map?.dispose();
         this.sunLight.shadow.map = null;
-        this.sunLight.shadow.mapSize.set(1024, 1024);
+        this.sunLight.shadow.mapSize.set(shadowSize, shadowSize);
       }
-      this.activeRainCount = 650;
     }
 
     if (this.rainPoints) {
       this.rainPoints.geometry.setDrawRange(0, this.activeRainCount);
     }
 
-    const w = this.container.clientWidth;
-    const h = Math.max(1, this.container.clientHeight);
-    if (w > 0 && h > 0) {
-      this.renderer.setSize(w, h);
+    if (dprChanged || forceResize) {
+      const w = this.container.clientWidth;
+      const h = Math.max(1, this.container.clientHeight);
+      if (w > 0 && h > 0) {
+        this.renderer.setSize(w, h);
+      }
     }
   }
 
@@ -1976,6 +2007,7 @@ export class RaceEngine {
       r.rig.helmetGroup.visible = saved.helmetVis;
     });
     this.replaySavedLivePoses.length = 0;
+    this.resetPhysicsInterpolation();
     this.camInitialized = false;
     this.emitTelemetry(this.inputManager.poll(this.assists, 0.016, 0));
   }
@@ -2068,7 +2100,7 @@ export class RaceEngine {
 
   public setPaused(paused: boolean) {
     this.paused = paused;
-    this.physicsAccumSec = 0;
+    this.resetPhysicsInterpolation();
     if (paused) {
       this.pendingShiftUp = false;
       this.pendingShiftDown = false;
@@ -4678,8 +4710,13 @@ export class RaceEngine {
         ? (this.racers.find((r) => r.id === this.spectateTargetId) ?? this.playerAgent)
         : this.playerAgent;
     const pCar = activeAgent.car;
-    const sinH = Math.sin(pCar.heading);
-    const cosH = Math.cos(pCar.heading);
+    // Read the interpolated visual rig pose so car and camera stay in smooth lockstep across refresh rates
+    const visPos = activeAgent.rig.root.position;
+    const visHeading = activeAgent.rig.root.rotation.y;
+    const visPitch = activeAgent.rig.root.rotation.x;
+    const visRoll = activeAgent.rig.root.rotation.z;
+    const sinH = Math.sin(visHeading);
+    const cosH = Math.cos(visHeading);
     const speedMs = pCar.velocity.length();
     const speedKmh = speedMs * 3.6;
 
@@ -4724,18 +4761,18 @@ export class RaceEngine {
       r.rig.helmetGroup.visible =
         r === activeAgent ? inPitTvCam || this.cameraMode !== 'cockpit' : true;
     });
-    const cosPitch = Math.cos(pCar.roadPitch);
-    const sinPitch = Math.sin(pCar.roadPitch);
+    const cosPitch = Math.cos(visPitch);
+    const sinPitch = Math.sin(visPitch);
     if (inPitTvCam) {
       const sp = this.track.samples[pCar.lastSampleIdx];
       const garageSide = Math.sign(sp.pitOffset) || 1;
       _camPos
-        .copy(pCar.position)
+        .copy(visPos)
         .addScaledVector(sp.tangent, -5.0)
         .addScaledVector(sp.right, -garageSide * 2.95);
       _camPos.y += 2.38;
       _camTarget
-        .copy(pCar.position)
+        .copy(visPos)
         .addScaledVector(sp.tangent, 1.1)
         .addScaledVector(sp.right, garageSide * 0.85);
       _camTarget.y += 1.05;
@@ -4757,31 +4794,31 @@ export class RaceEngine {
       this.camera.lookAt(this.smoothCamLook);
     } else if (this.cameraMode === 'cockpit') {
       _v1.set(-sinH * cosPitch, sinPitch, -cosH * cosPitch); // fwd pitched along track slope
-      _camPos.copy(pCar.position).add(_v2.set(sinH * -0.02 + shakeX * 0.45, 0.71 + shakeY * 0.55, cosH * -0.02));
+      _camPos.copy(visPos).add(_v2.set(sinH * -0.02 + shakeX * 0.45, 0.71 + shakeY * 0.55, cosH * -0.02));
       _camTarget.copy(_camPos).addScaledVector(_v1, 22);
       _camTarget.y -= 0.78;
       this.currentCamFov = THREE.MathUtils.damp(this.currentCamFov, 73 + (speedKmh / 350) * 14, 8, dt);
       this.camera.position.copy(_camPos);
       this.camera.lookAt(_camTarget);
-      this.camera.rotateZ(pCar.roadRoll * 0.85 + shakeRoll);
+      this.camera.rotateZ(visRoll * 0.85 + shakeRoll);
     } else if (this.cameraMode === 'tcam') {
       _v1.set(-sinH * cosPitch, sinPitch, -cosH * cosPitch);
-      _camPos.copy(pCar.position).add(_v2.set(sinH * 0.42 + shakeX * 0.6, 1.24 + shakeY * 0.7, cosH * 0.42));
-      _camTarget.copy(pCar.position).addScaledVector(_v1, 24);
+      _camPos.copy(visPos).add(_v2.set(sinH * 0.42 + shakeX * 0.6, 1.24 + shakeY * 0.7, cosH * 0.42));
+      _camTarget.copy(visPos).addScaledVector(_v1, 24);
       _camTarget.y += 0.4;
       this.currentCamFov = THREE.MathUtils.damp(this.currentCamFov, 69 + (speedKmh / 350) * 15, 8, dt);
       this.camera.position.copy(_camPos);
       this.camera.lookAt(_camTarget);
-      this.camera.rotateZ(pCar.roadRoll * 0.85 + shakeRoll);
+      this.camera.rotateZ(visRoll * 0.85 + shakeRoll);
     } else if (this.cameraMode === 'nose') {
       _v1.set(-sinH * cosPitch, sinPitch, -cosH * cosPitch);
-      _camPos.copy(pCar.position).add(_v2.set(-sinH * 1.9 + shakeX * 0.5, 0.44 + shakeY * 0.55, -cosH * 1.9));
-      _camTarget.copy(pCar.position).addScaledVector(_v1, 28);
+      _camPos.copy(visPos).add(_v2.set(-sinH * 1.9 + shakeX * 0.5, 0.44 + shakeY * 0.55, -cosH * 1.9));
+      _camTarget.copy(visPos).addScaledVector(_v1, 28);
       _camTarget.y += 0.25;
       this.currentCamFov = THREE.MathUtils.damp(this.currentCamFov, 77 + (speedKmh / 350) * 14, 8, dt);
       this.camera.position.copy(_camPos);
       this.camera.lookAt(_camTarget);
-      this.camera.rotateZ(pCar.roadRoll * 0.85 + shakeRoll);
+      this.camera.rotateZ(visRoll * 0.85 + shakeRoll);
     } else if (this.cameraMode === 'broadcast') {
       if (Math.abs(pCar.lastSampleIdx - this.broadcastSampleIdx) > 48) {
         this.broadcastSampleIdx = pCar.lastSampleIdx;
@@ -4793,7 +4830,7 @@ export class RaceEngine {
       }
       this.camera.position.lerp(this.broadcastAnchor, 1 - Math.exp(-4 * dt));
       this.currentCamFov = THREE.MathUtils.damp(this.currentCamFov, 44, 6, dt);
-      this.camera.lookAt(pCar.position.x, pCar.position.y + 0.6, pCar.position.z);
+      this.camera.lookAt(visPos.x, visPos.y + 0.6, visPos.z);
     } else {
       // Chase Cam with velocity-vector blend, smooth damping, speed FOV widening, curb shake & corner banking
       _v1.set(-sinH * cosPitch, sinPitch * 0.65, -cosH * cosPitch);
@@ -4803,10 +4840,10 @@ export class RaceEngine {
         _v1.lerp(_v2, 0.28).normalize();
       }
       const trailDist = 6.1 + (speedKmh / 350) * 1.35;
-      _camPos.copy(pCar.position).addScaledVector(_v1, -trailDist);
+      _camPos.copy(visPos).addScaledVector(_v1, -trailDist);
       _camPos.y += 2.32;
 
-      _camTarget.copy(pCar.position).addScaledVector(_v1, 9.5);
+      _camTarget.copy(visPos).addScaledVector(_v1, 9.5);
       _camTarget.y += 0.85;
 
       if (!this.camInitialized) {
@@ -4832,7 +4869,7 @@ export class RaceEngine {
       );
       this.currentCamRoll = THREE.MathUtils.damp(
         this.currentCamRoll,
-        pCar.gForceLat * 0.017 + pCar.roadRoll * 0.65,
+        pCar.gForceLat * 0.017 + visRoll * 0.65,
         8,
         dt
       );
@@ -4853,11 +4890,11 @@ export class RaceEngine {
 
     // Keep Directional sun shadow frustum centered near player car
     this.sunLight.position.set(
-      pCar.position.x + 120,
-      pCar.position.y + 180,
-      pCar.position.z + 90
+      visPos.x + 120,
+      visPos.y + 180,
+      visPos.z + 90
     );
-    this.sunLight.target.position.copy(pCar.position);
+    this.sunLight.target.position.copy(visPos);
   }
 
   private buildRaceAnalyticsReport(sorted: RacerAgent[]): RaceAnalyticsReport {
@@ -5418,24 +5455,24 @@ export class RaceEngine {
         this.perfFrameAccumMs += frameMs;
         this.perfFrameCount += 1;
       }
-      if (this.perfFrameAccumMs >= 650 && this.perfFrameCount >= 8) {
+      if (this.perfFrameAccumMs >= 800 && this.perfFrameCount >= 12) {
         const elapsedSampleSec = this.perfFrameAccumMs / 1000;
         const avgMs = this.perfFrameAccumMs / this.perfFrameCount;
         this.perfFrameAccumMs = 0;
         this.perfFrameCount = 0;
-        if (avgMs > 29.0 && this.resolvedQuality === 2 && this.perfCooldownSec <= 0) {
+        if (avgMs > 30.0 && this.resolvedQuality === 2 && this.perfCooldownSec <= 0) {
           this.applyGraphicsTier(0);
-          this.perfCooldownSec = 2.0;
+          this.perfCooldownSec = 4.0;
           this.perfGoodSeconds = 0;
-        } else if (avgMs > 20.5 && this.resolvedQuality > 0 && this.perfCooldownSec <= 0) {
+        } else if (avgMs > 23.0 && this.resolvedQuality > 0 && this.perfCooldownSec <= 0) {
           this.applyGraphicsTier((this.resolvedQuality - 1) as 0 | 1 | 2);
-          this.perfCooldownSec = 1.6;
+          this.perfCooldownSec = 3.5;
           this.perfGoodSeconds = 0;
-        } else if (avgMs < 13.0 && this.resolvedQuality < 2 && this.perfCooldownSec <= 0) {
+        } else if (avgMs < 12.5 && this.resolvedQuality < 2 && this.perfCooldownSec <= 0) {
           this.perfGoodSeconds += elapsedSampleSec;
-          if (this.perfGoodSeconds >= 6.0) {
+          if (this.perfGoodSeconds >= 12.0) {
             this.applyGraphicsTier((this.resolvedQuality + 1) as 0 | 1 | 2);
-            this.perfCooldownSec = 6.0;
+            this.perfCooldownSec = 10.0;
             this.perfGoodSeconds = 0;
           }
         } else if (avgMs >= 15.0) {
@@ -5655,15 +5692,63 @@ export class RaceEngine {
           }
         }
 
-        // Fixed 120Hz physics accumulator (consistent braking/grip across 30-240Hz displays)
+        // Refresh cached assist objects in-place (zero per-substep allocations)
+        if (!this.touchAssistCache) {
+          this.touchAssistCache = { ...this.assists, autoGearbox: true };
+        } else {
+          Object.assign(this.touchAssistCache, this.assists);
+          this.touchAssistCache.autoGearbox = true;
+        }
+        if (!this.aiAssistCache) {
+          this.aiAssistCache = {
+            ...this.assists,
+            abs: true,
+            tractionControl: true,
+            autoGearbox: true,
+            steeringSensitivity: 1.0,
+            keyboardAssist: false,
+          };
+        } else {
+          Object.assign(this.aiAssistCache, this.assists);
+          this.aiAssistCache.abs = true;
+          this.aiAssistCache.tractionControl = true;
+          this.aiAssistCache.autoGearbox = true;
+          this.aiAssistCache.steeringSensitivity = 1.0;
+          this.aiAssistCache.keyboardAssist = false;
+        }
+
+        // Fixed 120Hz physics accumulator with visual interpolation & anti-spiral cap
         if (activeInputs.shiftUp) this.pendingShiftUp = true;
         if (activeInputs.shiftDown) this.pendingShiftDown = true;
         if (activeInputs.drsToggle) this.pendingDrsToggle = true;
 
         const subDt = RaceEngine.FIXED_PHYSICS_DT;
         this.physicsAccumSec = Math.min(0.05, this.physicsAccumSec + dt);
-        const subSteps = Math.min(6, Math.floor(this.physicsAccumSec / subDt));
+        const rawSubSteps = Math.floor(this.physicsAccumSec / subDt);
+        const subSteps = Math.min(4, rawSubSteps);
         this.physicsAccumSec -= subSteps * subDt;
+        if (rawSubSteps > 4) {
+          this.physicsAccumSec = Math.min(this.physicsAccumSec, subDt);
+        }
+        const interpAlpha = THREE.MathUtils.clamp(this.physicsAccumSec / subDt, 0, 1);
+
+        // Compute slipstream & AI steering/strategy once per rendered frame instead of per substep
+        let playerSlipstream = 0;
+        let playerAudioThrottle = activeInputs.throttle;
+        if (subSteps > 0) {
+          if (!this.spectateOnly && this.racePhase !== 'dnf' && this.racePhase !== 'finished') {
+            playerSlipstream = this.computeSlipstreamFactor(this.playerAgent);
+          }
+          if (!this.isMultiplayer) {
+            for (const agent of this.racers) {
+              if (agent.isPlayer) continue;
+              agent.cachedAiInputs =
+                agent.finished || isPostFinishCoolDown
+                  ? this.computeCoolDownInputs(agent, dt)
+                  : this.computeAiInputs(agent, dt);
+            }
+          }
+        }
 
         for (let s = 0; s < subSteps; s++) {
           const stepShiftUp = s === 0 && this.pendingShiftUp;
@@ -5680,6 +5765,15 @@ export class RaceEngine {
             if (this.isMultiplayer && (!agent.isPlayer || this.spectateOnly)) {
               continue;
             }
+
+            // Capture pose immediately before this physics step for smooth visual interpolation
+            agent.prevPosX = agent.car.position.x;
+            agent.prevPosY = agent.car.position.y;
+            agent.prevPosZ = agent.car.position.z;
+            agent.prevHeading = agent.car.heading;
+            agent.prevRoadPitch = agent.car.roadPitch;
+            agent.prevRoadRoll = agent.car.roadRoll;
+            agent.hasPrevPose = true;
 
             let pInputs: PhysicsInputs;
             let upgrades: UpgradeMultipliers;
@@ -5715,17 +5809,19 @@ export class RaceEngine {
                   shiftDown: stepShiftDown,
                   drsToggle: stepDrsToggle,
                   ersHold: activeInputs.ersHold,
-                  slipstream: this.computeSlipstreamFactor(agent),
+                  slipstream: playerSlipstream,
                   usingGamepadSteer: activeInputs.usingGamepadSteer,
                   usingKeyboardInput: activeInputs.usingKeyboardInput,
                 };
               }
+              playerAudioThrottle = pInputs.throttle;
             } else {
-              upgrades = { aero: 1, power: 1, chassis: 1, tireWear: 1 };
+              upgrades = RaceEngine.NEUTRAL_UPGRADES;
               pInputs =
-                agent.finished || isPostFinishCoolDown
+                agent.cachedAiInputs ??
+                (agent.finished || isPostFinishCoolDown
                   ? this.computeCoolDownInputs(agent, subDt)
-                  : this.computeAiInputs(agent, subDt);
+                  : this.computeAiInputs(agent, subDt));
             }
 
             const events = stepVehiclePhysics(
@@ -5736,16 +5832,9 @@ export class RaceEngine {
               upgrades,
               agent.isPlayer && !isPostFinishCoolDown
                 ? this.forceTouchAutoGear
-                  ? { ...this.assists, autoGearbox: true }
+                  ? this.touchAssistCache
                   : this.assists
-                : {
-                    ...this.assists,
-                    abs: true,
-                    tractionControl: true,
-                    autoGearbox: true,
-                    steeringSensitivity: 1.0,
-                    keyboardAssist: false,
-                  },
+                : this.aiAssistCache,
               this.trackWetness,
               this.config.mode === 'qualifying' || this.config.mode === 'test_drive',
               agent.isPlayer
@@ -5936,58 +6025,65 @@ export class RaceEngine {
                 this.offTrackAccum = Math.max(0, this.offTrackAccum - subDt * 0.65);
               }
 
-              // Audio continuous update (when retired/DNF, follow active spectator car audio if running)
-              const duckFactor =
-                this.isMultiplayer && voiceMesh.isAnyoneSpeakingForDucking() ? 0.34 : 1.0;
-              const spectateAudioAgent =
-                this.isSpectatingMode() && this.spectateTargetId
-                  ? (this.racers.find((r) => r.id === this.spectateTargetId) ?? agent)
-                  : agent;
-              const audioCar = spectateAudioAgent.car;
-              const audioActive = !audioCar.retired && !this.paused;
-              const audioThrottle = audioCar.retired
-                ? 0
-                : spectateAudioAgent.isPlayer
-                  ? pInputs.throttle
-                  : THREE.MathUtils.clamp(audioCar.velocity.length() / 80, 0.15, 0.9);
-              this.audio.update(
-                audioCar.rpm,
-                this.paused ? 0 : audioThrottle,
-                spectateAudioAgent.isPlayer ? events.lateralSlipRatio : 0,
-                this.rainIntensity,
-                this.assists.audioVolume,
-                this.assists.muted || !audioActive,
-                audioActive,
-                audioCar.onCurb,
-                audioCar.offTrack,
-                audioCar.velocity.length(),
-                duckFactor
-              );
+              if (s === subSteps - 1) {
+                this.lastPlayerLateralSlip = events.lateralSlipRatio;
+              }
             } else if (events.wallImpactSpeed > 3.6 && events.impactWorldPos) {
               this.spawnDebris(
                 events.impactWorldPos,
                 Math.min(12, Math.floor(events.wallImpactSpeed * 0.65))
               );
             }
-
-            // Dark engine/chassis damage smoke plume OR wet tire spray behind moving cars
-            const hasHeavyDamage =
-              agent.car.damage.powerUnit < 68 ||
-              agent.car.damage.floor < 55 ||
-              agent.car.damage.suspension < 55;
-            if ((agent.car.retired || hasHeavyDamage) && Math.random() < (agent.car.retired ? 0.42 : 0.28)) {
-              this.emitDamageSmoke(agent.car.position, agent.car.heading, 1);
-            }
-            if (
-              this.trackWetness > 0.22 &&
-              agent.car.velocity.length() > 25 &&
-              Math.random() < 0.45
-            ) {
-              this.emitSpray(agent.car.position, agent.car.heading, false);
-            }
           }
 
           this.resolveCarCollisions();
+        }
+
+        // Update audio once per rendered frame instead of once per physics substep
+        const duckFactor =
+          this.isMultiplayer && voiceMesh.isAnyoneSpeakingForDucking() ? 0.34 : 1.0;
+        const spectateAudioAgent =
+          this.isSpectatingMode() && this.spectateTargetId
+            ? (this.racers.find((r) => r.id === this.spectateTargetId) ?? this.playerAgent)
+            : this.playerAgent;
+        const audioCar = spectateAudioAgent.car;
+        const audioActive = !audioCar.retired && !this.paused;
+        const audioThrottle = audioCar.retired
+          ? 0
+          : spectateAudioAgent.isPlayer
+            ? playerAudioThrottle
+            : THREE.MathUtils.clamp(audioCar.velocity.length() / 80, 0.15, 0.9);
+        this.audio.update(
+          audioCar.rpm,
+          this.paused ? 0 : audioThrottle,
+          spectateAudioAgent.isPlayer ? this.lastPlayerLateralSlip : 0,
+          this.rainIntensity,
+          this.assists.audioVolume,
+          this.assists.muted || !audioActive,
+          audioActive,
+          audioCar.onCurb,
+          audioCar.offTrack,
+          audioCar.velocity.length(),
+          duckFactor
+        );
+
+        // Emit damage smoke & wet tire spray once per rendered frame for locally simulated cars
+        for (const agent of this.racers) {
+          if (this.isMultiplayer && (!agent.isPlayer || this.spectateOnly)) continue;
+          const hasHeavyDamage =
+            agent.car.damage.powerUnit < 68 ||
+            agent.car.damage.floor < 55 ||
+            agent.car.damage.suspension < 55;
+          if ((agent.car.retired || hasHeavyDamage) && Math.random() < (agent.car.retired ? 0.42 : 0.28)) {
+            this.emitDamageSmoke(agent.car.position, agent.car.heading, 1);
+          }
+          if (
+            this.trackWetness > 0.22 &&
+            agent.car.velocity.length() > 25 &&
+            Math.random() < 0.45
+          ) {
+            this.emitSpray(agent.car.position, agent.car.heading, false);
+          }
         }
 
         // Smooth buffered snapshot interpolation + spline-guided prediction fallback for remote cars
@@ -6261,14 +6357,42 @@ export class RaceEngine {
         // Update Lap Progress & Rig Visuals (including Pit Jack lift + wheel detachment + Brake Glow + DRS)
         for (const agent of this.racers) {
           this.updateLapProgress(agent);
-          agent.rig.root.position.copy(agent.car.position);
-          agent.rig.root.rotation.order = 'YXZ';
-          agent.rig.root.rotation.set(
-            agent.car.roadPitch,
-            agent.car.heading,
-            agent.car.roadRoll,
-            'YXZ'
-          );
+          const isLocallySimulated = !this.isMultiplayer || (agent.isPlayer && !this.spectateOnly);
+          if (
+            isLocallySimulated &&
+            agent.hasPrevPose &&
+            agent.prevPosX !== undefined &&
+            agent.prevPosY !== undefined &&
+            agent.prevPosZ !== undefined &&
+            agent.prevHeading !== undefined &&
+            agent.prevRoadPitch !== undefined &&
+            agent.prevRoadRoll !== undefined
+          ) {
+            let hd = agent.car.heading - agent.prevHeading;
+            while (hd > Math.PI) hd -= Math.PI * 2;
+            while (hd < -Math.PI) hd += Math.PI * 2;
+            agent.rig.root.position.set(
+              agent.prevPosX + (agent.car.position.x - agent.prevPosX) * interpAlpha,
+              agent.prevPosY + (agent.car.position.y - agent.prevPosY) * interpAlpha,
+              agent.prevPosZ + (agent.car.position.z - agent.prevPosZ) * interpAlpha
+            );
+            agent.rig.root.rotation.order = 'YXZ';
+            agent.rig.root.rotation.set(
+              agent.prevRoadPitch + (agent.car.roadPitch - agent.prevRoadPitch) * interpAlpha,
+              agent.prevHeading + hd * interpAlpha,
+              agent.prevRoadRoll + (agent.car.roadRoll - agent.prevRoadRoll) * interpAlpha,
+              'YXZ'
+            );
+          } else {
+            agent.rig.root.position.copy(agent.car.position);
+            agent.rig.root.rotation.order = 'YXZ';
+            agent.rig.root.rotation.set(
+              agent.car.roadPitch,
+              agent.car.heading,
+              agent.car.roadRoll,
+              'YXZ'
+            );
+          }
           agent.rig.setSteerAndSpin(
             agent.car.steerAngle,
             agent.car.wheelSpinAccum,
