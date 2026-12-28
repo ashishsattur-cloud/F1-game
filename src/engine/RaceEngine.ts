@@ -33,8 +33,13 @@ import type {
 import { CIRCUITS, TEAMS, TIRE_COMPOUND_SPECS } from '../data/teamsAndCircuits';
 import type { DerivedSetupPhysics } from '../data/teamAdminPresets';
 import { createProceduralTextures, TextureBundle } from './textures';
-import { buildF1CarModel, F1CarRig } from './carModel';
+import { buildF1CarModel, type CarDetailLevel, type DetachableAeroPartKey, F1CarRig } from './carModel';
 import { buildCircuit, BuiltTrack } from './trackBuilder';
+import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
+import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
+import { ApexPostEffectsShader, createSkyDome, type SkyDomeController } from './shaders';
 import { buildPodiumCeremonyRig, PodiumCeremonyRig, PodiumWinnerInfo } from './podiumCeremony';
 import {
   applyCollisionDamage,
@@ -136,6 +141,7 @@ interface RacerAgent {
   prevRoadRoll?: number;
   hasPrevPose?: boolean;
   cachedAiInputs?: PhysicsInputs;
+  detachedMask?: number;
 }
 
 const REPLAY_CAPACITY = 600; // 30s @ 20Hz
@@ -155,6 +161,38 @@ interface DebrisParticle {
   rotVel: THREE.Vector3;
   life: number;
 }
+
+interface DetachedAeroPiece {
+  obj: THREE.Object3D;
+  vel: THREE.Vector3;
+  rotVel: THREE.Vector3;
+  life: number;
+  bounces: number;
+}
+
+const DETACH_SPECS: ReadonlyArray<{
+  key: DetachableAeroPartKey;
+  bit: number;
+  field: 'frontWingLeft' | 'frontWingRight' | 'rearWing';
+  threshold: number;
+  sidePush: number;
+  upPush: number;
+}> = [
+  { key: 'fwLeftEndplate', bit: 1 << 0, field: 'frontWingLeft', threshold: 82, sidePush: -1.0, upPush: 1.0 },
+  { key: 'fwLeftCascade', bit: 1 << 1, field: 'frontWingLeft', threshold: 62, sidePush: -0.7, upPush: 1.25 },
+  { key: 'fwLeftFlap', bit: 1 << 2, field: 'frontWingLeft', threshold: 42, sidePush: -0.65, upPush: 1.15 },
+  { key: 'fwLeftMain', bit: 1 << 3, field: 'frontWingLeft', threshold: 20, sidePush: -0.8, upPush: 0.9 },
+  { key: 'fwRightEndplate', bit: 1 << 4, field: 'frontWingRight', threshold: 82, sidePush: 1.0, upPush: 1.0 },
+  { key: 'fwRightCascade', bit: 1 << 5, field: 'frontWingRight', threshold: 62, sidePush: 0.7, upPush: 1.25 },
+  { key: 'fwRightFlap', bit: 1 << 6, field: 'frontWingRight', threshold: 42, sidePush: 0.65, upPush: 1.15 },
+  { key: 'fwRightMain', bit: 1 << 7, field: 'frontWingRight', threshold: 20, sidePush: 0.8, upPush: 0.9 },
+  { key: 'rwLeftEndplate', bit: 1 << 8, field: 'rearWing', threshold: 74, sidePush: -1.1, upPush: 1.1 },
+  { key: 'rwRightEndplate', bit: 1 << 9, field: 'rearWing', threshold: 70, sidePush: 1.1, upPush: 1.1 },
+  { key: 'rwDrsFlap', bit: 1 << 10, field: 'rearWing', threshold: 48, sidePush: 0.35, upPush: 1.45 },
+  { key: 'rwMain', bit: 1 << 11, field: 'rearWing', threshold: 20, sidePush: -0.25, upPush: 1.25 },
+];
+
+const RAIN_MAX_STREAKS = 850;
 
 const CAMERA_MODES: CameraMode[] = ['chase', 'tcam', 'cockpit', 'nose', 'broadcast'];
 const TIRE_COMPOUND_CYCLE: TireCompound[] = ['soft', 'medium', 'hard', 'inter', 'wet'];
@@ -219,6 +257,23 @@ export class RaceEngine {
   private fog: THREE.FogExp2;
   private textures: TextureBundle;
   private track: BuiltTrack;
+  private skyDome!: SkyDomeController;
+  private envSkyDome?: SkyDomeController;
+  private envSkyScene?: THREE.Scene;
+  private envPmrem?: THREE.PMREMGenerator;
+  private studioEnvTex: THREE.Texture | null = null;
+  private dynamicEnvTex: THREE.Texture | null = null;
+  private lastEnvWeatherMix = -1;
+  private sunDirVec = new THREE.Vector3(0.45, 0.72, 0.36).normalize();
+  private composer: EffectComposer | null = null;
+  private postPass: ShaderPass | null = null;
+  private planarReflTarget: THREE.WebGLRenderTarget | null = null;
+  private planarCam: THREE.PerspectiveCamera | null = null;
+  private currentSpeedBlur = 0;
+  private postFwdVec = new THREE.Vector3();
+  private postSunPosVec = new THREE.Vector3();
+  private postTargetVec = new THREE.Vector3();
+  private postDrawBufSize = new THREE.Vector2();
   private podiumRig: PodiumCeremonyRig;
 
   private racers: RacerAgent[] = [];
@@ -319,9 +374,11 @@ export class RaceEngine {
   private dryingRadioSent = false;
   private rainIntensity = 0;
   private trackWetness = 0;
-  private rainPoints!: THREE.Points;
+  private rainPoints!: THREE.LineSegments;
   private rainPositions!: Float32Array;
+  private rainAnchors!: Float32Array;
   private rainTexture?: THREE.CanvasTexture;
+  private lastPuddleSplashAudioAt = -10;
   private sprayPoints!: THREE.Points;
   private sprayPositions!: Float32Array;
   private sprayTexture?: THREE.CanvasTexture;
@@ -360,6 +417,7 @@ export class RaceEngine {
   private debrisGroup = new THREE.Group();
   private debrisGeo?: THREE.BoxGeometry;
   private debrisMat?: THREE.MeshStandardMaterial;
+  private detachedAeroPieces: DetachedAeroPiece[] = [];
 
   // Penalties, FIA Stewards & Camera smoothness
   private penaltiesSec = 0;
@@ -513,7 +571,7 @@ export class RaceEngine {
     });
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 0.98;
+    this.renderer.toneMappingExposure = 1.18;
     this.renderer.shadowMap.type = THREE.PCFShadowMap;
     this.renderer.setSize(container.clientWidth, container.clientHeight);
     container.appendChild(this.renderer.domElement);
@@ -524,10 +582,11 @@ export class RaceEngine {
     this.fog = new THREE.FogExp2(circuitDef.skyColorClear, 0.0012);
     this.scene.fog = this.fog;
 
-    // Studio environment map for PBR car paint & metallic surfaces
+    // Studio environment map (shared by Low & Medium, and fallback for High) + dynamic sky dome (High)
     const pmrem = new THREE.PMREMGenerator(this.renderer);
-    this.scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
-    pmrem.dispose();
+    this.studioEnvTex = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+    this.scene.environment = this.studioEnvTex;
+    this.envPmrem = pmrem;
 
     this.camera = new THREE.PerspectiveCamera(
       60,
@@ -536,15 +595,15 @@ export class RaceEngine {
       2600
     );
 
-    // Warm/Cool Lighting Rig balanced for comfortable extended viewing (no harsh glare)
+    // Bright, crisp daylight & floodlit night lighting rig
     this.hemiLight = circuitDef.isNightRace
-      ? new THREE.HemisphereLight(0x93c5fd, 0x263347, 1.08)
-      : new THREE.HemisphereLight(0xa5d8ff, 0x465162, 0.80);
+      ? new THREE.HemisphereLight(0xb8d8ff, 0x3b4d68, 1.38)
+      : new THREE.HemisphereLight(0xd4ebff, 0x627082, 1.15);
     this.scene.add(this.hemiLight);
 
     this.sunLight = new THREE.DirectionalLight(
-      circuitDef.isNightRace ? 0xe0f2fe : 0xfff1d6,
-      circuitDef.isNightRace ? 1.45 : 1.48
+      circuitDef.isNightRace ? 0xf0f6ff : 0xfff6e2,
+      circuitDef.isNightRace ? 2.25 : 2.65
     );
     this.sunLight.position.set(160, 260, 120);
     if (!this.isSoftwareGl) {
@@ -556,11 +615,30 @@ export class RaceEngine {
       this.sunLight.shadow.camera.right = d;
       this.sunLight.shadow.camera.top = d;
       this.sunLight.shadow.camera.bottom = -d;
-      this.sunLight.shadow.bias = -0.0006;
+      this.sunLight.shadow.bias = -0.0005;
       this.sunLight.shadow.normalBias = 0.025;
     }
     this.scene.add(this.sunLight);
     this.scene.add(this.sunLight.target);
+
+    // Procedural Atmospheric Sky & Drifting Cloud Dome (hidden automatically on Low graphics)
+    const isNight = Boolean(circuitDef.isNightRace);
+    this.skyDome = createSkyDome(isNight, 1950);
+    this.skyDome.update(
+      0,
+      this.sunDirVec,
+      circuitDef.skyColorClear,
+      circuitDef.skyColorRain,
+      0,
+      0,
+      isNight
+    );
+    this.scene.add(this.skyDome.mesh);
+
+    // Lightweight sky-only scene for crisp weather-matched car & puddle reflections on High
+    this.envSkyScene = new THREE.Scene();
+    this.envSkyDome = createSkyDome(isNight, 40);
+    this.envSkyScene.add(this.envSkyDome.mesh);
 
     // Textures & 3D Circuit
     this.textures = createProceduralTextures(this.renderer.capabilities.getMaxAnisotropy());
@@ -651,6 +729,39 @@ export class RaceEngine {
     return 1;
   }
 
+  private refreshHighEnvReflection(weatherMix: number, rainIntensity: number) {
+    if (
+      this.isSoftwareGl ||
+      this.resolvedQuality !== 2 ||
+      !this.envPmrem ||
+      !this.envSkyScene ||
+      !this.envSkyDome
+    ) {
+      return;
+    }
+    const circuitDef = CIRCUITS[this.config.circuitId];
+    this.envSkyDome.update(
+      this.raceElapsed,
+      this.sunDirVec,
+      circuitDef.skyColorClear,
+      circuitDef.skyColorRain,
+      weatherMix,
+      rainIntensity,
+      Boolean(circuitDef.isNightRace)
+    );
+    try {
+      const nextEnv = this.envPmrem.fromScene(this.envSkyScene, 0.025).texture;
+      if (this.dynamicEnvTex) {
+        this.dynamicEnvTex.dispose();
+      }
+      this.dynamicEnvTex = nextEnv;
+      this.scene.environment = nextEnv;
+      this.lastEnvWeatherMix = weatherMix;
+    } catch {
+      this.scene.environment = this.studioEnvTex;
+    }
+  }
+
   private applyGraphicsTier(tier: 0 | 1 | 2, forceResize = false) {
     this.resolvedQuality = tier;
     const dpr = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1;
@@ -658,17 +769,29 @@ export class RaceEngine {
     let shadowSize = 0;
 
     if (tier === 0 || this.isSoftwareGl) {
+      // Zero custom shaders & zero shadows for lag-free Low mode, keeping bright studio ambient fill so cars stay well-lit
       targetDpr = 1;
       shadowSize = 0;
-      this.activeRainCount = 160;
+      this.activeRainCount = 220;
+      this.skyDome.mesh.visible = false;
+      this.scene.environment = this.studioEnvTex;
     } else if (tier === 1) {
       targetDpr = Math.min(dpr, 1.08);
       shadowSize = 768;
-      this.activeRainCount = 300;
+      this.activeRainCount = 520;
+      this.skyDome.mesh.visible = true;
+      this.scene.environment = this.studioEnvTex;
     } else {
-      targetDpr = Math.min(dpr, 1.25);
-      shadowSize = 1024;
-      this.activeRainCount = 460;
+      // Full fidelity High tier: 2048px snapped shadows, sky/cloud dome, puddle shader & weather-matched env reflections
+      targetDpr = Math.min(dpr, 1.35);
+      shadowSize = 2048;
+      this.activeRainCount = RAIN_MAX_STREAKS;
+      this.skyDome.mesh.visible = true;
+      this.refreshHighEnvReflection(Math.max(0, this.lastAppliedWeatherMix), this.rainIntensity);
+    }
+
+    if (this.track?.setAsphaltQualityTier) {
+      this.track.setAsphaltQualityTier(this.isSoftwareGl ? 0 : tier);
     }
 
     const dprChanged = Math.abs(this.renderer.getPixelRatio() - targetDpr) > 0.01;
@@ -694,7 +817,12 @@ export class RaceEngine {
     this.shadowSnapMoved = true;
 
     if (this.rainPoints) {
-      this.rainPoints.geometry.setDrawRange(0, this.activeRainCount);
+      this.rainPoints.geometry.setDrawRange(0, this.activeRainCount * 2);
+    }
+
+    if (tier < 2 || this.isSoftwareGl) {
+      this.track?.setPlanarReflection(null, 0);
+      this.currentSpeedBlur = 0;
     }
 
     if (dprChanged || forceResize) {
@@ -702,8 +830,157 @@ export class RaceEngine {
       const h = Math.max(1, this.container.clientHeight);
       if (w > 0 && h > 0) {
         this.renderer.setSize(w, h);
+        this.resizeHighPostAndPlanar(w, h);
       }
     }
+  }
+
+  private ensureHighPostAndPlanar(): boolean {
+    if (this.isSoftwareGl || this.disposed) return false;
+    const w = this.container.clientWidth;
+    const h = Math.max(1, this.container.clientHeight);
+    if (w <= 0 || h <= 0) return false;
+
+    if (!this.composer) {
+      this.composer = new EffectComposer(this.renderer);
+      this.composer.addPass(new RenderPass(this.scene, this.camera));
+      this.postPass = new ShaderPass(ApexPostEffectsShader);
+      this.composer.addPass(this.postPass);
+      this.composer.addPass(new OutputPass());
+      this.composer.setPixelRatio(this.renderer.getPixelRatio());
+      this.composer.setSize(w, h);
+    }
+
+    if (!this.planarCam) {
+      this.planarCam = new THREE.PerspectiveCamera();
+    }
+
+    if (!this.planarReflTarget) {
+      this.renderer.getDrawingBufferSize(this.postDrawBufSize);
+      const pw = Math.max(256, Math.floor(this.postDrawBufSize.x * 0.5));
+      const ph = Math.max(144, Math.floor(this.postDrawBufSize.y * 0.5));
+      this.planarReflTarget = new THREE.WebGLRenderTarget(pw, ph, {
+        minFilter: THREE.LinearFilter,
+        magFilter: THREE.LinearFilter,
+        format: THREE.RGBAFormat,
+        depthBuffer: true,
+        stencilBuffer: false,
+      });
+    }
+    return true;
+  }
+
+  private resizeHighPostAndPlanar(w: number, h: number) {
+    if (this.composer && w > 0 && h > 0) {
+      this.composer.setPixelRatio(this.renderer.getPixelRatio());
+      this.composer.setSize(w, h);
+    }
+    if (this.planarReflTarget) {
+      this.renderer.getDrawingBufferSize(this.postDrawBufSize);
+      const pw = Math.max(256, Math.floor(this.postDrawBufSize.x * 0.5));
+      const ph = Math.max(144, Math.floor(this.postDrawBufSize.y * 0.5));
+      if (this.planarReflTarget.width !== pw || this.planarReflTarget.height !== ph) {
+        this.planarReflTarget.setSize(pw, ph);
+      }
+    }
+  }
+
+  private renderActiveFrame(dt: number, isReplay: boolean) {
+    if (this.skyDome?.mesh.visible) {
+      this.skyDome.mesh.position.copy(this.camera.position);
+    }
+
+    if (this.resolvedQuality === 2 && !this.isSoftwareGl && this.ensureHighPostAndPlanar()) {
+      this.renderer.getDrawingBufferSize(this.postDrawBufSize);
+
+      // 1. Half-resolution real-time planar reflection pass on wet asphalt puddles
+      if (this.trackWetness >= 0.08 && this.planarReflTarget && this.planarCam) {
+        const planeY = (this.playerAgent?.car.position.y ?? 0) + 0.03;
+        this.planarCam.position.set(
+          this.camera.position.x,
+          2 * planeY - this.camera.position.y,
+          this.camera.position.z
+        );
+        this.camera.getWorldDirection(this.postFwdVec);
+        this.postFwdVec.y = -this.postFwdVec.y;
+        this.postTargetVec.copy(this.planarCam.position).add(this.postFwdVec);
+        this.planarCam.up.set(0, 1, 0);
+        this.planarCam.fov = this.camera.fov;
+        this.planarCam.aspect = this.camera.aspect;
+        this.planarCam.near = this.camera.near;
+        this.planarCam.far = this.camera.far;
+        this.planarCam.updateProjectionMatrix();
+        this.planarCam.lookAt(this.postTargetVec);
+
+        const prevRainVis = this.rainPoints.visible;
+        this.rainPoints.visible = false;
+        this.track.setPlanarCaptureHidden(true);
+        if (this.skyDome?.mesh.visible) {
+          this.skyDome.mesh.position.copy(this.planarCam.position);
+        }
+
+        const prevTarget = this.renderer.getRenderTarget();
+        this.renderer.setRenderTarget(this.planarReflTarget);
+        this.renderer.render(this.scene, this.planarCam);
+        this.renderer.setRenderTarget(prevTarget);
+
+        this.track.setPlanarCaptureHidden(false);
+        this.rainPoints.visible = prevRainVis;
+        if (this.skyDome?.mesh.visible) {
+          this.skyDome.mesh.position.copy(this.camera.position);
+        }
+
+        const planarMix = THREE.MathUtils.clamp((this.trackWetness - 0.06) / 0.55, 0, 0.92);
+        this.track.setPlanarReflection(
+          this.planarReflTarget.texture,
+          planarMix,
+          this.postDrawBufSize.x,
+          this.postDrawBufSize.y
+        );
+      } else {
+        this.track.setPlanarReflection(null, 0);
+      }
+
+      // 2. Soft radial god rays + subtle edge-only speed motion blur
+      if (this.postPass && this.composer) {
+        const isNight = Boolean(CIRCUITS[this.config.circuitId].isNightRace);
+        this.camera.getWorldDirection(this.postFwdVec);
+        const sunDot = this.postFwdVec.dot(this.sunDirVec);
+        this.postSunPosVec
+          .copy(this.camera.position)
+          .addScaledVector(this.sunDirVec, 500)
+          .project(this.camera);
+
+        let godStrength = 0;
+        if (sunDot > 0.08 && this.postSunPosVec.z < 1.0) {
+          const base = THREE.MathUtils.clamp((sunDot - 0.08) * 1.45, 0, 1);
+          godStrength = isNight ? base * 0.34 : base * 0.68 * (1 - this.rainIntensity * 0.72);
+        }
+
+        this.postPass.uniforms.uSunScreenPos.value.set(
+          this.postSunPosVec.x * 0.5 + 0.5,
+          this.postSunPosVec.y * 0.5 + 0.5
+        );
+        this.postPass.uniforms.uGodRayStrength.value = godStrength;
+        this.postPass.uniforms.uGodRayColor.value.setHex(isNight ? 0xcfe3ff : 0xfff1cc);
+
+        const speedKmh = this.playerAgent?.car ? this.playerAgent.car.velocity.length() * 3.6 : 0;
+        const targetBlur =
+          isReplay || this.paused || this.racePhase !== 'racing'
+            ? 0
+            : THREE.MathUtils.clamp((speedKmh - 140) / 195, 0, 1);
+        this.currentSpeedBlur = THREE.MathUtils.damp(this.currentSpeedBlur, targetBlur, 6, dt);
+        this.postPass.uniforms.uSpeedBlur.value = this.currentSpeedBlur;
+        this.postPass.uniforms.uAspect.value = this.camera.aspect;
+
+        this.composer.render();
+        return;
+      }
+    }
+
+    this.track.setPlanarReflection(null, 0);
+    this.currentSpeedBlur = 0;
+    this.renderer.render(this.scene, this.camera);
   }
 
   private unlockAudio = () => {
@@ -717,6 +994,7 @@ export class RaceEngine {
     this.camera.aspect = w / h;
     this.camera.updateProjectionMatrix();
     this.renderer.setSize(w, h);
+    this.resizeHighPostAndPlanar(w, h);
   };
 
   private buildDynamicWeatherPlan(): WeatherPlanSegment[] {
@@ -1054,41 +1332,36 @@ export class RaceEngine {
       });
     }
 
-    // Rain particle streaks
-    // Soft vertical translucent rain-streak sprite (replaces harsh untextured square pixels)
-    const rainCanvas = document.createElement('canvas');
-    rainCanvas.width = 16;
-    rainCanvas.height = 64;
-    const rCtx = rainCanvas.getContext('2d')!;
-    const rGrad = rCtx.createLinearGradient(8, 0, 8, 64);
-    rGrad.addColorStop(0, 'rgba(186, 206, 226, 0)');
-    rGrad.addColorStop(0.35, 'rgba(196, 214, 232, 0.45)');
-    rGrad.addColorStop(0.75, 'rgba(203, 213, 225, 0.65)');
-    rGrad.addColorStop(1, 'rgba(186, 206, 226, 0)');
-    rCtx.fillStyle = rGrad;
-    rCtx.fillRect(6, 0, 4, 64);
-    this.rainTexture = new THREE.CanvasTexture(rainCanvas);
-    this.rainTexture.colorSpace = THREE.SRGBColorSpace;
-
-    const rainCount = 900;
-    this.rainPositions = new Float32Array(rainCount * 3);
-    for (let i = 0; i < rainCount; i++) {
-      this.rainPositions[i * 3] = (Math.random() - 0.5) * 65;
-      this.rainPositions[i * 3 + 1] = Math.random() * 26;
-      this.rainPositions[i * 3 + 2] = (Math.random() - 0.5) * 65;
+    // Crisp 3D wind-and-speed slanted rain streak lines (readable across daylight, rain & night floodlights)
+    this.rainAnchors = new Float32Array(RAIN_MAX_STREAKS * 3);
+    this.rainPositions = new Float32Array(RAIN_MAX_STREAKS * 6);
+    for (let i = 0; i < RAIN_MAX_STREAKS; i++) {
+      const span = i < RAIN_MAX_STREAKS * 0.45 ? 24 : 54;
+      const rx = (Math.random() - 0.5) * span;
+      const ry = Math.random() * 20;
+      const rz = (Math.random() - 0.5) * span;
+      this.rainAnchors[i * 3] = rx;
+      this.rainAnchors[i * 3 + 1] = ry;
+      this.rainAnchors[i * 3 + 2] = rz;
+      const v = i * 6;
+      this.rainPositions[v] = rx;
+      this.rainPositions[v + 1] = ry;
+      this.rainPositions[v + 2] = rz;
+      this.rainPositions[v + 3] = rx + 0.14;
+      this.rainPositions[v + 4] = ry - 1.35;
+      this.rainPositions[v + 5] = rz;
     }
     const rainGeo = new THREE.BufferGeometry();
     rainGeo.setAttribute('position', new THREE.BufferAttribute(this.rainPositions, 3));
-    const rainMat = new THREE.PointsMaterial({
-      map: this.rainTexture,
-      color: 0xb8cbe0,
-      size: 0.42,
+    const rainMat = new THREE.LineBasicMaterial({
+      color: 0xdbeafe,
       transparent: true,
       opacity: 0,
       depthWrite: false,
     });
-    this.rainPoints = new THREE.Points(rainGeo, rainMat);
+    this.rainPoints = new THREE.LineSegments(rainGeo, rainMat);
     this.rainPoints.frustumCulled = false;
+    this.rainPoints.visible = false;
     this.scene.add(this.rainPoints);
 
     // Soft radial tire spray mist sprite (rain / wet plume)
@@ -1439,13 +1712,20 @@ export class RaceEngine {
       const carMass =
         entry.isPlayer && this.playerDerivedSetup ? this.playerDerivedSetup.carMassKg : 798;
       const car = createInitialCarState(entry.id, startPos, heading, compound, sampleIdx, carMass);
+      const carDetail: CarDetailLevel =
+        this.resolvedQuality === 0 || this.isSoftwareGl
+          ? 'low'
+          : this.resolvedQuality === 2
+            ? 'high'
+            : 'medium';
       const rig = buildF1CarModel(
         entry.team,
         this.textures,
         compound,
         carNum,
         undefined,
-        undefined
+        undefined,
+        carDetail
       );
       rig.root.position.copy(startPos);
       rig.root.rotation.order = 'YXZ';
@@ -2912,17 +3192,17 @@ export class RaceEngine {
       }
     }
 
-    // Dirty-checked sky, fog, lighting, and wet asphalt updates (avoids glare spikes & redundant writes)
+    // Dirty-checked sky, fog, lighting, puddle shader, and wet asphalt updates
     const overcastMix =
       this.weatherPhase === 'clear' ? 0 : this.weatherPhase === 'overcast' ? 0.65 : 1.0;
     const weatherMix = Math.max(overcastMix, this.rainIntensity);
+    const circuitDef = CIRCUITS[this.config.circuitId];
     if (
       Math.abs(weatherMix - this.lastAppliedWeatherMix) >= 0.004 ||
       Math.abs(this.rainIntensity - this.lastAppliedRainIntensity) >= 0.004
     ) {
       this.lastAppliedWeatherMix = weatherMix;
       this.lastAppliedRainIntensity = this.rainIntensity;
-      const circuitDef = CIRCUITS[this.config.circuitId];
       _skyColorA.set(circuitDef.skyColorClear);
       _skyColorB.set(circuitDef.skyColorRain);
       _skyColorA.lerp(_skyColorB, weatherMix);
@@ -2930,41 +3210,105 @@ export class RaceEngine {
       (this.scene.background as THREE.Color).copy(_skyColorA);
       this.fog.color.copy(_skyColorA);
       if (circuitDef.isNightRace) {
-        this.fog.density = THREE.MathUtils.lerp(0.0009, 0.0026, Math.max(overcastMix * 0.4, this.rainIntensity));
-        this.sunLight.intensity = THREE.MathUtils.lerp(1.45, 0.88, Math.max(overcastMix * 0.5, this.rainIntensity));
-        this.hemiLight.intensity = THREE.MathUtils.lerp(1.08, 0.80, this.rainIntensity);
+        this.fog.density = THREE.MathUtils.lerp(0.0008, 0.0022, Math.max(overcastMix * 0.4, this.rainIntensity));
+        this.sunLight.intensity = THREE.MathUtils.lerp(2.25, 1.55, Math.max(overcastMix * 0.45, this.rainIntensity));
+        this.hemiLight.intensity = THREE.MathUtils.lerp(1.38, 1.15, this.rainIntensity);
       } else {
-        this.fog.density = THREE.MathUtils.lerp(0.0011, 0.0032, Math.max(overcastMix * 0.5, this.rainIntensity));
-        this.sunLight.intensity = THREE.MathUtils.lerp(1.48, 0.72, Math.max(overcastMix * 0.7, this.rainIntensity));
-        this.hemiLight.intensity = THREE.MathUtils.lerp(0.80, 0.56, this.rainIntensity);
+        this.fog.density = THREE.MathUtils.lerp(0.00095, 0.0025, Math.max(overcastMix * 0.45, this.rainIntensity));
+        this.sunLight.intensity = THREE.MathUtils.lerp(2.65, 1.55, Math.max(overcastMix * 0.55, this.rainIntensity));
+        this.hemiLight.intensity = THREE.MathUtils.lerp(1.15, 0.92, this.rainIntensity);
+      }
+      // Refresh weather-matched reflection probe on High when sky shifts meaningfully
+      if (
+        this.resolvedQuality === 2 &&
+        Math.abs(weatherMix - this.lastEnvWeatherMix) >= 0.14
+      ) {
+        this.refreshHighEnvReflection(weatherMix, this.rainIntensity);
       }
     }
 
-    // Clamp wet asphalt sheen to prevent blinding mirror glare under sunlight
-    if (Math.abs(this.trackWetness - this.lastAppliedWetness) >= 0.004) {
-      this.lastAppliedWetness = this.trackWetness;
-      this.track.asphaltMaterial.roughness = THREE.MathUtils.lerp(0.86, 0.34, this.trackWetness);
-      this.track.asphaltMaterial.metalness = THREE.MathUtils.lerp(0.06, 0.20, this.trackWetness);
+    // Drive procedural drifting clouds on High & Medium (zero cost on Low when hidden)
+    if (this.resolvedQuality > 0 && this.skyDome.mesh.visible) {
+      this.skyDome.update(
+        this.raceElapsed + this.countdownTimer,
+        this.sunDirVec,
+        circuitDef.skyColorClear,
+        circuitDef.skyColorRain,
+        overcastMix,
+        this.rainIntensity,
+        Boolean(circuitDef.isNightRace)
+      );
     }
 
-    // Animate calm translucent rain streaks around active camera
-    const rainMat = this.rainPoints.material as THREE.PointsMaterial;
+    // Standard tiers modulate scalar roughness; High preserves per-pixel puddle shader roughness & syncs sky mirror colors
+    if (this.resolvedQuality < 2 && Math.abs(this.trackWetness - this.lastAppliedWetness) >= 0.004) {
+      this.lastAppliedWetness = this.trackWetness;
+      this.track.asphaltMaterial.roughness = THREE.MathUtils.lerp(0.84, 0.34, this.trackWetness);
+      this.track.asphaltMaterial.metalness = THREE.MathUtils.lerp(0.08, 0.22, this.trackWetness);
+    }
+    if (this.resolvedQuality === 2) {
+      this.lastAppliedWetness = this.trackWetness;
+      this.track.updateAsphaltWeather(
+        this.trackWetness,
+        this.rainIntensity,
+        this.raceElapsed,
+        this.skyDome.uniforms.uHorizonColor.value,
+        this.skyDome.uniforms.uZenithColor.value,
+        this.sunDirVec
+      );
+    }
+
+    // Animate clearly readable 3D wind-and-speed slanted rain streaks around active camera
+    const rainMat = this.rainPoints.material as THREE.LineBasicMaterial;
     const rainVis = this.rainIntensity > 0.03;
     this.rainPoints.visible = rainVis;
     if (rainVis) {
-      rainMat.opacity = this.rainIntensity * 0.36;
+      rainMat.opacity = Math.min(0.76, 0.28 + this.rainIntensity * 0.48);
       const cx = this.camera.position.x;
       const cy = this.camera.position.y;
       const cz = this.camera.position.z;
-      const rainSpan = Math.min(this.rainPositions.length, this.activeRainCount * 3);
-      const dropSpeed = (16 + this.rainIntensity * 7) * dt;
-      for (let i = 0; i < rainSpan; i += 3) {
-        this.rainPositions[i + 1] -= dropSpeed;
-        if (this.rainPositions[i + 1] < cy - 8) {
-          this.rainPositions[i] = cx + (Math.random() - 0.5) * 65;
-          this.rainPositions[i + 1] = cy + 16 + Math.random() * 12;
-          this.rainPositions[i + 2] = cz + (Math.random() - 0.5) * 65;
+      const focusCar = this.playerAgent?.car;
+      const vx = focusCar ? focusCar.velocity.x : 0;
+      const vz = focusCar ? focusCar.velocity.z : 0;
+      const windX = 2.8 + this.rainIntensity * 2.4;
+      const windZ = -1.4 - this.rainIntensity * 1.1;
+      const dropSpeed = 24 + this.rainIntensity * 12;
+      const streakDt = 0.048 + this.rainIntensity * 0.022;
+      const tailX = THREE.MathUtils.clamp((windX - vx * 0.14) * streakDt, -2.2, 2.2);
+      const tailY = -dropSpeed * streakDt;
+      const tailZ = THREE.MathUtils.clamp((windZ - vz * 0.14) * streakDt, -2.2, 2.2);
+      const streakCount = Math.min(RAIN_MAX_STREAKS, this.activeRainCount);
+
+      for (let i = 0; i < streakCount; i++) {
+        const a = i * 3;
+        let ax = this.rainAnchors[a] + windX * dt;
+        let ay = this.rainAnchors[a + 1] - dropSpeed * dt;
+        let az = this.rainAnchors[a + 2] + windZ * dt;
+        const span = i < RAIN_MAX_STREAKS * 0.45 ? 24 : 54;
+        const halfSpan = span * 0.5;
+
+        if (ay < cy - 5) {
+          ay = cy + 13 + Math.random() * 11;
+          ax = cx + (Math.random() - 0.5) * span;
+          az = cz + (Math.random() - 0.5) * span;
+        } else {
+          if (ax < cx - halfSpan) ax += span;
+          else if (ax > cx + halfSpan) ax -= span;
+          if (az < cz - halfSpan) az += span;
+          else if (az > cz + halfSpan) az -= span;
         }
+
+        this.rainAnchors[a] = ax;
+        this.rainAnchors[a + 1] = ay;
+        this.rainAnchors[a + 2] = az;
+
+        const v = i * 6;
+        this.rainPositions[v] = ax;
+        this.rainPositions[v + 1] = ay;
+        this.rainPositions[v + 2] = az;
+        this.rainPositions[v + 3] = ax + tailX;
+        this.rainPositions[v + 4] = ay + tailY;
+        this.rainPositions[v + 5] = az + tailZ;
       }
       this.rainPoints.geometry.attributes.position.needsUpdate = true;
     }
@@ -3125,13 +3469,115 @@ export class RaceEngine {
         }
         d.mesh.position.addScaledVector(d.vel, dt);
         d.vel.y -= 16 * dt;
+        if (d.mesh.position.y < 0.04 && d.vel.y < 0) {
+          d.mesh.position.y = 0.04;
+          d.vel.y *= -0.34;
+          d.vel.x *= 0.72;
+          d.vel.z *= 0.72;
+          d.rotVel.multiplyScalar(0.68);
+        }
         d.mesh.rotation.x += d.rotVel.x * dt;
         d.mesh.rotation.y += d.rotVel.y * dt;
+        d.mesh.rotation.z += d.rotVel.z * dt;
       }
       if (!debrisMoved) {
         this.debrisActive = false;
       }
     }
+
+    // Update detached sculpted F1 wing flaps, endplates & mainplanes tumbling & bouncing on tarmac
+    if (this.detachedAeroPieces.length > 0) {
+      for (let i = this.detachedAeroPieces.length - 1; i >= 0; i--) {
+        const p = this.detachedAeroPieces[i];
+        p.life -= dt;
+        if (p.life <= 0) {
+          this.scene.remove(p.obj);
+          this.detachedAeroPieces.splice(i, 1);
+          continue;
+        }
+        p.obj.position.addScaledVector(p.vel, dt);
+        p.vel.y -= 14.5 * dt;
+        p.vel.x *= 1 - 0.55 * dt;
+        p.vel.z *= 1 - 0.55 * dt;
+        const groundY = (this.playerAgent?.car.position.y ?? 0) + 0.08;
+        if (p.obj.position.y < groundY && p.vel.y < 0) {
+          p.obj.position.y = groundY;
+          p.vel.y *= -0.32;
+          p.vel.x *= 0.62;
+          p.vel.z *= 0.62;
+          p.rotVel.multiplyScalar(0.58);
+          if (p.bounces < 2 && Math.hypot(p.vel.x, p.vel.z) > 6) {
+            this.emitSparks(p.obj.position, 0, p.vel, 3);
+          }
+          p.bounces += 1;
+        }
+        p.obj.rotation.x += p.rotVel.x * dt;
+        p.obj.rotation.y += p.rotVel.y * dt;
+        p.obj.rotation.z += p.rotVel.z * dt;
+      }
+    }
+  }
+
+  private checkAndSpawnDetachedParts(agent: RacerAgent) {
+    const dmg = agent.car.damage;
+    let mask = agent.detachedMask ?? 0;
+    const car = agent.car;
+    const sinH = Math.sin(car.heading);
+    const cosH = Math.cos(car.heading);
+    const rightX = cosH;
+    const rightZ = -sinH;
+
+    for (let i = 0; i < DETACH_SPECS.length; i++) {
+      const spec = DETACH_SPECS[i];
+      const val = dmg[spec.field];
+      const alreadyOff = (mask & spec.bit) !== 0;
+
+      // Pit stop repair or restart restores part bit so it can detach again in a future crash
+      if (val >= spec.threshold) {
+        if (alreadyOff) mask &= ~spec.bit;
+        continue;
+      }
+      if (alreadyOff) continue;
+
+      mask |= spec.bit;
+      const src = agent.rig.detachableParts[spec.key];
+      if (!src) continue;
+
+      // Clone sculpted painted geometry (reuses existing GPU geometries/materials — zero memory bloat)
+      src.updateWorldMatrix(true, false);
+      const clone = src.clone(true);
+      clone.visible = true;
+      src.getWorldPosition(clone.position);
+      src.getWorldQuaternion(clone.quaternion);
+      src.getWorldScale(clone.scale);
+      this.scene.add(clone);
+
+      const latSpeed = spec.sidePush * (4.2 + Math.random() * 4.5);
+      const upSpeed = spec.upPush * (4.0 + Math.random() * 3.8);
+      const fwdRetain = 0.55 + Math.random() * 0.25;
+      const piece: DetachedAeroPiece = {
+        obj: clone,
+        vel: new THREE.Vector3(
+          car.velocity.x * fwdRetain + rightX * latSpeed + (Math.random() - 0.5) * 2.2,
+          upSpeed,
+          car.velocity.z * fwdRetain + rightZ * latSpeed + (Math.random() - 0.5) * 2.2
+        ),
+        rotVel: new THREE.Vector3(
+          (Math.random() - 0.5) * 14,
+          (Math.random() - 0.5) * 14,
+          (Math.random() - 0.5) * 14
+        ),
+        life: 10.5,
+        bounces: 0,
+      };
+      if (this.detachedAeroPieces.length >= 24) {
+        const oldest = this.detachedAeroPieces.shift();
+        if (oldest) this.scene.remove(oldest.obj);
+      }
+      this.detachedAeroPieces.push(piece);
+      this.emitSparks(clone.position, car.heading, car.velocity, 5);
+    }
+    agent.detachedMask = mask;
   }
 
   private computeSlipstreamFactor(targetAgent: RacerAgent): number {
@@ -4985,6 +5431,9 @@ export class RaceEngine {
       this.sunLight.position.set(snapX + 120, snapY + 180, snapZ + 90);
       this.sunLight.target.position.set(snapX, snapY, snapZ);
     }
+    if (this.skyDome?.mesh.visible) {
+      this.skyDome.mesh.position.copy(this.camera.position);
+    }
   }
 
   private buildRaceAnalyticsReport(sorted: RacerAgent[]): RaceAnalyticsReport {
@@ -5613,7 +6062,7 @@ export class RaceEngine {
         this.emitTelemetry(polled);
       }
       if (!this.contextLost && !tabHidden) {
-        this.renderer.render(this.scene, this.camera);
+        this.renderActiveFrame(dt, true);
       }
       if (this.isSoftwareGl && !this.contextLost && !tabHidden) {
         this.afterDraw(this.tick);
@@ -5813,12 +6262,12 @@ export class RaceEngine {
         if (activeInputs.drsToggle) this.pendingDrsToggle = true;
 
         const subDt = RaceEngine.FIXED_PHYSICS_DT;
-        this.physicsAccumSec = Math.min(0.05, this.physicsAccumSec + dt);
+        this.physicsAccumSec = Math.min(0.06, this.physicsAccumSec + dt);
         const rawSubSteps = Math.floor(this.physicsAccumSec / subDt);
-        const subSteps = Math.min(4, rawSubSteps);
+        const subSteps = Math.min(6, rawSubSteps);
         this.physicsAccumSec -= subSteps * subDt;
-        if (rawSubSteps > 4) {
-          this.physicsAccumSec = Math.min(this.physicsAccumSec, subDt);
+        if (rawSubSteps > 6) {
+          this.physicsAccumSec = Math.min(this.physicsAccumSec, subDt * 0.5);
         }
         const interpAlpha = THREE.MathUtils.clamp(this.physicsAccumSec / subDt, 0, 1);
 
@@ -5975,6 +6424,19 @@ export class RaceEngine {
                 agent.car.velocity,
                 agent.car.velocity.length()
               );
+            }
+            if (events.puddleDepth > 0.14 && s === subSteps - 1) {
+              const spdMs = agent.car.velocity.length();
+              if (spdMs > 12) {
+                this.emitSpray(agent.car.position, agent.car.heading, false);
+                if (events.puddleDepth > 0.42) {
+                  this.emitSpray(agent.car.position, agent.car.heading, false);
+                }
+                if (agent.isPlayer && this.raceElapsed - this.lastPuddleSplashAudioAt > 0.42) {
+                  this.lastPuddleSplashAudioAt = this.raceElapsed;
+                  this.audio.playPuddleSplash(Math.min(1, events.puddleDepth * (spdMs / 55)));
+                }
+              }
             }
 
             if (agent.isPlayer) {
@@ -6492,10 +6954,14 @@ export class RaceEngine {
           );
           agent.rig.setDrsOpen(agent.car.drsActive, dt);
           agent.rig.setBrakeGlow(agent.car.brakeHeat);
+          if (this.resolvedQuality === 2) {
+            agent.rig.setTireWearVisuals?.(agent.car.tires.wear / 100, this.trackWetness);
+          }
           if (agent.exhaustFlame && agent.exhaustFlame > 0) {
             agent.exhaustFlame = Math.max(0, agent.exhaustFlame - dt * 6.5);
           }
           agent.rig.setExhaustFlame(agent.exhaustFlame ?? 0);
+          this.checkAndSpawnDetachedParts(agent);
           agent.rig.applyDamageVisuals(agent.car.damage, this.raceElapsed);
 
           const inBox = agent.isPlayer ? this.pitGuidedStage === 'box' : agent.pitStage === 'box';
@@ -6803,7 +7269,7 @@ export class RaceEngine {
           this.shadowSnapMoved = false;
         }
       }
-      this.renderer.render(this.scene, this.camera);
+      this.renderActiveFrame(dt, false);
     }
 
     if (this.isSoftwareGl && !this.contextLost && !tabHidden) {
@@ -6859,6 +7325,10 @@ export class RaceEngine {
     this.debrisGeo?.dispose();
     this.debrisMat?.dispose();
     this.debrisPool.length = 0;
+    for (const p of this.detachedAeroPieces) {
+      this.scene.remove(p.obj);
+    }
+    this.detachedAeroPieces.length = 0;
     this.playerLapAnalytics.length = 0;
     this.playerStints.length = 0;
     this.weatherTimeline.length = 0;
@@ -6869,8 +7339,20 @@ export class RaceEngine {
     this.qualiAiBenchmarks.length = 0;
     this.incidentLog.length = 0;
     this.stewardPairCooldowns.clear();
-    (this.scene.environment as THREE.Texture | null | undefined)?.dispose();
+    this.skyDome?.dispose();
+    this.envSkyDome?.dispose();
+    this.dynamicEnvTex?.dispose();
+    this.dynamicEnvTex = null;
+    this.studioEnvTex?.dispose();
+    this.studioEnvTex = null;
+    this.envPmrem?.dispose();
     this.scene.environment = null;
+    this.composer?.dispose();
+    this.composer = null;
+    this.postPass = null;
+    this.planarReflTarget?.dispose();
+    this.planarReflTarget = null;
+    this.planarCam = null;
     this.renderer.renderLists?.dispose();
     this.renderer.dispose();
     if (this.renderer.domElement.parentNode === this.container) {

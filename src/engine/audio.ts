@@ -243,6 +243,43 @@ export class ProceduralF1Audio {
     osc.stop(now + 0.22);
   }
 
+  public playPuddleSplash(intensity01: number) {
+    if (!this.started || !this.ctx || !this.masterGain) return;
+    const amt = Math.max(0, Math.min(1, intensity01));
+    if (amt < 0.08) return;
+    try {
+      const now = this.ctx.currentTime;
+      const dur = 0.26;
+      const sampleCount = Math.floor(this.ctx.sampleRate * dur);
+      const buf = this.ctx.createBuffer(1, sampleCount, this.ctx.sampleRate);
+      const data = buf.getChannelData(0);
+      for (let i = 0; i < sampleCount; i++) {
+        data[i] = Math.random() * 2 - 1;
+      }
+      const src = this.ctx.createBufferSource();
+      src.buffer = buf;
+
+      const filter = this.ctx.createBiquadFilter();
+      filter.type = 'bandpass';
+      filter.frequency.setValueAtTime(950 + amt * 900, now);
+      filter.frequency.exponentialRampToValueAtTime(480, now + dur);
+      filter.Q.value = 0.9;
+
+      const g = this.ctx.createGain();
+      g.gain.setValueAtTime(0.001, now);
+      g.gain.linearRampToValueAtTime(0.05 + amt * 0.11, now + 0.03);
+      g.gain.exponentialRampToValueAtTime(0.001, now + dur);
+
+      src.connect(filter);
+      filter.connect(g);
+      g.connect(this.masterGain);
+      src.start(now);
+      src.stop(now + dur + 0.02);
+    } catch {
+      // Ignore splash synthesis error
+    }
+  }
+
   public playStartBeep(lightsOut: boolean) {
     if (!this.started || !this.ctx || !this.masterGain) return;
     const now = this.ctx.currentTime;

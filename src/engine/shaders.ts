@@ -1,0 +1,620 @@
+import * as THREE from 'three';
+
+export interface SkyDomeController {
+  mesh: THREE.Mesh;
+  uniforms: {
+    uTime: { value: number };
+    uSunDir: { value: THREE.Vector3 };
+    uZenithColor: { value: THREE.Color };
+    uHorizonColor: { value: THREE.Color };
+    uCloudColor: { value: THREE.Color };
+    uSunColor: { value: THREE.Color };
+    uCloudCoverage: { value: number };
+    uRainIntensity: { value: number };
+    uNightMix: { value: number };
+  };
+  update: (
+    timeSec: number,
+    sunDir: THREE.Vector3,
+    clearHex: string,
+    rainHex: string,
+    overcastMix: number,
+    rainIntensity: number,
+    isNight: boolean
+  ) => void;
+  dispose: () => void;
+}
+
+const SKY_VERT = /* glsl */ `
+  varying vec3 vWorldDir;
+  void main() {
+    vec4 wp = modelMatrix * vec4(position, 1.0);
+    vWorldDir = normalize(position);
+    gl_Position = projectionMatrix * viewMatrix * wp;
+  }
+`;
+
+const SKY_FRAG = /* glsl */ `
+  uniform float uTime;
+  uniform vec3 uSunDir;
+  uniform vec3 uZenithColor;
+  uniform vec3 uHorizonColor;
+  uniform vec3 uCloudColor;
+  uniform vec3 uSunColor;
+  uniform float uCloudCoverage;
+  uniform float uRainIntensity;
+  uniform float uNightMix;
+  varying vec3 vWorldDir;
+
+  float hash21(vec2 p) {
+    p = fract(p * vec2(123.34, 456.21));
+    p += dot(p, p + 45.32);
+    return fract(p.x * p.y);
+  }
+
+  float vnoise(vec2 p) {
+    vec2 i = floor(p);
+    vec2 f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+    float a = hash21(i);
+    float b = hash21(i + vec2(1.0, 0.0));
+    float c = hash21(i + vec2(0.0, 1.0));
+    float d = hash21(i + vec2(1.0, 1.0));
+    return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+  }
+
+  float fbm(vec2 p) {
+    float v = 0.0;
+    float amp = 0.5;
+    mat2 rot = mat2(0.8, 0.6, -0.6, 0.8);
+    for (int i = 0; i < 4; i++) {
+      v += amp * vnoise(p);
+      p = rot * p * 2.04 + vec2(7.3, 3.1);
+      amp *= 0.5;
+    }
+    return v;
+  }
+
+  void main() {
+    vec3 dir = normalize(vWorldDir);
+    float h = clamp(dir.y, 0.0001, 1.0);
+    // Smooth atmospheric zenith-to-horizon Rayleigh gradient (NaN-safe pow)
+    float grad = pow(h, 0.56);
+    vec3 col = mix(uHorizonColor, uZenithColor, grad);
+
+    // Bright subtle ground bounce so lower reflections stay lifted and never black
+    if (dir.y < 0.0) {
+      float under = clamp(-dir.y * 3.0, 0.0, 1.0);
+      vec3 groundBounce = mix(
+        uHorizonColor * 0.72,
+        mix(vec3(0.26, 0.28, 0.31), vec3(0.10, 0.14, 0.22), uNightMix),
+        under
+      );
+      col = mix(col, groundBounce, clamp(-dir.y * 4.0, 0.0, 1.0));
+    }
+
+    // Soft bright sun halo & disc (fades behind heavy storm clouds)
+    float sunAmt = clamp(dot(dir, normalize(uSunDir)), 0.0, 1.0);
+    float sunVis = (1.0 - smoothstep(0.42, 0.96, uCloudCoverage) * 0.78) * (1.0 - uNightMix * 0.75);
+    float halo = pow(max(sunAmt, 0.0001), 9.0) * 0.42 * sunVis;
+    float disc = smoothstep(0.9984, 0.9994, sunAmt) * 1.15 * sunVis;
+    col += uSunColor * (halo + disc);
+
+    // Night starfield + bright stadium floodlight horizon rim bounce
+    if (uNightMix > 0.05) {
+      float floodBand = exp(-abs(dir.y - 0.04) * 9.5) * 0.58 * uNightMix;
+      col += vec3(0.58, 0.72, 0.92) * floodBand;
+      if (dir.y > 0.04) {
+        vec2 starUv = floor(dir.xz / max(0.18, dir.y) * 115.0);
+        float starRand = hash21(starUv);
+        float starMask = smoothstep(0.993, 0.9995, starRand) * smoothstep(0.08, 0.42, dir.y);
+        col += vec3(0.82, 0.90, 1.0) * starMask * uNightMix * (1.0 - uCloudCoverage * 0.75) * 0.65;
+      }
+    }
+
+    // Drifting multi-layer volumetric-style clouds above horizon
+    if (dir.y > 0.015) {
+      vec2 cloudUv = dir.xz / (dir.y + 0.18) * 1.45;
+      vec2 driftA = vec2(uTime * 0.0085, uTime * 0.0032);
+      vec2 driftB = vec2(-uTime * 0.0042, uTime * 0.0064);
+      float n1 = fbm(cloudUv + driftA);
+      float n2 = fbm(cloudUv * 2.15 + driftB + vec2(3.7, 9.2));
+      float cloudField = mix(n1, n2, 0.38);
+
+      float thresh = mix(0.55, 0.25, clamp(uCloudCoverage, 0.0, 1.0));
+      float cloudAlpha = smoothstep(thresh, thresh + 0.26, cloudField);
+      cloudAlpha *= smoothstep(0.015, 0.16, dir.y) * (0.64 + 0.32 * clamp(uCloudCoverage, 0.0, 1.0));
+
+      float litSide = smoothstep(0.32, 0.84, n1 - n2 * 0.24 + sunAmt * 0.32);
+      vec3 darkBase = uCloudColor * mix(0.86, 0.64, uRainIntensity);
+      vec3 brightTop = mix(
+        uCloudColor * 1.24,
+        uSunColor * 1.08,
+        sunAmt * 0.38 * (1.0 - uRainIntensity * 0.65)
+      );
+      vec3 cloudCol = mix(darkBase, brightTop, litSide * (1.0 - uNightMix * 0.35));
+
+      col = mix(col, cloudCol, cloudAlpha * 0.86);
+    }
+
+    // Guarantee finite, well-behaved values so PMREMGenerator never blurs NaN across the scene
+    col = clamp(col, vec3(0.02), vec3(3.5));
+    gl_FragColor = vec4(col, 1.0);
+  }
+`;
+
+const _tmpClear = new THREE.Color();
+const _tmpRain = new THREE.Color();
+const _tmpZenith = new THREE.Color();
+const _tmpHorizon = new THREE.Color();
+const _tmpCloud = new THREE.Color();
+const _tmpNightZenithTarget = new THREE.Color(0x1f314d);
+const _tmpNightCloudTarget = new THREE.Color(0x3a4d68);
+const _tmpDayZenithRain = new THREE.Color(0x6d7f94);
+const _tmpDayCloudRain = new THREE.Color(0x9aa8b8);
+
+export function createSkyDome(isNightRace: boolean, radius = 1900): SkyDomeController {
+  const geo = new THREE.SphereGeometry(radius, 36, 20);
+  const uniforms = {
+    uTime: { value: 0 },
+    uSunDir: { value: new THREE.Vector3(0.45, 0.72, 0.36).normalize() },
+    uZenithColor: { value: new THREE.Color(isNightRace ? 0x162945 : 0x3f84c7) },
+    uHorizonColor: { value: new THREE.Color(isNightRace ? 0x354d70 : 0xc4ddf2) },
+    uCloudColor: { value: new THREE.Color(isNightRace ? 0x4b6280 : 0xf4f8fc) },
+    uSunColor: { value: new THREE.Color(isNightRace ? 0xe6f0ff : 0xfff5de) },
+    uCloudCoverage: { value: 0.32 },
+    uRainIntensity: { value: 0 },
+    uNightMix: { value: isNightRace ? 1 : 0 },
+  };
+  const mat = new THREE.ShaderMaterial({
+    uniforms,
+    vertexShader: SKY_VERT,
+    fragmentShader: SKY_FRAG,
+    side: THREE.BackSide,
+    depthWrite: false,
+    fog: false,
+  });
+  const mesh = new THREE.Mesh(geo, mat);
+  mesh.frustumCulled = false;
+  mesh.renderOrder = -10;
+
+  const update = (
+    timeSec: number,
+    sunDir: THREE.Vector3,
+    clearHex: string,
+    rainHex: string,
+    overcastMix: number,
+    rainIntensity: number,
+    isNight: boolean
+  ) => {
+    uniforms.uTime.value = timeSec;
+    uniforms.uSunDir.value.copy(sunDir).normalize();
+    _tmpClear.set(clearHex);
+    _tmpRain.set(rainHex);
+    const mixAmt = THREE.MathUtils.clamp(Math.max(overcastMix, rainIntensity), 0, 1);
+
+    if (isNight) {
+      _tmpZenith.setHex(0x142640).lerp(_tmpNightZenithTarget, mixAmt * 0.65);
+      _tmpHorizon.copy(_tmpClear).lerp(_tmpRain, mixAmt * 0.65).multiplyScalar(1.32);
+      _tmpCloud.setHex(0x4b6280).lerp(_tmpNightCloudTarget, rainIntensity * 0.55);
+    } else {
+      _tmpZenith.setHex(0x3a7ec2).lerp(_tmpDayZenithRain, mixAmt * 0.85);
+      _tmpHorizon.copy(_tmpClear).lerp(_tmpRain, mixAmt * 0.78).lerp(new THREE.Color(0xcbd8e6), 0.22);
+      _tmpCloud.setHex(0xf2f6fa).lerp(_tmpDayCloudRain, mixAmt * 0.78);
+    }
+    uniforms.uZenithColor.value.copy(_tmpZenith);
+    uniforms.uHorizonColor.value.copy(_tmpHorizon);
+    uniforms.uCloudColor.value.copy(_tmpCloud);
+    uniforms.uCloudCoverage.value = THREE.MathUtils.lerp(0.30, 0.94, mixAmt);
+    uniforms.uRainIntensity.value = rainIntensity;
+    uniforms.uNightMix.value = isNight ? 1 : 0;
+  };
+
+  return {
+    mesh,
+    uniforms,
+    update,
+    dispose: () => {
+      geo.dispose();
+      mat.dispose();
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Shared Deterministic Puddle Noise (matches GLSL apHash/apNoise 1:1)
+// ---------------------------------------------------------------------------
+function fractJs(x: number): number {
+  return x - Math.floor(x);
+}
+
+function apHashJs(px: number, pz: number): number {
+  let x = fractJs(px * 127.1);
+  let z = fractJs(pz * 311.7);
+  // Match GLSL vec2 p = fract(p * vec2(127.1, 311.7)); p += dot(p, p + 34.5); return fract(p.x * p.y);
+  const d = x * (x + 34.5) + z * (z + 34.5);
+  x += d;
+  z += d;
+  return fractJs(x * z);
+}
+
+function apNoiseJs(px: number, pz: number): number {
+  const ix = Math.floor(px);
+  const iz = Math.floor(pz);
+  let fx = px - ix;
+  let fz = pz - iz;
+  fx = fx * fx * (3 - 2 * fx);
+  fz = fz * fz * (3 - 2 * fz);
+  const a = apHashJs(ix, iz);
+  const b = apHashJs(ix + 1, iz);
+  const c = apHashJs(ix, iz + 1);
+  const d = apHashJs(ix + 1, iz + 1);
+  return a + (b - a) * fx + (c - a) * fz + (a - b - c + d) * fx * fz;
+}
+
+function smoothstepJs(e0: number, e1: number, x: number): number {
+  const t = Math.max(0, Math.min(1, (x - e0) / (e1 - e0)));
+  return t * t * (3 - 2 * t);
+}
+
+/**
+ * Evaluates the exact world-space puddle depth [0..1] rendered by the asphalt shader.
+ * Used by car physics so visible puddles produce real steering tug, drag & splashes.
+ */
+export function samplePuddleDepth(worldX: number, worldZ: number, trackWetness: number): number {
+  if (trackWetness < 0.08) return 0;
+  const wet = Math.max(0, Math.min(1, trackWetness));
+  const macro =
+    apNoiseJs(worldX * 0.055, worldZ * 0.055) * 0.65 +
+    apNoiseJs(worldX * 0.14 + 5.2, worldZ * 0.14 + 1.7) * 0.35;
+  const thresh = 0.88 - 0.56 * wet; // matches mix(0.88, 0.32, wet) in GLSL
+  return smoothstepJs(thresh, thresh + 0.18, macro) * smoothstepJs(0.08, 0.28, wet);
+}
+
+export interface AsphaltPuddleUniforms {
+  uWetness: { value: number };
+  uRainIntensity: { value: number };
+  uTime: { value: number };
+  uSkyHorizon: { value: THREE.Color };
+  uSkyZenith: { value: THREE.Color };
+  uSunDir: { value: THREE.Vector3 };
+  tPlanarRefl: { value: THREE.Texture | null };
+  uPlanarMix: { value: number };
+  uPlanarResolution: { value: THREE.Vector2 };
+}
+
+/**
+ * Injects world-space rain puddles, wet darkening, direct Fresnel sky/cloud reflection,
+ * real-time planar reflection blending (when active on High), and animated raindrop ripples
+ * onto a MeshStandardMaterial while keeping PBR shadows, lights, normal maps, and fog intact.
+ */
+export function attachAsphaltPuddleShader(mat: THREE.MeshStandardMaterial): AsphaltPuddleUniforms {
+  const uniforms: AsphaltPuddleUniforms = {
+    uWetness: { value: 0 },
+    uRainIntensity: { value: 0 },
+    uTime: { value: 0 },
+    uSkyHorizon: { value: new THREE.Color(0xc4d8eb) },
+    uSkyZenith: { value: new THREE.Color(0x5d82ab) },
+    uSunDir: { value: new THREE.Vector3(0.45, 0.72, 0.36).normalize() },
+    tPlanarRefl: { value: null },
+    uPlanarMix: { value: 0 },
+    uPlanarResolution: { value: new THREE.Vector2(1280, 720) },
+  };
+  mat.customProgramCacheKey = () => 'apex_asphalt_puddle_v3';
+  mat.onBeforeCompile = (shader) => {
+    shader.uniforms.uWetness = uniforms.uWetness;
+    shader.uniforms.uRainIntensity = uniforms.uRainIntensity;
+    shader.uniforms.uTime = uniforms.uTime;
+    shader.uniforms.uSkyHorizon = uniforms.uSkyHorizon;
+    shader.uniforms.uSkyZenith = uniforms.uSkyZenith;
+    shader.uniforms.uSunDir = uniforms.uSunDir;
+    shader.uniforms.tPlanarRefl = uniforms.tPlanarRefl;
+    shader.uniforms.uPlanarMix = uniforms.uPlanarMix;
+    shader.uniforms.uPlanarResolution = uniforms.uPlanarResolution;
+
+    shader.vertexShader = shader.vertexShader
+      .replace(
+        '#include <common>',
+        /* glsl */ `
+        #include <common>
+        varying vec3 vAsphWorldPos;
+        `
+      )
+      .replace(
+        '#include <worldpos_vertex>',
+        /* glsl */ `
+        #include <worldpos_vertex>
+        vAsphWorldPos = (modelMatrix * vec4(transformed, 1.0)).xyz;
+        `
+      );
+
+    shader.fragmentShader = shader.fragmentShader
+      .replace(
+        '#include <common>',
+        /* glsl */ `
+        #include <common>
+        uniform float uWetness;
+        uniform float uRainIntensity;
+        uniform float uTime;
+        uniform vec3 uSkyHorizon;
+        uniform vec3 uSkyZenith;
+        uniform vec3 uSunDir;
+        uniform sampler2D tPlanarRefl;
+        uniform float uPlanarMix;
+        uniform vec2 uPlanarResolution;
+        varying vec3 vAsphWorldPos;
+
+        float apHash(vec2 p) {
+          p = fract(p * vec2(127.1, 311.7));
+          p += dot(p, p + 34.5);
+          return fract(p.x * p.y);
+        }
+
+        float apNoise(vec2 p) {
+          vec2 i = floor(p);
+          vec2 f = fract(p);
+          f = f * f * (3.0 - 2.0 * f);
+          float a = apHash(i);
+          float b = apHash(i + vec2(1.0, 0.0));
+          float c = apHash(i + vec2(0.0, 1.0));
+          float d = apHash(i + vec2(1.0, 1.0));
+          return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+        }
+
+        float computePuddleMask(vec2 xz, float wet) {
+          float w = clamp(wet, 0.0, 1.0);
+          float macro = apNoise(xz * 0.055) * 0.65 + apNoise(xz * 0.14 + vec2(5.2, 1.7)) * 0.35;
+          float thresh = mix(0.88, 0.32, w);
+          return smoothstep(thresh, thresh + 0.18, macro) * smoothstep(0.08, 0.28, w);
+        }
+        `
+      )
+      .replace(
+        '#include <color_fragment>',
+        /* glsl */ `
+        #include <color_fragment>
+        vec2 apUv = vAsphWorldPos.xz;
+        float puddleMask = computePuddleMask(apUv, uWetness);
+        float microGrain = (apNoise(apUv * 2.4) - 0.5) * 0.032;
+        float wetDarken = mix(1.0, 0.78, clamp(uWetness * 0.65 + puddleMask * 0.30, 0.0, 1.0));
+        diffuseColor.rgb = clamp(diffuseColor.rgb * wetDarken + vec3(microGrain), 0.0, 1.0);
+        `
+      )
+      .replace(
+        '#include <roughnessmap_fragment>',
+        /* glsl */ `
+        #include <roughnessmap_fragment>
+        float pRoughMask = computePuddleMask(vAsphWorldPos.xz, uWetness);
+        float dampRough = mix(roughnessFactor, 0.34, clamp(uWetness * 0.85, 0.0, 1.0));
+        roughnessFactor = mix(dampRough, 0.06, pRoughMask);
+        `
+      )
+      .replace(
+        '#include <normal_fragment_maps>',
+        /* glsl */ `
+        #include <normal_fragment_maps>
+        float apRipple = 0.0;
+        if (uRainIntensity > 0.04 && uWetness > 0.10) {
+          float rMask = computePuddleMask(vAsphWorldPos.xz, uWetness);
+          if (rMask > 0.04) {
+            vec2 rGrid = vAsphWorldPos.xz * 0.9;
+            vec2 rCell = floor(rGrid);
+            vec2 rLocal = fract(rGrid) - 0.5;
+            float rSeed = apHash(rCell);
+            float rPhase = fract(uTime * 1.1 + rSeed * 6.2831);
+            float rDist = length(rLocal);
+            float ring = sin((rDist - rPhase * 0.46) * 44.0) * exp(-abs(rDist - rPhase * 0.46) * 16.0) * (1.0 - rPhase);
+            apRipple = ring * rMask * uRainIntensity * 0.14;
+            normal = normalize(normal + vec3(rLocal.x * apRipple, rLocal.y * apRipple, 0.0));
+          }
+        }
+        `
+      )
+      .replace(
+        '#include <emissivemap_fragment>',
+        /* glsl */ `
+        #include <emissivemap_fragment>
+        if (uWetness > 0.08) {
+          float pRefMask = computePuddleMask(vAsphWorldPos.xz, uWetness);
+          if (pRefMask > 0.02 || uWetness > 0.25) {
+            vec3 viewW = normalize(cameraPosition - vAsphWorldPos);
+            float ndotv = clamp(viewW.y, 0.0, 1.0);
+            float fresnel = pow(max(1.0 - ndotv, 0.0001), 3.0);
+            vec3 reflDir = reflect(-viewW, vec3(0.0, 1.0, 0.0));
+            float skyH = clamp(reflDir.y, 0.0, 1.0);
+            float cloudN = apNoise(reflDir.xz / (skyH + 0.22) * 2.1 + vec2(uTime * 0.025, uTime * 0.01));
+            vec3 reflSky = mix(uSkyHorizon, uSkyZenith, pow(max(skyH, 0.0001), 0.65));
+            reflSky = mix(reflSky, reflSky * 1.28, smoothstep(0.45, 0.78, cloudN) * 0.55);
+
+            // Real-time planar mirror sample distorted gently by raindrop ripples
+            if (uPlanarMix > 0.01) {
+              vec2 screenUv = gl_FragCoord.xy / max(uPlanarResolution, vec2(1.0));
+              vec2 rippleOff = vec2(apRipple * 0.08, -apRipple * 0.08);
+              vec2 reflUv = clamp(vec2(screenUv.x, 1.0 - screenUv.y) + rippleOff, vec2(0.005), vec2(0.995));
+              vec3 planarSample = texture2D(tPlanarRefl, reflUv).rgb;
+              float pBlend = clamp(uPlanarMix * (0.38 + 0.62 * pRefMask), 0.0, 0.92);
+              reflSky = mix(reflSky, planarSample, pBlend);
+            }
+
+            float specSun = pow(max(dot(reflDir, normalize(uSunDir)), 0.0001), 42.0) * 0.95 * (1.0 - uRainIntensity * 0.55);
+            float wetSheen = smoothstep(0.18, 1.0, uWetness) * (0.06 + 0.22 * fresnel);
+            float puddleMirror = pRefMask * (0.30 + 0.68 * fresnel);
+            vec3 mirrorCol = (reflSky + vec3(1.0, 0.96, 0.88) * specSun) * (wetSheen + puddleMirror);
+            totalEmissiveRadiance += clamp(mirrorCol, vec3(0.0), vec3(0.95));
+          }
+        }
+        `
+      );
+  };
+  mat.needsUpdate = true;
+  return uniforms;
+}
+
+/**
+ * Single combined High-tier post-processing shader:
+ *   1. Soft realistic God Rays (crepuscular radial light shafts from sun / night floodlights)
+ *   2. Subtle edge-only radial speed motion blur (keeps car & center apex razor-sharp)
+ */
+export const ApexPostEffectsShader = {
+  uniforms: {
+    tDiffuse: { value: null as THREE.Texture | null },
+    uSunScreenPos: { value: new THREE.Vector2(0.5, 0.72) },
+    uGodRayStrength: { value: 0.0 },
+    uGodRayColor: { value: new THREE.Color(0xfff1cc) },
+    uSpeedBlur: { value: 0.0 },
+    uAspect: { value: 1.77 },
+  },
+  vertexShader: /* glsl */ `
+    varying vec2 vUv;
+    void main() {
+      vUv = uv;
+      gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+    }
+  `,
+  fragmentShader: /* glsl */ `
+    uniform sampler2D tDiffuse;
+    uniform vec2 uSunScreenPos;
+    uniform float uGodRayStrength;
+    uniform vec3 uGodRayColor;
+    uniform float uSpeedBlur;
+    uniform float uAspect;
+    varying vec2 vUv;
+
+    void main() {
+      vec3 baseCol = texture2D(tDiffuse, vUv).rgb;
+
+      // 1. Subtle edge-only radial speed motion blur (center focus cone stays razor-sharp)
+      if (uSpeedBlur > 0.01) {
+        vec2 center = vec2(0.5, 0.44);
+        vec2 rel = vUv - center;
+        float dist = length(vec2(rel.x * uAspect * 0.62, rel.y));
+        float edgeMask = smoothstep(0.24, 0.74, dist);
+        if (edgeMask > 0.01) {
+          vec2 dir = rel * (uSpeedBlur * edgeMask * 0.022);
+          vec3 accum = baseCol * 0.28;
+          accum += texture2D(tDiffuse, clamp(vUv - dir * 0.35, 0.002, 0.998)).rgb * 0.22;
+          accum += texture2D(tDiffuse, clamp(vUv - dir * 0.72, 0.002, 0.998)).rgb * 0.18;
+          accum += texture2D(tDiffuse, clamp(vUv - dir * 1.10, 0.002, 0.998)).rgb * 0.14;
+          accum += texture2D(tDiffuse, clamp(vUv - dir * 1.50, 0.002, 0.998)).rgb * 0.10;
+          accum += texture2D(tDiffuse, clamp(vUv + dir * 0.28, 0.002, 0.998)).rgb * 0.08;
+          baseCol = mix(baseCol, accum, edgeMask * 0.85);
+        }
+      }
+
+      // 2. Soft realistic radial God Rays (bright-sky/cloud-gap shafts past gantries & grandstands)
+      if (uGodRayStrength > 0.005) {
+        vec2 delta = (vUv - uSunScreenPos) * (0.9 / 12.0);
+        vec2 sampleUv = vUv;
+        float illumDecay = 1.0;
+        float shafts = 0.0;
+        for (int i = 0; i < 12; i++) {
+          sampleUv -= delta;
+          vec2 clampedUv = clamp(sampleUv, 0.002, 0.998);
+          vec3 sCol = texture2D(tDiffuse, clampedUv).rgb;
+          float lum = dot(sCol, vec3(0.299, 0.587, 0.114));
+          // Only bright sky breaks & floodlights emit shafts; dark gantries/buildings occlude them cleanly
+          float brightMask = smoothstep(0.66, 0.98, lum);
+          shafts += brightMask * illumDecay * 0.09;
+          illumDecay *= 0.88;
+        }
+        float sunDist = length(vec2((vUv.x - uSunScreenPos.x) * uAspect * 0.72, vUv.y - uSunScreenPos.y));
+        float falloff = smoothstep(1.35, 0.06, sunDist);
+        baseCol += uGodRayColor * clamp(shafts * falloff * uGodRayStrength, 0.0, 0.26);
+      }
+
+      gl_FragColor = vec4(max(baseCol, 0.0), 1.0);
+    }
+  `,
+};
+
+export interface TireWearUniforms {
+  uWear: { value: number };
+  uWet: { value: number };
+}
+
+/**
+ * Adds subtle live tyre rubber graining, dusty crown wear band, and damp sheen
+ * onto a MeshStandardMaterial on High graphics while preserving PBR lighting & shadows.
+ */
+export function attachTireWearShader(mat: THREE.MeshStandardMaterial): TireWearUniforms {
+  const uniforms: TireWearUniforms = {
+    uWear: { value: 0 },
+    uWet: { value: 0 },
+  };
+  mat.customProgramCacheKey = () => 'apex_tire_wear_v1';
+  mat.onBeforeCompile = (shader) => {
+    shader.uniforms.uWear = uniforms.uWear;
+    shader.uniforms.uWet = uniforms.uWet;
+
+    shader.vertexShader = shader.vertexShader
+      .replace(
+        '#include <common>',
+        /* glsl */ `
+        #include <common>
+        varying vec2 vTireUv;
+        `
+      )
+      .replace(
+        '#include <uv_vertex>',
+        /* glsl */ `
+        #include <uv_vertex>
+        vTireUv = uv;
+        `
+      );
+
+    shader.fragmentShader = shader.fragmentShader
+      .replace(
+        '#include <common>',
+        /* glsl */ `
+        #include <common>
+        uniform float uWear;
+        uniform float uWet;
+        varying vec2 vTireUv;
+
+        float trHash(vec2 p) {
+          p = fract(p * vec2(234.34, 435.345));
+          p += dot(p, p + 34.23);
+          return fract(p.x * p.y);
+        }
+
+        float trNoise(vec2 p) {
+          vec2 i = floor(p);
+          vec2 f = fract(p);
+          f = f * f * (3.0 - 2.0 * f);
+          return mix(
+            mix(trHash(i), trHash(i + vec2(1.0, 0.0)), f.x),
+            mix(trHash(i + vec2(0.0, 1.0)), trHash(i + vec2(1.0, 1.0)), f.x),
+            f.y
+          );
+        }
+        `
+      )
+      .replace(
+        '#include <color_fragment>',
+        /* glsl */ `
+        #include <color_fragment>
+        float crown = smoothstep(0.14, 0.32, vTireUv.y) * smoothstep(0.86, 0.68, vTireUv.y);
+        float shoulder = smoothstep(0.12, 0.22, vTireUv.y) * (1.0 - smoothstep(0.28, 0.42, vTireUv.y))
+                       + smoothstep(0.88, 0.78, vTireUv.y) * (1.0 - smoothstep(0.72, 0.58, vTireUv.y));
+        float streak = trNoise(vec2(vTireUv.x * 26.0, vTireUv.y * 54.0));
+        float grain = trNoise(vec2(vTireUv.x * 96.0, vTireUv.y * 38.0));
+        float wearAmt = clamp(uWear, 0.0, 1.0);
+        vec3 wornTint = mix(vec3(0.0), vec3(0.085, 0.082, 0.078), wearAmt * crown * (0.45 + 0.55 * streak));
+        vec3 marbleTint = mix(vec3(0.0), vec3(0.055, 0.05, 0.045), wearAmt * shoulder * smoothstep(0.45, 0.85, grain));
+        float wetDark = mix(1.0, 0.82, clamp(uWet, 0.0, 1.0));
+        diffuseColor.rgb = clamp(diffuseColor.rgb * wetDark + wornTint + marbleTint, 0.0, 1.0);
+        `
+      )
+      .replace(
+        '#include <roughnessmap_fragment>',
+        /* glsl */ `
+        #include <roughnessmap_fragment>
+        float trCrown = smoothstep(0.16, 0.36, vTireUv.y) * smoothstep(0.84, 0.64, vTireUv.y);
+        float dryRough = mix(0.68, 0.94, clamp(uWear, 0.0, 1.0) * (0.4 + 0.6 * trCrown));
+        roughnessFactor = mix(dryRough, 0.28, clamp(uWet, 0.0, 1.0));
+        `
+      );
+  };
+  mat.needsUpdate = true;
+  return uniforms;
+}

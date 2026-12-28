@@ -77,6 +77,54 @@ export interface PhysicsStepEvents {
   frontLockup: boolean;
   frontLockupFactor: number;
   wheelspinSlip: boolean;
+  puddleDepth: number; // 0..1 visible standing-water depth under wheels
+  puddleSide: number; // -1 (left wetter) .. +1 (right wetter)
+}
+
+function fractJs(x: number): number {
+  return x - Math.floor(x);
+}
+
+function apHashJs(px: number, pz: number): number {
+  let x = fractJs(px * 127.1);
+  let z = fractJs(pz * 311.7);
+  const d = x * (x + 34.5) + z * (z + 34.5);
+  x += d;
+  z += d;
+  return fractJs(x * z);
+}
+
+function apNoiseJs(px: number, pz: number): number {
+  const ix = Math.floor(px);
+  const iz = Math.floor(pz);
+  let fx = px - ix;
+  let fz = pz - iz;
+  fx = fx * fx * (3 - 2 * fx);
+  fz = fz * fz * (3 - 2 * fz);
+  const a = apHashJs(ix, iz);
+  const b = apHashJs(ix + 1, iz);
+  const c = apHashJs(ix, iz + 1);
+  const d = apHashJs(ix + 1, iz + 1);
+  return a + (b - a) * fx + (c - a) * fz + (a - b - c + d) * fx * fz;
+}
+
+function smoothstepJs(e0: number, e1: number, x: number): number {
+  const t = Math.max(0, Math.min(1, (x - e0) / (e1 - e0)));
+  return t * t * (3 - 2 * t);
+}
+
+/**
+ * Shared deterministic puddle depth [0..1] matching the asphalt puddle shader 1:1.
+ * Used identically on client and server physics without importing WebGL shaders.
+ */
+export function samplePuddleDepth(worldX: number, worldZ: number, trackWetness: number): number {
+  if (trackWetness < 0.08) return 0;
+  const wet = Math.max(0, Math.min(1, trackWetness));
+  const macro =
+    apNoiseJs(worldX * 0.055, worldZ * 0.055) * 0.65 +
+    apNoiseJs(worldX * 0.14 + 5.2, worldZ * 0.14 + 1.7) * 0.35;
+  const thresh = 0.88 - 0.56 * wet;
+  return smoothstepJs(thresh, thresh + 0.18, macro) * smoothstepJs(0.08, 0.28, wet);
 }
 
 export interface UpgradeMultipliers {
@@ -338,6 +386,8 @@ export function stepVehiclePhysics(
     frontLockup: false,
     frontLockupFactor: 0,
     wheelspinSlip: false,
+    puddleDepth: 0,
+    puddleSide: 0,
   };
 
   if (car.impactCooldown > 0) {
@@ -393,11 +443,11 @@ export function stepVehiclePhysics(
   const targetY =
     centerY +
     lateralOffset * rightY +
-    (car.onCurb ? 0.025 : car.inGravel ? -0.045 : 0);
-  if (car.position.y < targetY) {
+    (car.onCurb ? 0.012 : car.inGravel ? -0.04 : 0);
+  if (car.position.y < targetY - 0.04) {
     car.position.y = targetY;
   } else {
-    car.position.y = THREE.MathUtils.damp(car.position.y, targetY, 34, dt);
+    car.position.y = THREE.MathUtils.damp(car.position.y, targetY, 22, dt);
   }
 
   // Align car attitude smoothly to interpolated road gradient & corner banking
@@ -417,8 +467,8 @@ export function stepVehiclePhysics(
     -0.42,
     0.42
   );
-  car.roadPitch = THREE.MathUtils.damp(car.roadPitch, targetRoadPitch, 14, dt);
-  car.roadRoll = THREE.MathUtils.damp(car.roadRoll, targetRoadRoll, 14, dt);
+  car.roadPitch = THREE.MathUtils.damp(car.roadPitch, targetRoadPitch, 10.5, dt);
+  car.roadRoll = THREE.MathUtils.damp(car.roadRoll, targetRoadRoll, 10.5, dt);
 
   // Retired / DNF car lockout: engine dead, no propulsion or steering, coast smoothly to a halt
   if (car.retired) {
@@ -596,16 +646,33 @@ export function stepVehiclePhysics(
   const isInterTire = car.tires.compound === 'inter';
   const isFullWetTire = car.tires.compound === 'wet';
 
+  // Sample real visible world-space puddles beneath left and right front wheels
+  let puddleLeft = 0;
+  let puddleRight = 0;
+  if (!car.inPitLane && !car.inGravel && trackWetness >= 0.08) {
+    const frontX = car.position.x + _fwd.x * 1.15;
+    const frontZ = car.position.z + _fwd.z * 1.15;
+    puddleLeft = samplePuddleDepth(frontX - _right.x * 0.92, frontZ - _right.z * 0.92, trackWetness);
+    puddleRight = samplePuddleDepth(frontX + _right.x * 0.92, frontZ + _right.z * 0.92, trackWetness);
+  }
+  const puddleDepth = Math.max(puddleLeft, puddleRight);
+  const puddleDiff = puddleRight - puddleLeft; // + = right wheel deeper, tugs car right (-yaw)
+  events.puddleDepth = puddleDepth;
+  events.puddleSide = puddleDiff;
+
+  const puddleTireSensitivity = isSlickTire ? 1.0 : isInterTire ? 0.45 : 0.24;
+  const localWetness = THREE.MathUtils.clamp(trackWetness + puddleDepth * 0.45 * puddleTireSensitivity, 0, 1);
+
   const tireMetrics = computeTireWeatherGripMetrics(
     car.tires.compound,
     car.tires.wear,
     car.tires.temp,
-    trackWetness,
+    localWetness,
     speedKmh
   );
   const standingWater = isSlickTire
-    ? THREE.MathUtils.clamp((trackWetness - 0.22) / 0.78, 0, 1)
-    : 0;
+    ? THREE.MathUtils.clamp((localWetness - 0.22) / 0.78, 0, 1)
+    : puddleDepth * 0.32 * puddleTireSensitivity;
 
   // Surface grip & suspension curb compliance
   const curbCompliance = setupPhysics?.curbComplianceMult ?? 1.0;
@@ -668,22 +735,22 @@ export function stepVehiclePhysics(
       Math.pow(massRatio, 0.92);
 
     const steerDir =
-      Math.abs(car.steerAngle) > 0.025
+      Math.abs(car.steerAngle) > 0.03
         ? Math.sign(car.steerAngle)
-        : Math.abs(lateralSpeed) > 0.55
+        : Math.abs(lateralSpeed) > 0.65
           ? -Math.sign(lateralSpeed)
-          : Math.sin(car.position.x * 0.35 + car.position.z * 0.35) >= 0
-            ? 1
-            : -1;
+          : 0;
 
-    // Wheelspin on standing water OR hardcore throttle oversteer without Traction Control
-    if (standingWater > 0.12 && inputs.throttle > 0.58 && speedKmh < 205) {
-      const tcMitigation = assists.tractionControl ? 0.42 : 1.0;
-      const diffSlipScale = 0.85 + diffOnLock * 0.35;
+    // Smooth standing-water wheelspin (no chaotic high-frequency straight-line sign flipping!)
+    if (standingWater > 0.14 && inputs.throttle > 0.58 && speedKmh < 205) {
+      const tcMitigation = assists.tractionControl ? 0.38 : 1.0;
+      const diffSlipScale = 0.85 + diffOnLock * 0.3;
       const aquaSlip = THREE.MathUtils.clamp(standingWater * inputs.throttle * tcMitigation, 0, 1);
-      driveAccel *= 1 - standingWater * 0.28 * tcMitigation;
-      car.angularVel += steerDir * aquaSlip * 1.95 * diffSlipScale * dt;
-      if (!assists.tractionControl && aquaSlip > 0.18) {
+      driveAccel *= 1 - standingWater * 0.26 * tcMitigation;
+      if (steerDir !== 0) {
+        car.angularVel += steerDir * aquaSlip * 1.15 * diffSlipScale * dt;
+      }
+      if (!assists.tractionControl && aquaSlip > 0.22) {
         events.wheelspinSlip = true;
         nextRearSlip = Math.max(nextRearSlip, aquaSlip);
       }
@@ -781,10 +848,12 @@ export function stepVehiclePhysics(
     wingDamageDrag *
     setupDragMult *
     (2 - team.baseAero * 0.5);
-  const aquaplaneDrag = isSlickTire ? standingWater * speedMs * speedMs * 0.00115 : 0;
+  const aquaplaneDrag =
+    puddleDepth * puddleTireSensitivity * speedMs * speedMs * 0.00145 +
+    (isSlickTire ? standingWater * speedMs * speedMs * 0.00085 : 0);
   const rollingDrag =
     (car.inGravel ? 9.6 : car.offTrack ? 4.8 : 0.45) +
-    trackWetness * (isFullWetTire ? 0.3 : 1.15) +
+    trackWetness * (isFullWetTire ? 0.28 : 1.05) +
     aquaplaneDrag;
   const engineBraking = inputs.throttle < 0.05 && forwardSpeed > 2 ? 1.8 : 0;
 
@@ -885,9 +954,16 @@ export function stepVehiclePhysics(
     car.angularVel += Math.sign(car.steerAngle) * 0.45 * dt;
   }
 
+  // Real asymmetric puddle hydroplane tug (pulls gently toward whichever wheel hits deeper water)
+  if (puddleDepth > 0.08 && speedKmh > 65) {
+    const puddleSpeedFactor = THREE.MathUtils.clamp((speedKmh - 65) / 170, 0, 1);
+    const tugYaw = -puddleDiff * puddleTireSensitivity * puddleSpeedFactor * 0.85;
+    car.angularVel += tugYaw * dt;
+  }
+
   // Deep gravel pebble tug / slight steering wander
   if (car.inGravel && speedKmh > 14) {
-    const gravelWander = Math.sin(car.position.x * 0.9 + car.position.z * 0.9) * 1.15;
+    const gravelWander = Math.sin(car.position.x * 0.45 + car.position.z * 0.45) * 0.72;
     car.angularVel += gravelWander * speedFactor * dt;
   }
 
@@ -911,8 +987,8 @@ export function stepVehiclePhysics(
   _fwd.set(-nSin, 0, -nCos);
   _right.set(nCos, 0, -nSin);
 
-  // Realistic subtle axle pivot bias (grounded 800kg chassis inertia rather than arcade nose-snapping)
-  const rearPivotBias = 0.28;
+  // Smooth axle pivot bias (grounded 800kg chassis inertia with no micro-snapping)
+  const rearPivotBias = 0.16;
   car.position.x += (_fwd.x - prevFwdX) * rearPivotBias;
   car.position.z += (_fwd.z - prevFwdZ) * rearPivotBias;
 
@@ -980,35 +1056,35 @@ export function stepVehiclePhysics(
   car.gForceLong = THREE.MathUtils.damp(car.gForceLong, netLongAccel / 9.81, 8.5, dt);
   car.gForceLat = THREE.MathUtils.damp(car.gForceLat, (car.angularVel * forwardSpeed) / 9.81, 8.5, dt);
   car.wheelSpinAccum = (forwardSpeed / 0.34) * dt;
-  const speedShakeScale = THREE.MathUtils.clamp(speedKmh / 130, 0, 1);
-  const curbSpatialPhase = (car.position.x + car.position.z) * 2.2;
+  const speedShakeScale = THREE.MathUtils.clamp(speedKmh / 150, 0, 1);
+  const curbSpatialPhase = (car.position.x + car.position.z) * 0.95;
   const curbBounce =
-    car.inGravel && speedKmh > 12
-      ? Math.sin(curbSpatialPhase * 2.1) * 0.024 * speedShakeScale
-      : car.onCurb && speedKmh > 20
-        ? Math.sin(curbSpatialPhase) * 0.013 * speedShakeScale
-        : car.offTrack && speedKmh > 18
-          ? Math.sin(curbSpatialPhase * 1.4) * 0.017 * speedShakeScale
+    car.inGravel && speedKmh > 14
+      ? Math.sin(curbSpatialPhase * 1.5) * 0.011 * speedShakeScale
+      : car.onCurb && speedKmh > 22
+        ? Math.sin(curbSpatialPhase) * 0.0055 * speedShakeScale
+        : car.offTrack && speedKmh > 20
+          ? Math.sin(curbSpatialPhase * 1.1) * 0.007 * speedShakeScale
           : 0;
   const curbRollBounce =
-    car.inGravel && speedKmh > 12
-      ? Math.cos(curbSpatialPhase * 1.7) * 0.022 * speedShakeScale
-      : car.onCurb && speedKmh > 20
-        ? Math.cos(curbSpatialPhase * 0.9) * 0.015 * speedShakeScale
+    car.inGravel && speedKmh > 14
+      ? Math.cos(curbSpatialPhase * 1.3) * 0.01 * speedShakeScale
+      : car.onCurb && speedKmh > 22
+        ? Math.cos(curbSpatialPhase * 0.8) * 0.006 * speedShakeScale
         : 0;
 
   const pitchStiffDiv = setupPhysics?.suspPitchStiffMult ?? 1.0;
   const rollStiffDiv = setupPhysics?.suspRollStiffMult ?? 1.0;
   car.suspensionPitch = THREE.MathUtils.damp(
     car.suspensionPitch,
-    (car.gForceLong * 0.021) / pitchStiffDiv + (car.onCurb ? 0.006 : 0) + curbBounce,
-    10.5,
+    (car.gForceLong * 0.019) / pitchStiffDiv + (car.onCurb ? 0.003 : 0) + curbBounce,
+    7.8,
     dt
   );
   car.suspensionRoll = THREE.MathUtils.damp(
     car.suspensionRoll,
-    (-car.gForceLat * 0.024) / rollStiffDiv + curbRollBounce,
-    10.5,
+    (-car.gForceLat * 0.022) / rollStiffDiv + curbRollBounce,
+    7.8,
     dt
   );
 

@@ -4,9 +4,12 @@ import { TIRE_COMPOUND_SPECS } from '../data/teamsAndCircuits';
 
 export interface TextureBundle {
   asphalt: THREE.CanvasTexture;
+  asphaltNormal: THREE.CanvasTexture;
+  asphaltRoughness: THREE.CanvasTexture;
   gravel: THREE.CanvasTexture;
   curb: THREE.CanvasTexture;
   carbon: THREE.CanvasTexture;
+  carbonNormal: THREE.CanvasTexture;
   startFinish: THREE.CanvasTexture;
   contactShadow: THREE.CanvasTexture;
   pitGantry: THREE.CanvasTexture;
@@ -18,6 +21,8 @@ export interface TextureBundle {
   aeroWheelCover: THREE.CanvasTexture;
   scuffDecal: THREE.CanvasTexture;
   tireSidewalls: Record<TireCompound, THREE.CanvasTexture>;
+  tireTreads: Record<'slick' | 'inter' | 'wet', THREE.CanvasTexture>;
+  tireTreadNormals: Record<'slick' | 'inter' | 'wet', THREE.CanvasTexture>;
   dispose: () => void;
 }
 
@@ -82,6 +87,52 @@ export function createProceduralTextures(maxAnisotropy: number): TextureBundle {
 
   const asphalt = finishTexture(asphC, aniso, 1, 1);
 
+  // 1a. Asphalt Aggregate Micro-Grain Normal & Roughness Maps (linear space)
+  const [anC, anCtx] = makeCanvas(256, 256);
+  const anImg = anCtx.createImageData(256, 256);
+  const hField = new Float32Array(256 * 256);
+  for (let i = 0; i < hField.length; i++) {
+    hField[i] = Math.random() * 0.72 + (i % 7 === 0 ? 0.28 : 0);
+  }
+  const nStrength = 2.0;
+  for (let y = 0; y < 256; y++) {
+    for (let x = 0; x < 256; x++) {
+      const hL = hField[y * 256 + ((x + 255) & 255)];
+      const hR = hField[y * 256 + ((x + 1) & 255)];
+      const hD = hField[((y + 255) & 255) * 256 + x];
+      const hU = hField[((y + 1) & 255) * 256 + x];
+      const dx = (hL - hR) * nStrength;
+      const dy = (hD - hU) * nStrength;
+      const invLen = 1 / Math.sqrt(dx * dx + dy * dy + 1);
+      const p = (y * 256 + x) * 4;
+      anImg.data[p] = Math.round((dx * invLen * 0.5 + 0.5) * 255);
+      anImg.data[p + 1] = Math.round((dy * invLen * 0.5 + 0.5) * 255);
+      anImg.data[p + 2] = Math.round((invLen * 0.5 + 0.5) * 255);
+      anImg.data[p + 3] = 255;
+    }
+  }
+  anCtx.putImageData(anImg, 0, 0);
+  const asphaltNormal = finishTexture(anC, aniso, 1, 1, false);
+
+  const [arC, arCtx] = makeCanvas(256, 256);
+  // Rubbered center racing line is slightly smoother than gritty off-line aggregate
+  const arGrad = arCtx.createLinearGradient(0, 0, 256, 0);
+  arGrad.addColorStop(0, '#dedede');
+  arGrad.addColorStop(0.24, '#c8c8c8');
+  arGrad.addColorStop(0.5, '#a8a8a8');
+  arGrad.addColorStop(0.76, '#c8c8c8');
+  arGrad.addColorStop(1, '#dedede');
+  arCtx.fillStyle = arGrad;
+  arCtx.fillRect(0, 0, 256, 256);
+  for (let i = 0; i < 6500; i++) {
+    const gx = Math.random() * 256;
+    const gy = Math.random() * 256;
+    const gv = 155 + Math.floor(Math.random() * 88);
+    arCtx.fillStyle = `rgba(${gv},${gv},${gv},0.28)`;
+    arCtx.fillRect(gx, gy, 2, 2);
+  }
+  const asphaltRoughness = finishTexture(arC, aniso, 1, 1, false);
+
   // 1b. Raked Golden-Tan F1 Gravel Trap with pebble aggregate & grooming ridges
   const [gravC, gravCtx] = makeCanvas(256, 256);
   gravCtx.fillStyle = '#c4a97d';
@@ -134,6 +185,29 @@ export function createProceduralTextures(maxAnisotropy: number): TextureBundle {
     }
   }
   const carbon = finishTexture(carbC, aniso, 6, 6);
+
+  // 3a. Carbon-Fiber 2x2 Twill Normal Map (linear space)
+  const [cnC, cnCtx] = makeCanvas(128, 128);
+  const cnImg = cnCtx.createImageData(128, 128);
+  for (let y = 0; y < 128; y++) {
+    for (let x = 0; x < 128; x++) {
+      const cellX = x >> 3;
+      const cellY = y >> 3;
+      const localX = (x & 7) / 7;
+      const localY = (y & 7) / 7;
+      const diag = (cellX + cellY) % 4 < 2;
+      const dx = diag ? (localX - 0.5) * 0.65 : (localY - 0.5) * 0.25;
+      const dy = diag ? (localY - 0.5) * 0.25 : (localX - 0.5) * 0.65;
+      const invLen = 1 / Math.sqrt(dx * dx + dy * dy + 1);
+      const p = (y * 128 + x) * 4;
+      cnImg.data[p] = Math.round((dx * invLen * 0.5 + 0.5) * 255);
+      cnImg.data[p + 1] = Math.round((dy * invLen * 0.5 + 0.5) * 255);
+      cnImg.data[p + 2] = Math.round((invLen * 0.5 + 0.5) * 255);
+      cnImg.data[p + 3] = 255;
+    }
+  }
+  cnCtx.putImageData(cnImg, 0, 0);
+  const carbonNormal = finishTexture(cnC, aniso, 6, 6, false);
 
   // 4. Start/Finish Checkered Line & Grid Boxes
   const [sfC, sfCtx] = makeCanvas(512, 128);
@@ -334,11 +408,120 @@ export function createProceduralTextures(maxAnisotropy: number): TextureBundle {
   scuffDecal.wrapS = THREE.ClampToEdgeWrapping;
   scuffDecal.wrapT = THREE.ClampToEdgeWrapping;
 
+  // 12. Procedural Tire Tread Albedo & Normal Maps (subtle rubber grain, mold seams & wet grooves)
+  const makeTreadPair = (mode: 'slick' | 'inter' | 'wet') => {
+    const w = 256;
+    const h = 256;
+    const [tc, tctx] = makeCanvas(w, h);
+    tctx.fillStyle = '#14161b';
+    tctx.fillRect(0, 0, w, h);
+
+    // Subtle matte center contact sheen & fine circumferential grain bands
+    for (let y = 0; y < h; y++) {
+      const band = Math.sin(y * 0.45) * 3 + Math.sin(y * 1.9) * 1.5;
+      const crown = Math.sin((y / h) * Math.PI);
+      const shade = Math.round(19 + crown * 5 + band);
+      tctx.fillStyle = `rgb(${shade},${shade + 1},${shade + 3})`;
+      tctx.fillRect(0, y, w, 1);
+    }
+
+    // Subtle micro-rubber grain speckles & fine horizontal scrub marks
+    for (let i = 0; i < 8200; i++) {
+      const gx = Math.random() * w;
+      const gy = Math.random() * h;
+      const v = 14 + Math.floor(Math.random() * 24);
+      tctx.fillStyle = `rgba(${v},${v + 1},${v + 2},0.48)`;
+      tctx.fillRect(gx, gy, Math.random() < 0.72 ? 2 : 4, 1.2);
+    }
+    // Faint Pirelli factory circumferential mold lines on slicks
+    if (mode === 'slick') {
+      tctx.fillStyle = 'rgba(8, 9, 12, 0.45)';
+      tctx.fillRect(0, Math.round(h * 0.25), w, 2);
+      tctx.fillRect(0, Math.round(h * 0.5), w, 2);
+      tctx.fillRect(0, Math.round(h * 0.75), w, 2);
+    } else if (mode === 'inter') {
+      // Intermediate chevron drainage sipes
+      tctx.strokeStyle = 'rgba(5, 6, 8, 0.88)';
+      tctx.lineWidth = 4.5;
+      for (let x = -32; x < w + 32; x += 18) {
+        tctx.beginPath();
+        tctx.moveTo(x, h * 0.14);
+        tctx.lineTo(x + 14, h * 0.44);
+        tctx.moveTo(x, h * 0.86);
+        tctx.lineTo(x + 14, h * 0.56);
+        tctx.stroke();
+      }
+      tctx.fillStyle = 'rgba(5, 6, 8, 0.85)';
+      tctx.fillRect(0, Math.round(h * 0.47), w, 6);
+    } else {
+      // Full Wet deep circumferential + angled sipes
+      tctx.strokeStyle = 'rgba(4, 5, 7, 0.94)';
+      tctx.lineWidth = 6.5;
+      for (let x = -32; x < w + 32; x += 20) {
+        tctx.beginPath();
+        tctx.moveTo(x, h * 0.1);
+        tctx.lineTo(x + 18, h * 0.42);
+        tctx.moveTo(x, h * 0.9);
+        tctx.lineTo(x + 18, h * 0.58);
+        tctx.stroke();
+      }
+      tctx.fillStyle = 'rgba(4, 5, 7, 0.92)';
+      tctx.fillRect(0, Math.round(h * 0.28), w, 7);
+      tctx.fillRect(0, Math.round(h * 0.48), w, 8);
+      tctx.fillRect(0, Math.round(h * 0.69), w, 7);
+    }
+
+    // Derive tangent-space normal map directly from tread canvas luminance
+    const src = tctx.getImageData(0, 0, w, h).data;
+    const [nc, nctx] = makeCanvas(w, h);
+    const nImg = nctx.createImageData(w, h);
+    const bumpGain = mode === 'slick' ? 0.11 : 0.2;
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const l = src[(y * w + ((x + w - 1) % w)) * 4];
+        const r = src[(y * w + ((x + 1) % w)) * 4];
+        const d = src[(((y + h - 1) % h) * w + x) * 4];
+        const u = src[(((y + 1) % h) * w + x) * 4];
+        const dx = (l - r) * bumpGain;
+        const dy = (d - u) * bumpGain;
+        const invLen = 1 / Math.sqrt(dx * dx + dy * dy + 1);
+        const p = (y * w + x) * 4;
+        nImg.data[p] = Math.round((dx * invLen * 0.5 + 0.5) * 255);
+        nImg.data[p + 1] = Math.round((dy * invLen * 0.5 + 0.5) * 255);
+        nImg.data[p + 2] = Math.round((invLen * 0.5 + 0.5) * 255);
+        nImg.data[p + 3] = 255;
+      }
+    }
+    nctx.putImageData(nImg, 0, 0);
+
+    return {
+      albedo: finishTexture(tc, aniso, 2, 1, true),
+      normal: finishTexture(nc, aniso, 2, 1, false),
+    };
+  };
+
+  const treadSlick = makeTreadPair('slick');
+  const treadInter = makeTreadPair('inter');
+  const treadWet = makeTreadPair('wet');
+  const tireTreads = {
+    slick: treadSlick.albedo,
+    inter: treadInter.albedo,
+    wet: treadWet.albedo,
+  };
+  const tireTreadNormals = {
+    slick: treadSlick.normal,
+    inter: treadInter.normal,
+    wet: treadWet.normal,
+  };
+
   return {
     asphalt,
+    asphaltNormal,
+    asphaltRoughness,
     gravel,
     curb,
     carbon,
+    carbonNormal,
     startFinish,
     contactShadow,
     pitGantry,
@@ -350,11 +533,16 @@ export function createProceduralTextures(maxAnisotropy: number): TextureBundle {
     aeroWheelCover,
     scuffDecal,
     tireSidewalls,
+    tireTreads,
+    tireTreadNormals,
     dispose: () => {
       asphalt.dispose();
+      asphaltNormal.dispose();
+      asphaltRoughness.dispose();
       gravel.dispose();
       curb.dispose();
       carbon.dispose();
+      carbonNormal.dispose();
       startFinish.dispose();
       contactShadow.dispose();
       pitGantry.dispose();
@@ -366,6 +554,8 @@ export function createProceduralTextures(maxAnisotropy: number): TextureBundle {
       aeroWheelCover.dispose();
       scuffDecal.dispose();
       Object.values(tireSidewalls).forEach((t) => t.dispose());
+      Object.values(tireTreads).forEach((t) => t.dispose());
+      Object.values(tireTreadNormals).forEach((t) => t.dispose());
     },
   };
 }

@@ -4,6 +4,7 @@ import { CircuitDefinition } from '../types/game';
 import { TEAMS } from '../data/teamsAndCircuits';
 import { TextureBundle } from './textures';
 import { buildPitCrewRig, PitCrewRig } from './pitCrew';
+import { attachAsphaltPuddleShader } from './shaders';
 import {
   buildTrackSpline,
   CornerZone,
@@ -44,6 +45,7 @@ export interface BuiltTrack {
   halfWidth: number;
   wallDist: number;
   asphaltMaterial: THREE.MeshStandardMaterial;
+  roadMesh: THREE.Mesh;
   racingLineMesh: THREE.Mesh;
   startLights: THREE.Mesh[];
   pitChevronMats: THREE.MeshStandardMaterial[];
@@ -76,6 +78,22 @@ export interface BuiltTrack {
     racePhase: 'countdown' | 'racing' | 'pitting' | 'finished' | 'dnf',
     hasYellowFlag: boolean
   ) => void;
+  setAsphaltQualityTier: (tier: 0 | 1 | 2) => void;
+  updateAsphaltWeather: (
+    wetness: number,
+    rainIntensity: number,
+    timeSec: number,
+    skyHorizon?: THREE.Color,
+    skyZenith?: THREE.Color,
+    sunDir?: THREE.Vector3
+  ) => void;
+  setPlanarReflection: (
+    tex: THREE.Texture | null,
+    mix: number,
+    widthPx?: number,
+    heightPx?: number
+  ) => void;
+  setPlanarCaptureHidden: (hidden: boolean) => void;
   dispose: () => void;
 }
 
@@ -203,24 +221,99 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
     return geo;
   };
 
-  // 1. Main Asphalt Ribbon (upward normals + DoubleSide safety)
+  // 1. Main Asphalt Ribbon — 3 tier-gated materials so Low stays 100% shader-free & ultra-fast
   const asphaltTex = textures.asphalt.clone();
   asphaltTex.needsUpdate = true;
-  const asphaltMaterial = trackMat(
+  const asphaltNormalTex = textures.asphaltNormal.clone();
+  asphaltNormalTex.needsUpdate = true;
+  const asphaltRoughTex = textures.asphaltRoughness.clone();
+  asphaltRoughTex.needsUpdate = true;
+
+  const asphaltLowMat = trackMat(
     new THREE.MeshStandardMaterial({
       map: asphaltTex,
       color: 0xffffff,
-      roughness: 0.72,
-      metalness: 0.14,
+      roughness: 0.84,
+      metalness: 0.08,
       side: THREE.DoubleSide,
     })
   );
+  const asphaltMedMat = trackMat(
+    new THREE.MeshStandardMaterial({
+      map: asphaltTex,
+      normalMap: asphaltNormalTex,
+      normalScale: new THREE.Vector2(0.55, 0.55),
+      roughnessMap: asphaltRoughTex,
+      color: 0xffffff,
+      roughness: 0.82,
+      metalness: 0.1,
+      side: THREE.DoubleSide,
+    })
+  );
+  const asphaltHighMat = trackMat(
+    new THREE.MeshStandardMaterial({
+      map: asphaltTex,
+      normalMap: asphaltNormalTex,
+      normalScale: new THREE.Vector2(0.75, 0.75),
+      roughnessMap: asphaltRoughTex,
+      color: 0xffffff,
+      roughness: 0.82,
+      metalness: 0.16,
+      envMapIntensity: 1.35,
+      side: THREE.DoubleSide,
+    })
+  );
+  const asphaltPuddleUniforms = attachAsphaltPuddleShader(asphaltHighMat);
+  let activeAsphaltTier: 0 | 1 | 2 = 1;
+  let asphaltMaterial: THREE.MeshStandardMaterial = asphaltMedMat;
+
   const roadMesh = new THREE.Mesh(
     buildRibbon((s) => -s.halfWidth, (s) => s.halfWidth, 0.02, 0.08),
-    asphaltMaterial
+    asphaltMedMat
   );
   roadMesh.receiveShadow = true;
   group.add(roadMesh);
+
+  const setAsphaltQualityTier = (tier: 0 | 1 | 2) => {
+    activeAsphaltTier = tier;
+    const nextMat = tier === 0 ? asphaltLowMat : tier === 1 ? asphaltMedMat : asphaltHighMat;
+    if (roadMesh.material !== nextMat) {
+      roadMesh.material = nextMat;
+    }
+    asphaltMaterial = nextMat;
+    roadMesh.receiveShadow = tier > 0;
+  };
+  const updateAsphaltWeather = (
+    wetness: number,
+    rainIntensity: number,
+    timeSec: number,
+    skyHorizon?: THREE.Color,
+    skyZenith?: THREE.Color,
+    sunDir?: THREE.Vector3
+  ) => {
+    if (activeAsphaltTier === 2) {
+      asphaltPuddleUniforms.uWetness.value = wetness;
+      asphaltPuddleUniforms.uRainIntensity.value = rainIntensity;
+      asphaltPuddleUniforms.uTime.value = timeSec;
+      if (skyHorizon) asphaltPuddleUniforms.uSkyHorizon.value.copy(skyHorizon);
+      if (skyZenith) asphaltPuddleUniforms.uSkyZenith.value.copy(skyZenith);
+      if (sunDir) asphaltPuddleUniforms.uSunDir.value.copy(sunDir).normalize();
+    }
+  };
+
+  const setPlanarReflection = (
+    tex: THREE.Texture | null,
+    mix: number,
+    widthPx = 1280,
+    heightPx = 720
+  ) => {
+    asphaltPuddleUniforms.tPlanarRefl.value = tex;
+    asphaltPuddleUniforms.uPlanarMix.value = mix;
+    asphaltPuddleUniforms.uPlanarResolution.value.set(
+      Math.max(1, widthPx),
+      Math.max(1, heightPx)
+    );
+  };
 
   // 2. Track Underside / Bridge Deck
   const deckMat = trackMat(
@@ -234,6 +327,11 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
   const deckGeo = buildRibbon((s) => -s.halfWidth - 0.6, (s) => s.halfWidth + 0.6, -0.46, 0.05);
   const deckMesh = new THREE.Mesh(deckGeo, deckMat);
   group.add(deckMesh);
+
+  const setPlanarCaptureHidden = (hidden: boolean) => {
+    roadMesh.visible = !hidden;
+    deckMesh.visible = !hidden;
+  };
 
   // 3. Runoff / Gravel Shoulders (kept tight on street circuits & bottlenecks)
   const shoulderWidth = circuit.barrierStyle === 'street_wall' ? 1.85 : 4.2;
@@ -952,22 +1050,38 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
     const boomGroup = new THREE.Group();
     boomGroup.position.copy(boxPos);
     boomGroup.rotation.y = yaw;
-    const boomPost = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(0.14, 0.16, 4.6, 8)), archSteelMat);
+    const boomPost = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(0.14, 0.17, 4.6, 8)), archSteelMat);
     boomPost.position.set(garageSide * 3.7, 2.3, 0);
     boomGroup.add(boomPost);
-    const boomArm = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(3.9, 0.18, 0.18)), archSteelMat);
+    // Bolted steel anchor collar + diagonal gusset strut + overhead hose conduit
+    const baseCollar = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(0.28, 0.34, 0.38, 8)), archSteelMat);
+    baseCollar.position.set(garageSide * 3.7, 0.19, 0);
+    boomGroup.add(baseCollar);
+    const boomGusset = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(2.15, 0.11, 0.11)), archSteelMat);
+    boomGusset.position.set(garageSide * 2.85, 3.85, 0);
+    boomGusset.rotation.z = garageSide * 0.56;
+    boomGroup.add(boomGusset);
+    const boomArm = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(3.9, 0.18, 0.22)), archSteelMat);
     boomArm.position.set(garageSide * 1.9, 4.5, 0);
     boomGroup.add(boomArm);
+    const hoseDrop = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(0.045, 0.045, 1.1, 6)), archSteelMat);
+    hoseDrop.position.set(garageSide * 0.95, 3.92, 0.16);
+    boomGroup.add(hoseDrop);
     const boomBoard = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(2.6, 0.9, 0.14)), signMat);
     boomBoard.position.set(garageSide * 0.6, 4.05, 0);
     boomGroup.add(boomBoard);
 
     const gantryHousing = new THREE.Mesh(
-      trackGeo(new THREE.BoxGeometry(1.9, 0.56, 0.34)),
-      trackMat(new THREE.MeshStandardMaterial({ color: 0x090d14, roughness: 0.35, metalness: 0.7 }))
+      trackGeo(new THREE.BoxGeometry(1.94, 0.58, 0.36)),
+      trackMat(new THREE.MeshStandardMaterial({ color: 0x0b1018, roughness: 0.32, metalness: 0.72 }))
     );
     gantryHousing.position.set(0, 3.35, -1.65);
     boomGroup.add(gantryHousing);
+    // Angled anti-glare hood visor over the 3 release lights
+    const gantryVisor = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(1.98, 0.06, 0.42)), archSteelMat);
+    gantryVisor.position.set(0, 3.66, -1.46);
+    gantryVisor.rotation.x = 0.22;
+    boomGroup.add(gantryVisor);
 
     const makeLampMat = (hex: number) =>
       trackMat(
@@ -1536,16 +1650,51 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
       emissiveIntensity: 0.45,
     })
   );
+  // Twin-stanchion open steel truss pillars + diagonal cross-bracing
+  const trussBarGeo = trackGeo(new THREE.BoxGeometry(0.12, 0.12, 1.35));
   [-halfWidth - 1.5, halfWidth + 1.5].forEach((px) => {
-    const pillar = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.7, 7.2, 0.7)), gantrySteelMat);
-    pillar.position.set(px, 3.6, 0);
+    const pillar = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.46, 7.5, 0.46)), gantrySteelMat);
+    pillar.position.set(px, 3.75, -0.45);
     pillar.castShadow = true;
     gantryGroup.add(pillar);
 
-    const goldStripe = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.76, 0.16, 0.76)), gantryGoldMat);
+    const rearStanchion = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.38, 7.5, 0.38)), gantrySteelMat);
+    rearStanchion.position.set(px, 3.75, 0.45);
+    rearStanchion.castShadow = true;
+    gantryGroup.add(rearStanchion);
+
+    // Concrete plinth base footing
+    const footing = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(1.1, 0.48, 1.6)), archSteelMat);
+    footing.position.set(px, 0.24, 0);
+    gantryGroup.add(footing);
+
+    // Diagonal truss lacing between front/rear stanchions
+    for (let t = 0; t < 4; t++) {
+      const brace = new THREE.Mesh(trussBarGeo, gantrySteelMat);
+      brace.position.set(px, 1.4 + t * 1.45, 0);
+      brace.rotation.x = t % 2 === 0 ? 0.72 : -0.72;
+      gantryGroup.add(brace);
+    }
+
+    const goldStripe = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.54, 0.18, 1.35)), gantryGoldMat);
     goldStripe.position.set(px, 5.65, 0);
     gantryGroup.add(goldStripe);
   });
+
+  // Overhead steel box-truss catwalk beam + safety handrail
+  const catwalkDeck = new THREE.Mesh(
+    trackGeo(new THREE.BoxGeometry(circuit.trackWidth + 4.1, 0.18, 1.28)),
+    gantrySteelMat
+  );
+  catwalkDeck.position.set(0, 7.36, 0);
+  const catwalkRail = new THREE.Mesh(
+    trackGeo(new THREE.BoxGeometry(circuit.trackWidth + 4.1, 0.08, 0.08)),
+    archSteelMat
+  );
+  catwalkRail.position.set(0, 8.15, 0.6);
+  const catwalkRailRear = catwalkRail.clone();
+  catwalkRailRear.position.z = -0.6;
+  gantryGroup.add(catwalkDeck, catwalkRail, catwalkRailRear);
 
   const bannerBoard = new THREE.Mesh(
     trackGeo(new THREE.BoxGeometry(circuit.trackWidth + 3.8, 1.5, 0.45)),
@@ -1568,13 +1717,20 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
 
   const startLights: THREE.Mesh[] = [];
   const lightGeo = trackGeo(new THREE.SphereGeometry(0.26, 12, 12));
+  const hoodGeo = trackGeo(new THREE.BoxGeometry(0.84, 0.08, 0.34));
   for (let i = 0; i < 5; i++) {
+    const lx = (i - 2) * 1.25;
     const housing = new THREE.Mesh(
-      trackGeo(new THREE.BoxGeometry(0.8, 0.9, 0.5)),
+      trackGeo(new THREE.BoxGeometry(0.8, 0.9, 0.52)),
       gantrySteelMat
     );
-    housing.position.set((i - 2) * 1.25, 5.1, 0);
+    housing.position.set(lx, 5.1, 0);
     gantryGroup.add(housing);
+
+    const hood = new THREE.Mesh(hoodGeo, archSteelMat);
+    hood.position.set(lx, 5.56, 0.24);
+    hood.rotation.x = 0.2;
+    gantryGroup.add(hood);
 
     const bulbMat = trackMat(
       new THREE.MeshStandardMaterial({
@@ -1585,7 +1741,7 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
       })
     );
     const bulb = new THREE.Mesh(lightGeo, bulbMat);
-    bulb.position.set((i - 2) * 1.25, 5.1, 0.28);
+    bulb.position.set(lx, 5.1, 0.28);
     gantryGroup.add(bulb);
     startLights.push(bulb);
   }
@@ -2122,14 +2278,59 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
       }
     }
 
-    // Overhanging Canopy Roof centered above the stepped tiers
+    // Hard-surface cantilevered grandstand canopy roof with structural steel ribs, fascia lip & rear stanchions
+    const roofW = gs.tiers * 2.2 + 2.2;
+    const roofY = 1.8 + gs.tiers * 1.05 + 1.4;
+    const roofX = chosenSide * ((gs.tiers - 1) * 1.075);
     const roof = new THREE.Mesh(
-      trackGeo(new THREE.BoxGeometry(gs.tiers * 2.2 + 1.8, 0.35, gs.length + 1.5)),
+      trackGeo(new THREE.BoxGeometry(roofW, 0.32, gs.length + 1.8)),
       roofMat
     );
-    roof.position.set(chosenSide * ((gs.tiers - 1) * 1.075), 1.8 + gs.tiers * 1.05 + 1.4, 0);
+    roof.position.set(roofX, roofY, 0);
     roof.rotation.z = chosenSide * 0.12;
     standGroup.add(roof);
+
+    // Metallic front broadcast fascia lip
+    const fascia = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(0.28, 0.55, gs.length + 2.0)),
+      archSteelMat
+    );
+    fascia.position.set(roofX - chosenSide * (roofW * 0.5 - 0.1), roofY - 0.42, 0);
+    standGroup.add(fascia);
+
+    // Cantilevered structural steel ribs & rear support columns spaced every ~12m
+    const ribCount = Math.max(3, Math.floor(gs.length / 12) + 1);
+    const ribGeo = trackGeo(new THREE.BoxGeometry(roofW + 0.6, 0.48, 0.42));
+    const colH = roofY + 0.6;
+    const rearColGeo = trackGeo(new THREE.BoxGeometry(0.55, colH, 0.55));
+    const rearX = chosenSide * ((gs.tiers - 1) * 2.15 + 0.6);
+    for (let r = 0; r < ribCount; r++) {
+      const rz = -gs.length * 0.46 + (r / Math.max(1, ribCount - 1)) * (gs.length * 0.92);
+      const rib = new THREE.Mesh(ribGeo, archSteelMat);
+      rib.position.set(roofX, roofY + 0.24, rz);
+      rib.rotation.z = chosenSide * 0.12;
+      standGroup.add(rib);
+
+      const rCol = new THREE.Mesh(rearColGeo, archSteelMat);
+      rCol.position.set(rearX, colH * 0.5 - 0.2, rz);
+      standGroup.add(rCol);
+    }
+
+    // Translucent front safety glass balustrade along lower grandstand terrace
+    const balustrade = new THREE.Mesh(
+      trackGeo(new THREE.BoxGeometry(0.14, 1.05, gs.length + 0.4)),
+      trackMat(
+        new THREE.MeshStandardMaterial({
+          color: 0x93c5fd,
+          transparent: true,
+          opacity: 0.34,
+          roughness: 0.12,
+          metalness: 0.25,
+        })
+      )
+    );
+    balustrade.position.set(-chosenSide * 0.6, 1.32, 0);
+    standGroup.add(balustrade);
 
     group.add(standGroup);
   });
@@ -3707,7 +3908,12 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
     totalLength,
     halfWidth,
     wallDist,
-    asphaltMaterial,
+    get asphaltMaterial() {
+      return asphaltMaterial;
+    },
+    roadMesh,
+    setPlanarReflection,
+    setPlanarCaptureHidden,
     racingLineMesh,
     startLights,
     pitChevronMats,
@@ -3725,8 +3931,12 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
     getPitLanePoint,
     updateSpectators,
     updateScenery,
+    setAsphaltQualityTier,
+    updateAsphaltWeather,
     dispose: () => {
       asphaltTex.dispose();
+      asphaltNormalTex.dispose();
+      asphaltRoughTex.dispose();
       signTextures.forEach((t) => t.dispose());
       extraTextures.forEach((t) => t.dispose());
       Object.values(pitBoxes).forEach((b) => b.crew.dispose());
