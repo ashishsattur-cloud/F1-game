@@ -3620,26 +3620,25 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
   ) => {
     gridCrewsGroup.visible = racePhase === 'countdown';
 
-    // Update FIA corner marshal LED flag panels
+    // Update FIA corner marshal LED flag panels (calm, non-strobing cues)
     for (let i = 0; i < marshalPanelMats.length; i++) {
       const m = marshalPanelMats[i];
       if (hasYellowFlag) {
         m.color.setHex(0xfacc15);
         m.emissive.setHex(0xfacc15);
-        m.emissiveIntensity = Math.sin(timeSec * 12 + i * 0.5) > 0 ? 3.2 : 0.3;
+        m.emissiveIntensity = 1.05 + 0.55 * (0.5 + 0.5 * Math.sin(timeSec * 3.0 + i * 0.25));
       } else if (racePhase === 'countdown') {
         m.color.setHex(0xf59e0b);
         m.emissive.setHex(0xf59e0b);
-        m.emissiveIntensity = 1.25;
+        m.emissiveIntensity = 1.15;
       } else if (racePhase === 'finished') {
-        const alt = Math.sin(timeSec * 8 + i) > 0;
-        m.color.setHex(alt ? 0x10b981 : 0xf8fafc);
-        m.emissive.setHex(alt ? 0x10b981 : 0xf8fafc);
-        m.emissiveIntensity = 2.1;
+        m.color.setHex(0x10b981);
+        m.emissive.setHex(0x10b981);
+        m.emissiveIntensity = 1.15 + 0.35 * (0.5 + 0.5 * Math.sin(timeSec * 2.2 + i * 0.3));
       } else {
         m.color.setHex(0x10b981);
         m.emissive.setHex(0x10b981);
-        m.emissiveIntensity = 0.85;
+        m.emissiveIntensity = 0.78;
       }
     }
 
@@ -3652,9 +3651,9 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
     const vz = Math.cos(orbitAng) * heliRadZ;
     heliGroup.position.set(hx, hy, hz);
     heliGroup.rotation.set(0.08, Math.atan2(-vx, -vz), -0.14);
-    mainRotor.rotation.y = timeSec * 36;
-    tailRotor.rotation.x = timeSec * 48;
-    heliStrobeMat.emissiveIntensity = Math.sin(timeSec * 10) > 0.35 ? 3.0 : 0.1;
+    mainRotor.rotation.y = timeSec * 24;
+    tailRotor.rotation.x = timeSec * 30;
+    heliStrobeMat.emissiveIntensity = 0.35 + 0.75 * (0.5 + 0.5 * Math.sin(timeSec * 2.4));
 
     // Rotate Ferris wheels & gentle Monaco harbor swells
     for (let i = 0; i < animatedFerrisWheels.length; i++) {

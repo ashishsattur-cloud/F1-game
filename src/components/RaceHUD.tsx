@@ -2420,7 +2420,7 @@ export default function RaceHUD({
         !showDnfClassification &&
         !showPostRaceAnalytics && (
         <div className="absolute inset-x-0 bottom-5 z-30 flex justify-center px-4">
-          <div className="w-full max-w-4xl bg-[#0B0D11]/92 backdrop-blur-md border border-white/12 rounded-xl px-5 py-3 shadow-2xl flex flex-wrap items-center justify-between gap-4">
+          <div className="w-full max-w-4xl bg-[#0B0D11]/95 border border-white/12 rounded-xl px-5 py-3 shadow-2xl flex flex-wrap items-center justify-between gap-4">
             {/* Status & Reason */}
             <div className="flex items-center gap-3 min-w-0">
               <div className="w-1 h-9 rounded-full bg-[#E10600] shrink-0" aria-hidden="true" />

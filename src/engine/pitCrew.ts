@@ -360,18 +360,18 @@ export function buildPitCrewRig(
         const torqueDone = activeStop && progress01 >= 0.75 && progress01 < 0.88;
 
         if (unbolting || torquing) {
-          const buzz = Math.sin(timeSec * 38 + idx * 1.1) * 0.08;
+          const buzz = Math.sin(timeSec * 16 + idx * 1.1) * 0.045;
           st.gunMesh.position.z = 0.36 + buzz * 0.5;
           st.gunnerLeftArm.rotation.x = -0.95 + buzz;
           st.gunnerRightArm.rotation.x = -0.95 - buzz;
           st.gunLedMat.emissive.setHex(0xf59e0b);
-          st.gunLedMat.emissiveIntensity = Math.sin(timeSec * 28) > 0 ? 2.1 : 0.45;
+          st.gunLedMat.emissiveIntensity = 1.0 + 0.35 * Math.sin(timeSec * 4.5);
         } else if (torqueDone) {
           st.gunMesh.position.z = 0.32;
           st.gunnerLeftArm.rotation.x = -0.5;
           st.gunnerRightArm.rotation.x = -0.5;
           st.gunLedMat.emissive.setHex(0x10b981);
-          st.gunLedMat.emissiveIntensity = 2.2;
+          st.gunLedMat.emissiveIntensity = 1.35;
         } else {
           st.gunMesh.position.z = 0.32;
           st.gunnerLeftArm.rotation.x = -0.35;
