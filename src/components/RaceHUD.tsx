@@ -155,6 +155,7 @@ export default function RaceHUD({
   const [lightsOutBanner, setLightsOutBanner] = useState(false);
   const [coolDownCamMode, setCoolDownCamMode] = useState<CoolDownShotMode>('auto');
   const prevPhaseRef = useRef<string | null>(null);
+  const lastAchEvalMsRef = useRef<number>(0);
   const lightsOutTimerRef = useRef<number | null>(null);
   const { isFullscreen, supported: fullscreenSupported, toggleFullscreen } = useFullscreen(false);
   const [voice, setVoice] = useState<VoiceMeshSnapshot>(() => voiceMesh.getSnapshot());
@@ -299,21 +300,31 @@ export default function RaceHUD({
       assistsRef.current,
       (snap) => {
         setTelemetry(snap);
-        const liveUnlocked = evaluateLiveSessionAchievements(snap, config, localUnlockedRef.current);
-        if (liveUnlocked.length > 0) {
-          const nowMs = Date.now();
-          const newIds: string[] = [];
-          for (const def of liveUnlocked) {
-            localUnlockedRef.current[def.id] = nowMs;
-            if (!toastedIdsRef.current.has(def.id)) {
-              toastedIdsRef.current.add(def.id);
-              newIds.push(def.id);
+        const evalKeyMs = performance.now();
+        const phaseChanged = prevPhaseRef.current !== snap.racePhase;
+        const shouldEvalAchievements =
+          phaseChanged ||
+          snap.racePhase === 'finished' ||
+          snap.racePhase === 'dnf' ||
+          evalKeyMs - lastAchEvalMsRef.current >= 1000;
+        if (shouldEvalAchievements) {
+          lastAchEvalMsRef.current = evalKeyMs;
+          const liveUnlocked = evaluateLiveSessionAchievements(snap, config, localUnlockedRef.current);
+          if (liveUnlocked.length > 0) {
+            const nowMs = Date.now();
+            const newIds: string[] = [];
+            for (const def of liveUnlocked) {
+              localUnlockedRef.current[def.id] = nowMs;
+              if (!toastedIdsRef.current.has(def.id)) {
+                toastedIdsRef.current.add(def.id);
+                newIds.push(def.id);
+              }
             }
-          }
-          if (newIds.length > 0) {
-            setAchievementQueue((q) => [...q, ...liveUnlocked]);
-            engine.playAchievementChime();
-            onUnlockAchievementsRef.current?.(newIds);
+            if (newIds.length > 0) {
+              setAchievementQueue((q) => [...q, ...liveUnlocked]);
+              engine.playAchievementChime();
+              onUnlockAchievementsRef.current?.(newIds);
+            }
           }
         }
         if (prevPhaseRef.current === 'countdown' && snap.racePhase === 'racing') {

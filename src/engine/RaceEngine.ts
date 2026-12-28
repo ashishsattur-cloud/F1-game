@@ -288,6 +288,15 @@ export class RaceEngine {
   private planarFrameParity = 0;
   private nightPoolLights: THREE.PointLight[] = [];
   private detachedPiecePool: DetachedAeroPiece[] = [];
+  private sortedRacersBuf: RacerAgent[] = [];
+  private mpOrderMap = new Map<string, number>();
+  private heavyTelemetryAccumSec = 10;
+  private cachedStandings: TelemetrySnapshot['standings'] | null = null;
+  private cachedMinimapCars: TelemetrySnapshot['minimapCars'] | null = null;
+  private cachedWeatherForecast: TelemetrySnapshot['weatherForecast'] | null = null;
+  private cachedIncidentLog: RaceIncidentEntry[] | null = null;
+  private lastCachedIncidentLen = -1;
+  private lastCachedWeatherPhase: WeatherPhase | null = null;
   private podiumRig: PodiumCeremonyRig;
 
   private racers: RacerAgent[] = [];
@@ -624,14 +633,14 @@ export class RaceEngine {
     if (!this.isSoftwareGl) {
       this.sunLight.shadow.mapSize.set(1024, 1024);
       this.sunLight.shadow.camera.near = 20;
-      this.sunLight.shadow.camera.far = 360;
-      const d = 72;
+      this.sunLight.shadow.camera.far = 310;
+      const d = 52;
       this.sunLight.shadow.camera.left = -d;
       this.sunLight.shadow.camera.right = d;
       this.sunLight.shadow.camera.top = d;
       this.sunLight.shadow.camera.bottom = -d;
       this.sunLight.shadow.bias = -0.0005;
-      this.sunLight.shadow.normalBias = 0.025;
+      this.sunLight.shadow.normalBias = 0.03;
     }
     this.scene.add(this.sunLight);
     this.scene.add(this.sunLight.target);
@@ -802,14 +811,14 @@ export class RaceEngine {
       this.scene.environment = this.studioEnvTex;
     } else if (tier === 1) {
       targetDpr = Math.min(dpr, 1.08);
-      shadowSize = 768;
+      shadowSize = 512;
       this.activeRainCount = 520;
       this.skyDome.mesh.visible = true;
       this.scene.environment = this.studioEnvTex;
     } else {
-      // Full fidelity High tier: 2048px snapped shadows, sky/cloud dome, puddle shader & weather-matched env reflections
+      // Crisp 1024px shadows over tight 104m frustum (~0.10m/texel, 4x fewer shadow pixels shaded!)
       targetDpr = Math.min(dpr, 1.35);
-      shadowSize = 2048;
+      shadowSize = 1024;
       this.activeRainCount = RAIN_MAX_STREAKS;
       this.skyDome.mesh.visible = true;
       this.refreshHighEnvReflection(Math.max(0, this.lastAppliedWeatherMix), this.rainIntensity);
@@ -2120,14 +2129,21 @@ export class RaceEngine {
   }
 
   private getSortedRacers(): RacerAgent[] {
-    if (this.isMultiplayer && this.mpStandings && this.mpStandings.length > 0) {
-      const orderMap = new Map<string, number>();
-      this.mpStandings.forEach((s) => orderMap.set(s.id, s.position));
-      return [...this.racers].sort(
-        (a, b) => (orderMap.get(a.id) ?? 99) - (orderMap.get(b.id) ?? 99)
-      );
+    this.sortedRacersBuf.length = this.racers.length;
+    for (let i = 0; i < this.racers.length; i++) {
+      this.sortedRacersBuf[i] = this.racers[i];
     }
-    return [...this.racers].sort((a, b) => {
+    if (this.isMultiplayer && this.mpStandings && this.mpStandings.length > 0) {
+      this.mpOrderMap.clear();
+      for (let i = 0; i < this.mpStandings.length; i++) {
+        this.mpOrderMap.set(this.mpStandings[i].id, this.mpStandings[i].position);
+      }
+      this.sortedRacersBuf.sort(
+        (a, b) => (this.mpOrderMap.get(a.id) ?? 99) - (this.mpOrderMap.get(b.id) ?? 99)
+      );
+      return this.sortedRacersBuf;
+    }
+    this.sortedRacersBuf.sort((a, b) => {
       if (a.finished && b.finished) {
         const oa = a.finishOrder ?? Number.MAX_SAFE_INTEGER;
         const ob = b.finishOrder ?? Number.MAX_SAFE_INTEGER;
@@ -2139,6 +2155,7 @@ export class RaceEngine {
       if (a.car.retired !== b.car.retired) return a.car.retired ? 1 : -1;
       return b.totalProgress - a.totalProgress;
     });
+    return this.sortedRacersBuf;
   }
 
   private pushStewardBanner(
@@ -2531,6 +2548,7 @@ export class RaceEngine {
 
   public setPaused(paused: boolean) {
     this.paused = paused;
+    this.lastFrameMs = performance.now();
     this.resetPhysicsInterpolation();
     if (paused) {
       this.pendingShiftUp = false;
@@ -2560,9 +2578,36 @@ export class RaceEngine {
     this.forceTouchAutoGear = enabled;
   }
 
+  private syncAssistCaches() {
+    if (!this.touchAssistCache) {
+      this.touchAssistCache = { ...this.assists, autoGearbox: true };
+    } else {
+      Object.assign(this.touchAssistCache, this.assists);
+      this.touchAssistCache.autoGearbox = true;
+    }
+    if (!this.aiAssistCache) {
+      this.aiAssistCache = {
+        ...this.assists,
+        abs: true,
+        tractionControl: true,
+        autoGearbox: true,
+        steeringSensitivity: 1.0,
+        keyboardAssist: false,
+      };
+    } else {
+      Object.assign(this.aiAssistCache, this.assists);
+      this.aiAssistCache.abs = true;
+      this.aiAssistCache.tractionControl = true;
+      this.aiAssistCache.autoGearbox = true;
+      this.aiAssistCache.steeringSensitivity = 1.0;
+      this.aiAssistCache.keyboardAssist = false;
+    }
+  }
+
   public updateAssists(next: AssistSettings) {
     const qualityChanged = next.graphicsQuality !== this.assists.graphicsQuality;
     this.assists = { ...next };
+    this.syncAssistCaches();
     this.track.racingLineMesh.visible = next.racingLine;
     if (qualityChanged) {
       this.perfFrameAccumMs = 0;
@@ -5508,9 +5553,9 @@ export class RaceEngine {
       this.camera.updateProjectionMatrix();
     }
 
-    // Texel-snapped directional shadow frustum stops shadows from shimmering across asphalt and bodywork
-    const shadowMapSize = this.sunLight.shadow.mapSize.x || 768;
-    const texelWorldSize = 144 / shadowMapSize;
+    // Texel-snapped directional shadow frustum (104m matches d=52) stops shadows shimmering across asphalt and bodywork
+    const shadowMapSize = this.sunLight.shadow.mapSize.x || 512;
+    const texelWorldSize = 104 / shadowMapSize;
     const snapX = Math.round(visPos.x / texelWorldSize) * texelWorldSize;
     const snapY = Math.round(visPos.y / texelWorldSize) * texelWorldSize;
     const snapZ = Math.round(visPos.z / texelWorldSize) * texelWorldSize;
@@ -5579,7 +5624,22 @@ export class RaceEngine {
           : Math.min(5, Math.floor(this.countdownTimer))
         : -1;
 
-    const weatherForecast = this.getWeatherForecastWindows();
+    const refreshHeavyArrays =
+      !this.cachedStandings ||
+      !this.cachedMinimapCars ||
+      !this.cachedWeatherForecast ||
+      this.heavyTelemetryAccumSec >= 0.3 ||
+      this.racePhase === 'finished' ||
+      this.racePhase === 'dnf' ||
+      this.lastCachedWeatherPhase !== this.weatherPhase;
+    if (refreshHeavyArrays) {
+      this.heavyTelemetryAccumSec = 0;
+      this.lastCachedWeatherPhase = this.weatherPhase;
+    }
+
+    const weatherForecast = refreshHeavyArrays
+      ? (this.cachedWeatherForecast = this.getWeatherForecastWindows())
+      : this.cachedWeatherForecast!;
     const nextWeatherPhase = this.isMultiplayer
       ? this.mpNextWeatherPhase
       : weatherForecast.length > 0
@@ -5594,60 +5654,62 @@ export class RaceEngine {
       this.config.mode !== 'test_drive' &&
       this.config.laps >= 3;
 
-    const mappedStandings =
-      this.isMultiplayer && this.mpStandings && this.mpStandings.length > 0
-        ? this.mpStandings.map((ms) => {
-            const agent = this.racers.find((r) => r.id === ms.id);
-            return {
-              id: ms.id,
-              name: ms.isHuman ? `${ms.name}` : ms.name,
-              code: ms.code,
-              teamColor: ms.teamColor,
-              position: ms.position,
-              lap: Math.min(ms.lap, this.config.laps),
-              progress: ms.progress,
-              gapSec: ms.gapSec,
-              bestLap: ms.bestLap,
-              isPlayer: ms.id === this.playerAgent.id,
-              pitting: ms.pitting,
-              pitStops: ms.pitStops,
-              retired: ms.retired,
-              dnfReason: ms.dnfReason,
-              compound: agent?.car.tires.compound ?? 'medium',
-              drsActive: agent?.car.drsActive ?? false,
-              sectors: (agent?.sectorStates ?? ['none', 'none', 'none']) as [
-                SectorStatus,
-                SectorStatus,
-                SectorStatus,
-              ],
-            };
-          })
-        : sorted.map((r, i) => ({
-            id: r.id,
-            name: r.name,
-            code: r.code,
-            teamColor: r.team.primaryColor,
-            position: i + 1,
-            lap: Math.min(r.lap, this.config.laps),
-            progress: r.totalProgress,
-            gapSec:
-              i === 0
-                ? 0
-                : r.finished && leader.finished
-                  ? Math.max(0.08, (r.finishTime ?? 0) - (leader.finishTime ?? 0))
-                  : Math.max(0.08, ((leader.totalProgress - r.totalProgress) * totalLen) / 58),
-              bestLap: r.bestLapTime,
-            isPlayer: r.isPlayer,
-            isRival: r.isRival,
-            pitting: r.pitting,
-            pitStops: r.pitStops,
-            retired: r.car.retired,
-            dnfReason: r.car.dnfReason,
-            compound: r.car.tires.compound,
-            drsActive: r.car.drsActive,
-            penaltiesSec: r.isPlayer ? Math.round(this.penaltiesSec) : Math.round(r.stewardPenaltiesSec),
-            sectors: [...r.sectorStates] as [SectorStatus, SectorStatus, SectorStatus],
-          }));
+    const mappedStandings = refreshHeavyArrays
+      ? (this.cachedStandings =
+          this.isMultiplayer && this.mpStandings && this.mpStandings.length > 0
+            ? this.mpStandings.map((ms) => {
+                const agent = this.racers.find((r) => r.id === ms.id);
+                return {
+                  id: ms.id,
+                  name: ms.isHuman ? `${ms.name}` : ms.name,
+                  code: ms.code,
+                  teamColor: ms.teamColor,
+                  position: ms.position,
+                  lap: Math.min(ms.lap, this.config.laps),
+                  progress: ms.progress,
+                  gapSec: ms.gapSec,
+                  bestLap: ms.bestLap,
+                  isPlayer: ms.id === this.playerAgent.id,
+                  pitting: ms.pitting,
+                  pitStops: ms.pitStops,
+                  retired: ms.retired,
+                  dnfReason: ms.dnfReason,
+                  compound: agent?.car.tires.compound ?? 'medium',
+                  drsActive: agent?.car.drsActive ?? false,
+                  sectors: (agent?.sectorStates ?? ['none', 'none', 'none']) as [
+                    SectorStatus,
+                    SectorStatus,
+                    SectorStatus,
+                  ],
+                };
+              })
+            : sorted.map((r, i) => ({
+                id: r.id,
+                name: r.name,
+                code: r.code,
+                teamColor: r.team.primaryColor,
+                position: i + 1,
+                lap: Math.min(r.lap, this.config.laps),
+                progress: r.totalProgress,
+                gapSec:
+                  i === 0
+                    ? 0
+                    : r.finished && leader.finished
+                      ? Math.max(0.08, (r.finishTime ?? 0) - (leader.finishTime ?? 0))
+                      : Math.max(0.08, ((leader.totalProgress - r.totalProgress) * totalLen) / 58),
+                bestLap: r.bestLapTime,
+                isPlayer: r.isPlayer,
+                isRival: r.isRival,
+                pitting: r.pitting,
+                pitStops: r.pitStops,
+                retired: r.car.retired,
+                dnfReason: r.car.dnfReason,
+                compound: r.car.tires.compound,
+                drsActive: r.car.drsActive,
+                penaltiesSec: r.isPlayer ? Math.round(this.penaltiesSec) : Math.round(r.stewardPenaltiesSec),
+                sectors: [...r.sectorStates] as [SectorStatus, SectorStatus, SectorStatus],
+              })))
+      : this.cachedStandings!;
 
     let qualifyingGrid: QualifyingGridEntry[] | undefined;
     let qualiStage: 'Q1' | 'Q2' | 'Q3' | undefined;
@@ -5860,7 +5922,11 @@ export class RaceEngine {
       pitPenaltySec: this.pitPenaltySec,
       stewardPenaltySec: Math.round(this.stewardPenaltySec),
       stewardBanner: this.stewardBanner,
-      incidentLog: [...this.incidentLog],
+      incidentLog:
+        !this.cachedIncidentLog || this.lastCachedIncidentLen !== this.incidentLog.length
+          ? ((this.lastCachedIncidentLen = this.incidentLog.length),
+            (this.cachedIncidentLog = [...this.incidentLog]))
+          : this.cachedIncidentLog,
       qualifyingGrid,
       qualiStage,
       qualiCutlinePos,
@@ -5936,13 +6002,15 @@ export class RaceEngine {
       gamepadConnected: polled.gamepadConnected,
       gamepadName: polled.gamepadName,
       standings: mappedStandings,
-      minimapCars: sorted.map((r) => ({
-        id: r.id,
-        x: r.car.position.x,
-        z: r.car.position.z,
-        color: r.isPlayer ? '#E10600' : r.isHuman ? '#22D3EE' : r.team.primaryColor,
-        isPlayer: r.isPlayer,
-      })),
+      minimapCars: refreshHeavyArrays
+        ? (this.cachedMinimapCars = sorted.map((r) => ({
+            id: r.id,
+            x: r.car.position.x,
+            z: r.car.position.z,
+            color: r.isPlayer ? '#E10600' : r.isHuman ? '#22D3EE' : r.team.primaryColor,
+            isPlayer: r.isPlayer,
+          })))
+        : this.cachedMinimapCars!,
       penaltiesSec: Math.round(this.penaltiesSec),
       offTrackWarning: pCar.offTrack,
       inGravelWarning: pCar.inGravel,
@@ -6072,7 +6140,7 @@ export class RaceEngine {
     const now = performance.now();
     const rawDt = (now - this.lastFrameMs) / 1000;
     this.lastFrameMs = now;
-    const dt = Math.min(0.05, Math.max(0.001, rawDt));
+    const dt = Math.min(0.04, Math.max(0.001, rawDt));
 
     // Adaptive Graphics Quality Governor (Auto mode only)
     const tabHidden = typeof document !== 'undefined' && document.hidden;
@@ -6152,7 +6220,8 @@ export class RaceEngine {
       this.applyReplayPose(this.replayCursorSec, dt);
       this.audio.update(4000, 0, 0, 0, this.assists.audioVolume, true, false);
       this.telemetryThrottle += dt;
-      if (this.telemetryThrottle >= 0.066) {
+      this.heavyTelemetryAccumSec += dt;
+      if (this.telemetryThrottle >= 0.085) {
         this.telemetryThrottle = 0;
         this.emitTelemetry(polled);
       }
@@ -6326,29 +6395,9 @@ export class RaceEngine {
           }
         }
 
-        // Refresh cached assist objects in-place (zero per-substep allocations)
-        if (!this.touchAssistCache) {
-          this.touchAssistCache = { ...this.assists, autoGearbox: true };
-        } else {
-          Object.assign(this.touchAssistCache, this.assists);
-          this.touchAssistCache.autoGearbox = true;
-        }
-        if (!this.aiAssistCache) {
-          this.aiAssistCache = {
-            ...this.assists,
-            abs: true,
-            tractionControl: true,
-            autoGearbox: true,
-            steeringSensitivity: 1.0,
-            keyboardAssist: false,
-          };
-        } else {
-          Object.assign(this.aiAssistCache, this.assists);
-          this.aiAssistCache.abs = true;
-          this.aiAssistCache.tractionControl = true;
-          this.aiAssistCache.autoGearbox = true;
-          this.aiAssistCache.steeringSensitivity = 1.0;
-          this.aiAssistCache.keyboardAssist = false;
+        // Refresh cached assist objects only on init (updated in updateAssists, zero per-frame copying)
+        if (!this.touchAssistCache || !this.aiAssistCache) {
+          this.syncAssistCaches();
         }
 
         // Fixed 120Hz physics accumulator with visual interpolation & anti-spiral cap
@@ -6466,9 +6515,9 @@ export class RaceEngine {
               upgrades,
               agent.isPlayer && !isPostFinishCoolDown
                 ? this.forceTouchAutoGear
-                  ? this.touchAssistCache
+                  ? this.touchAssistCache!
                   : this.assists
-                : this.aiAssistCache,
+                : this.aiAssistCache!,
               this.trackWetness,
               this.config.mode === 'qualifying' || this.config.mode === 'test_drive',
               agent.isPlayer
@@ -7343,7 +7392,8 @@ export class RaceEngine {
     }
 
     this.telemetryThrottle += dt;
-    if (this.telemetryThrottle >= 0.085) {
+    this.heavyTelemetryAccumSec += dt;
+    if (!this.paused && this.telemetryThrottle >= 0.1) {
       this.telemetryThrottle = 0;
       this.emitTelemetry(activeInputs);
     }
@@ -7352,12 +7402,12 @@ export class RaceEngine {
       if (this.resolvedQuality > 0 && !this.isSoftwareGl && this.shadowSnapMoved) {
         const mod =
           this.trafficTrimLevel === 2
-            ? 8
+            ? 10
             : this.trafficTrimLevel === 1
-              ? 5
+              ? 8
               : this.resolvedQuality === 1
-                ? 3
-                : 2;
+                ? 6
+                : 4;
         this.shadowFrameParity = (this.shadowFrameParity + 1) % mod;
         if (this.shadowFrameParity === 0) {
           this.renderer.shadowMap.needsUpdate = true;

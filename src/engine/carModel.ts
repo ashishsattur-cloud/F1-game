@@ -1181,7 +1181,7 @@ export function buildF1CarModel(
     mainPlane.position.set(side * 0.36, -0.01, -0.2);
     mainPlane.rotation.y = side * 0.09;
     mainPlane.castShadow = castShadows;
-    mainPlane.receiveShadow = isHigh;
+    mainPlane.receiveShadow = false;
     g.add(mainPlane);
 
     const upperFlapGeo = buildAirfoilWing(0.72, 0.19 * fwChordScale, 0.016, 0.024, 0.04, 10);
@@ -1189,7 +1189,7 @@ export function buildF1CarModel(
     upperFlap.position.set(side * 0.35, 0.03, -0.03);
     upperFlap.rotation.x = THREE.MathUtils.clamp(0.24 + fwAnglePitch, 0.08, 0.46);
     upperFlap.rotation.y = side * 0.09;
-    upperFlap.castShadow = castShadows;
+    upperFlap.castShadow = false;
     g.add(upperFlap);
 
     const upperCascadeGeo = buildAirfoilWing(0.64, 0.13 * fwChordScale, 0.013, 0.018, 0.03, 10);
@@ -1197,7 +1197,7 @@ export function buildF1CarModel(
     upperCascade.position.set(side * 0.36, 0.064, 0.06);
     upperCascade.rotation.x = THREE.MathUtils.clamp(0.36 + fwAnglePitch * 1.25, 0.12, 0.62);
     upperCascade.rotation.y = side * 0.09;
-    upperCascade.castShadow = castShadows;
+    upperCascade.castShadow = false;
     g.add(upperCascade);
 
     // Detachable sculpted outer F1 wing endplate + diveplane group
@@ -1223,7 +1223,7 @@ export function buildF1CarModel(
     );
     endGeo.rotateY(Math.PI / 2);
     const endMesh = new THREE.Mesh(endGeo, paintPrimary);
-    endMesh.castShadow = castShadows;
+    endMesh.castShadow = false;
     endplateGroup.add(endMesh);
 
     const diveplaneGeo = buildAirfoilWing(0.06, 0.16, 0.009, 0.01, 0, 8);
@@ -1279,7 +1279,7 @@ export function buildF1CarModel(
   );
   mainRearPlane.position.set(0, 0.055, -0.12);
   mainRearPlane.castShadow = castShadows;
-  mainRearPlane.receiveShadow = isHigh;
+  mainRearPlane.receiveShadow = false;
   rearWingGroup.add(mainRearPlane);
 
   const drsActuatorPod = new THREE.Mesh(
@@ -1299,7 +1299,7 @@ export function buildF1CarModel(
     paintAccent
   );
   drsFlap.position.set(0, -0.025, -0.175);
-  drsFlap.castShadow = castShadows;
+  drsFlap.castShadow = false;
   drsPivot.add(drsFlap);
   rearWingGroup.add(drsPivot);
 
@@ -1329,7 +1329,7 @@ export function buildF1CarModel(
     holder.position.set(x - 0.012, -0.02, 0.02);
 
     const rwEnd = new THREE.Mesh(rwEndGeo, paintSecondary);
-    rwEnd.castShadow = castShadows;
+    rwEnd.castShadow = false;
     holder.add(rwEnd);
 
     const endDecal = new THREE.Mesh(trackGeo(new THREE.PlaneGeometry(0.34, 0.14)), sponsorMat);
@@ -1413,18 +1413,18 @@ export function buildF1CarModel(
   if (secondaryGeos.length > 0) {
     const secondaryMesh = new THREE.Mesh(mergeNormalized(secondaryGeos), paintSecondary);
     secondaryMesh.castShadow = castShadows;
-    secondaryMesh.receiveShadow = isHigh;
+    secondaryMesh.receiveShadow = false;
     chassisBodyAnchor.add(secondaryMesh);
   }
   if (accentGeos.length > 0) {
     const accentMesh = new THREE.Mesh(mergeNormalized(accentGeos), paintAccent);
-    accentMesh.receiveShadow = isHigh;
+    accentMesh.receiveShadow = false;
     chassisBodyAnchor.add(accentMesh);
   }
   if (carbonGeos.length > 0) {
     const carbonMesh = new THREE.Mesh(mergeNormalized(carbonGeos), carbonMat);
-    carbonMesh.castShadow = isHigh;
-    carbonMesh.receiveShadow = isHigh;
+    carbonMesh.castShadow = false;
+    carbonMesh.receiveShadow = false;
     chassisBodyAnchor.add(carbonMesh);
   }
   if (matteCarbonGeos.length > 0) {
@@ -1532,7 +1532,7 @@ export function buildF1CarModel(
       rubberMat
     );
     tireMesh.castShadow = castShadows;
-    tireMesh.receiveShadow = isHigh;
+    tireMesh.receiveShadow = false;
     spin.add(tireMesh);
 
     const sideMat = trackMat(
