@@ -229,10 +229,15 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
   const asphaltRoughTex = textures.asphaltRoughness.clone();
   asphaltRoughTex.needsUpdate = true;
 
+  const nightAsphaltEmissive = circuit.isNightRace ? new THREE.Color(0x16253b) : new THREE.Color(0x000000);
+  const nightAsphaltEmissiveInt = circuit.isNightRace ? 0.34 : 0;
+
   const asphaltLowMat = trackMat(
     new THREE.MeshStandardMaterial({
       map: asphaltTex,
       color: 0xffffff,
+      emissive: nightAsphaltEmissive,
+      emissiveIntensity: nightAsphaltEmissiveInt,
       roughness: 0.84,
       metalness: 0.08,
       side: THREE.DoubleSide,
@@ -245,6 +250,8 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
       normalScale: new THREE.Vector2(0.55, 0.55),
       roughnessMap: asphaltRoughTex,
       color: 0xffffff,
+      emissive: nightAsphaltEmissive,
+      emissiveIntensity: nightAsphaltEmissiveInt,
       roughness: 0.82,
       metalness: 0.1,
       side: THREE.DoubleSide,
@@ -257,6 +264,8 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
       normalScale: new THREE.Vector2(0.75, 0.75),
       roughnessMap: asphaltRoughTex,
       color: 0xffffff,
+      emissive: nightAsphaltEmissive,
+      emissiveIntensity: nightAsphaltEmissiveInt,
       roughness: 0.82,
       metalness: 0.16,
       envMapIntensity: 1.35,
@@ -2122,24 +2131,49 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
     new THREE.MeshStandardMaterial({ color: 0xe2e8f0, roughness: 0.45, metalness: 0.4 })
   );
 
-  // Spectator InstancedMesh (up to 1,400 cheering fans across grandstands)
+  // Spectator InstancedMesh (up to 1,400 cheering fans, built once and animated on GPU)
   const specBodyGeo = trackGeo(new THREE.BoxGeometry(0.55, 0.85, 0.42));
   const specHeadGeo = trackGeo(new THREE.SphereGeometry(0.2, 6, 6));
+  const specUniforms = {
+    uSpecTime: { value: 0 },
+    uSpecExcitement: { value: 0 },
+  };
+  const attachSpecBob = (mat: THREE.MeshStandardMaterial) => {
+    mat.customProgramCacheKey = () => 'apex_spectator_bob_v1';
+    mat.onBeforeCompile = (shader) => {
+      shader.uniforms.uSpecTime = specUniforms.uSpecTime;
+      shader.uniforms.uSpecExcitement = specUniforms.uSpecExcitement;
+      shader.vertexShader = shader.vertexShader
+        .replace(
+          '#include <common>',
+          `#include <common>
+          attribute float aSpecPhase;
+          uniform float uSpecTime;
+          uniform float uSpecExcitement;`
+        )
+        .replace(
+          '#include <begin_vertex>',
+          `#include <begin_vertex>
+          float _specSpd = 4.2 + uSpecExcitement * 6.5;
+          float _specAmp = 0.07 + uSpecExcitement * 0.22;
+          transformed.y += max(0.0, sin(uSpecTime * _specSpd + aSpecPhase)) * _specAmp;`
+        );
+    };
+  };
   const specBodyMat = trackMat(new THREE.MeshStandardMaterial({ roughness: 0.8 }));
   const specHeadMat = trackMat(new THREE.MeshStandardMaterial({ color: 0xf1c27d, roughness: 0.75 }));
+  attachSpecBob(specBodyMat);
+  attachSpecBob(specHeadMat);
   const maxSpecs = 1400;
+  const specPhases = new Float32Array(maxSpecs);
+  const specPhaseAttr = new THREE.InstancedBufferAttribute(specPhases, 1);
+  const specHeadPhaseAttr = new THREE.InstancedBufferAttribute(specPhases, 1);
+  specBodyGeo.setAttribute('aSpecPhase', specPhaseAttr);
+  specHeadGeo.setAttribute('aSpecPhase', specHeadPhaseAttr);
   const specBodies = new THREE.InstancedMesh(specBodyGeo, specBodyMat, maxSpecs);
   const specHeads = new THREE.InstancedMesh(specHeadGeo, specHeadMat, maxSpecs);
   let specIdx = 0;
   const specDummy = new THREE.Object3D();
-  const specBaseData: Array<{
-    x: number;
-    y: number;
-    z: number;
-    rotY: number;
-    scaleY: number;
-    phase: number;
-  }> = [];
 
   const specPalette = [
     new THREE.Color(0xe10600),
@@ -2251,14 +2285,7 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
         const scaleY = 0.92 + Math.random() * 0.2;
         const rotY = yaw + (chosenSide > 0 ? -Math.PI / 2 : Math.PI / 2);
         const phase = Math.random() * Math.PI * 2;
-        specBaseData.push({
-          x: localPos.x,
-          y: localPos.y,
-          z: localPos.z,
-          rotY,
-          scaleY,
-          phase,
-        });
+        specPhases[specIdx] = phase;
 
         specDummy.position.copy(localPos);
         specDummy.rotation.set(0, rotY, 0);
@@ -2335,6 +2362,8 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
     group.add(standGroup);
   });
 
+  specPhaseAttr.needsUpdate = true;
+  specHeadPhaseAttr.needsUpdate = true;
   specBodies.count = specIdx;
   specHeads.count = specIdx;
   specBodies.computeBoundingSphere();
@@ -2344,21 +2373,10 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
   if (specBodies.instanceColor) specBodies.instanceColor.needsUpdate = true;
   group.add(specBodies, specHeads);
 
+  // Zero-CPU-loop GPU-driven spectator animation (2 scalar uniform writes only)
   const updateSpectators = (timeSec: number, excitement: number) => {
-    const bounceAmp = 0.07 + excitement * 0.22;
-    const speed = 4.2 + excitement * 6.5;
-    const bodyArr = specBodies.instanceMatrix.array as Float32Array;
-    const headArr = specHeads.instanceMatrix.array as Float32Array;
-    const tBase = timeSec * speed;
-    for (let i = 0; i < specIdx; i++) {
-      const d = specBaseData[i];
-      const jump = Math.max(0, Math.sin(tBase + d.phase)) * bounceAmp;
-      const idx13 = i * 16 + 13;
-      bodyArr[idx13] = d.y + jump;
-      headArr[idx13] = d.y + jump + 0.58;
-    }
-    specBodies.instanceMatrix.needsUpdate = true;
-    specHeads.instanceMatrix.needsUpdate = true;
+    specUniforms.uSpecTime.value = timeSec;
+    specUniforms.uSpecExcitement.value = excitement;
   };
 
   // 12. Instanced Trackside Scenery (City Towers / Pine Trees with strict bounding-radius clearance)
@@ -2437,49 +2455,115 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
     buildings.computeBoundingSphere();
     group.add(buildings);
 
-    // Night race floodlight gantries (Instanced poles & emissive panels — zero PointLight PBR cost!)
+    // Bright night stadium floodlight gantries + soft additive light cones + radial asphalt light pools
     if (circuit.isNightRace) {
       const poleMat = trackMat(
-        new THREE.MeshStandardMaterial({ color: 0x334155, metalness: 0.75, roughness: 0.3 })
+        new THREE.MeshStandardMaterial({ color: 0x475569, metalness: 0.72, roughness: 0.28 })
       );
       const lampPanelMat = trackMat(
         new THREE.MeshStandardMaterial({
           color: 0xffffff,
-          emissive: new THREE.Color(0xe0f2fe),
-          emissiveIntensity: 3.0,
-          roughness: 0.15,
+          emissive: new THREE.Color(0xeef6ff),
+          emissiveIntensity: 4.8,
+          roughness: 0.12,
         })
       );
-      const poleGeo = trackGeo(new THREE.CylinderGeometry(0.16, 0.22, 11.5, 6));
-      const panelGeo = trackGeo(new THREE.BoxGeometry(0.45, 1.35, 3.4));
+      const beamMat = trackMat(
+        new THREE.MeshBasicMaterial({
+          color: 0xdbeafe,
+          transparent: true,
+          opacity: 0.09,
+          blending: THREE.AdditiveBlending,
+          depthWrite: false,
+          side: THREE.DoubleSide,
+        })
+      );
+
+      // Procedural soft radial light pool texture drawn onto asphalt beneath every floodlight
+      const poolCanvas = document.createElement('canvas');
+      poolCanvas.width = 128;
+      poolCanvas.height = 128;
+      const pCtx = poolCanvas.getContext('2d')!;
+      const pGrad = pCtx.createRadialGradient(64, 64, 4, 64, 64, 62);
+      pGrad.addColorStop(0, 'rgba(232, 244, 255, 0.78)');
+      pGrad.addColorStop(0.38, 'rgba(186, 224, 255, 0.40)');
+      pGrad.addColorStop(0.75, 'rgba(147, 197, 253, 0.12)');
+      pGrad.addColorStop(1, 'rgba(147, 197, 253, 0.0)');
+      pCtx.fillStyle = pGrad;
+      pCtx.fillRect(0, 0, 128, 128);
+      const poolTex = new THREE.CanvasTexture(poolCanvas);
+      poolTex.colorSpace = THREE.SRGBColorSpace;
+      extraTextures.push(poolTex);
+
+      const poolMat = trackMat(
+        new THREE.MeshBasicMaterial({
+          map: poolTex,
+          color: 0xe6f2ff,
+          transparent: true,
+          opacity: 0.56,
+          blending: THREE.AdditiveBlending,
+          depthWrite: false,
+          polygonOffset: true,
+          polygonOffsetFactor: -2,
+          polygonOffsetUnits: -2,
+        })
+      );
+
+      const poleGeo = trackGeo(new THREE.CylinderGeometry(0.16, 0.24, 12.2, 6));
+      const panelGeo = trackGeo(new THREE.BoxGeometry(0.55, 1.55, 4.2));
+      const beamGeo = trackGeo(new THREE.ConeGeometry(7.2, 13.4, 10, 1, true));
+      const poolGeo = trackGeo(new THREE.PlaneGeometry(25, 25));
+      poolGeo.rotateX(-Math.PI / 2);
+
       const poleMatrices: THREE.Matrix4[] = [];
       const panelMatrices: THREE.Matrix4[] = [];
+      const beamMatrices: THREE.Matrix4[] = [];
+      const poolMatrices: THREE.Matrix4[] = [];
       const fDummy = new THREE.Object3D();
       const fLocal = new THREE.Vector3();
       const fUp = new THREE.Vector3(0, 1, 0);
 
-      for (let i = 0; i < sampleCount; i += 24) {
+      for (let i = 0; i < sampleCount; i += 16) {
         const sp = samples[i];
-        if (inSignatureCorridor(sp.t)) continue;
         const yaw = Math.atan2(-sp.tangent.x, -sp.tangent.z);
-        const side: -1 | 1 = i % 48 === 0 ? 1 : -1;
+        const side: -1 | 1 = i % 32 === 0 ? 1 : -1;
         const pitExtra = getPitBarrierExtra(sp, side);
-        const fPos = sp.point.clone().addScaledVector(sp.right, side * (sp.wallDist + pitExtra + 2.8));
-        if (isNearTrack(fPos.x, fPos.z, sp.wallDist + 1.2)) continue;
+        const sigExtra = inSignatureCorridor(sp.t) ? 1.8 : 0;
+        const fPos = sp.point
+          .clone()
+          .addScaledVector(sp.right, side * (sp.wallDist + pitExtra + sigExtra + 2.6));
+        if (!inSignatureCorridor(sp.t) && isNearTrack(fPos.x, fPos.z, sp.wallDist + 1.0)) continue;
 
-        fDummy.position.set(fPos.x, fPos.y + 5.75, fPos.z);
+        fDummy.position.set(fPos.x, fPos.y + 6.1, fPos.z);
         fDummy.rotation.set(0, yaw, 0);
+        fDummy.scale.set(1, 1, 1);
         fDummy.updateMatrix();
         poleMatrices.push(fDummy.matrix.clone());
 
-        fLocal.set(-side * 0.6, 11.3, 0).applyAxisAngle(fUp, yaw).add(fPos);
+        fLocal.set(-side * 0.65, 12.0, 0).applyAxisAngle(fUp, yaw).add(fPos);
         fDummy.position.copy(fLocal);
-        fDummy.rotation.set(0, yaw, side * 0.38, 'YXZ');
+        fDummy.rotation.set(0, yaw, side * 0.42, 'YXZ');
         fDummy.updateMatrix();
         panelMatrices.push(fDummy.matrix.clone());
+
+        // Translucent volumetric stadium light cone angled onto track surface
+        fLocal.set(-side * 3.1, 6.2, 0).applyAxisAngle(fUp, yaw).add(fPos);
+        fDummy.position.copy(fLocal);
+        fDummy.rotation.set(0, yaw, -side * 0.36, 'YXZ');
+        fDummy.updateMatrix();
+        beamMatrices.push(fDummy.matrix.clone());
+
+        // Soft additive radial light pool hugging the asphalt centerline
+        fDummy.position.set(sp.point.x, sp.point.y + 0.09, sp.point.z);
+        fDummy.rotation.set(0, yaw, 0);
+        fDummy.scale.set(1.0, 1.0, 1.25);
+        fDummy.updateMatrix();
+        poolMatrices.push(fDummy.matrix.clone());
       }
       addInstancedMatrices(poleGeo, poleMat, poleMatrices);
       addInstancedMatrices(panelGeo, lampPanelMat, panelMatrices);
+      addInstancedMatrices(beamGeo, beamMat, beamMatrices);
+      addInstancedMatrices(poolGeo, poolMat, poolMatrices);
     }
   } else {
     const trunkGeo = trackGeo(new THREE.CylinderGeometry(0.4, 0.7, 4, 6));

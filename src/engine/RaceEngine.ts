@@ -215,6 +215,14 @@ const _skyColorA = new THREE.Color();
 const _skyColorB = new THREE.Color();
 const _nearbyCars: Array<{ fwd: number; lat: number; trackLat: number; agent: RacerAgent }> = [];
 
+/** Constant-time, NaN-safe angle wrap to [-PI, PI] (replaces unbounded while loops). */
+function wrapAngleRad(rad: number): number {
+  if (!Number.isFinite(rad)) return 0;
+  let a = (rad + Math.PI) % (Math.PI * 2);
+  if (a < 0) a += Math.PI * 2;
+  return a - Math.PI;
+}
+
 function isNearbyLaneBlocked(candLat: number, ignoreAgent: RacerAgent): boolean {
   for (let i = 0; i < _nearbyCars.length; i++) {
     const n = _nearbyCars[i];
@@ -274,6 +282,12 @@ export class RaceEngine {
   private postSunPosVec = new THREE.Vector3();
   private postTargetVec = new THREE.Vector3();
   private postDrawBufSize = new THREE.Vector2();
+  private smoothedFrameMs = 16.6;
+  private trafficTrimLevel: 0 | 1 | 2 = 0;
+  private trafficTrimCooldown = 0;
+  private planarFrameParity = 0;
+  private nightPoolLights: THREE.PointLight[] = [];
+  private detachedPiecePool: DetachedAeroPiece[] = [];
   private podiumRig: PodiumCeremonyRig;
 
   private racers: RacerAgent[] = [];
@@ -595,15 +609,16 @@ export class RaceEngine {
       2600
     );
 
-    // Bright, crisp daylight & floodlit night lighting rig
+    // Bright, crisp daylight & floodlit night stadium lighting rig
+    this.renderer.toneMappingExposure = circuitDef.isNightRace ? 1.24 : 1.18;
     this.hemiLight = circuitDef.isNightRace
-      ? new THREE.HemisphereLight(0xb8d8ff, 0x3b4d68, 1.38)
+      ? new THREE.HemisphereLight(0xc8e1ff, 0x4f6482, 1.78)
       : new THREE.HemisphereLight(0xd4ebff, 0x627082, 1.15);
     this.scene.add(this.hemiLight);
 
     this.sunLight = new THREE.DirectionalLight(
-      circuitDef.isNightRace ? 0xf0f6ff : 0xfff6e2,
-      circuitDef.isNightRace ? 2.25 : 2.65
+      circuitDef.isNightRace ? 0xf4f8ff : 0xfff6e2,
+      circuitDef.isNightRace ? 2.75 : 2.65
     );
     this.sunLight.position.set(160, 260, 120);
     if (!this.isSoftwareGl) {
@@ -620,6 +635,16 @@ export class RaceEngine {
     }
     this.scene.add(this.sunLight);
     this.scene.add(this.sunLight.target);
+
+    // Rolling stadium fill PointLight cluster (night races only, zero shadow casting)
+    if (circuitDef.isNightRace) {
+      for (let i = 0; i < 3; i++) {
+        const pl = new THREE.PointLight(0xeef6ff, 38, 95, 1.45);
+        pl.castShadow = false;
+        this.scene.add(pl);
+        this.nightPoolLights.push(pl);
+      }
+    }
 
     // Procedural Atmospheric Sky & Drifting Cloud Dome (hidden automatically on Low graphics)
     const isNight = Boolean(circuitDef.isNightRace);
@@ -825,6 +850,15 @@ export class RaceEngine {
       this.currentSpeedBlur = 0;
     }
 
+    // Scale rolling stadium fill PointLights by quality tier on night races (0 on Low for max FPS)
+    if (this.nightPoolLights.length > 0) {
+      const targetInt = tier === 0 || this.isSoftwareGl ? 0 : tier === 1 ? 26 : 38;
+      for (let i = 0; i < this.nightPoolLights.length; i++) {
+        this.nightPoolLights[i].intensity = targetInt;
+        this.nightPoolLights[i].visible = targetInt > 0 && (tier === 2 || i < 2);
+      }
+    }
+
     if (dprChanged || forceResize) {
       const w = this.container.clientWidth;
       const h = Math.max(1, this.container.clientHeight);
@@ -890,44 +924,108 @@ export class RaceEngine {
       this.skyDome.mesh.position.copy(this.camera.position);
     }
 
-    if (this.resolvedQuality === 2 && !this.isSoftwareGl && this.ensureHighPostAndPlanar()) {
+    // Leapfrog night stadium PointLights cleanly ahead of the player along the track
+    if (this.nightPoolLights.length > 0 && this.resolvedQuality > 0 && !this.isSoftwareGl) {
+      const samples = this.track.samples;
+      const total = samples.length;
+      if (total > 0) {
+        const baseIdx = this.playerAgent?.car.lastSampleIdx ?? 0;
+        const offsets = [8, 28, 50];
+        for (let i = 0; i < this.nightPoolLights.length; i++) {
+          const sp = samples[(baseIdx + offsets[i]) % total];
+          this.nightPoolLights[i].position.set(sp.point.x, sp.point.y + 11.5, sp.point.z);
+        }
+      }
+    }
+
+    // Traffic-aware 60 FPS frame governor (with calm hysteresis so effects never flicker)
+    const rawMs = dt * 1000;
+    if (rawMs > 1 && rawMs < 120) {
+      this.smoothedFrameMs = THREE.MathUtils.lerp(this.smoothedFrameMs, rawMs, 0.08);
+    }
+    this.trafficTrimCooldown = Math.max(0, this.trafficTrimCooldown - dt);
+    let nearbyCars = 0;
+    const camX = this.camera.position.x;
+    const camZ = this.camera.position.z;
+    for (let i = 0; i < this.racers.length; i++) {
+      const r = this.racers[i];
+      if (r.isPlayer) continue;
+      const dx = r.car.position.x - camX;
+      const dz = r.car.position.z - camZ;
+      if (dx * dx + dz * dz < 3025) {
+        nearbyCars++;
+      }
+    }
+    if (this.resolvedQuality === 2 && !this.isSoftwareGl && !this.paused && !isReplay) {
+      const wantedTrim: 0 | 1 | 2 =
+        nearbyCars >= 7 || this.smoothedFrameMs >= 22.0
+          ? 2
+          : nearbyCars >= 4 || this.smoothedFrameMs >= 18.0
+            ? 1
+            : 0;
+      if (wantedTrim > this.trafficTrimLevel) {
+        this.trafficTrimLevel = wantedTrim;
+        this.trafficTrimCooldown = 1.6;
+      } else if (
+        wantedTrim < this.trafficTrimLevel &&
+        this.trafficTrimCooldown <= 0 &&
+        this.smoothedFrameMs < (wantedTrim === 0 ? 16.4 : 18.8)
+      ) {
+        this.trafficTrimLevel = wantedTrim;
+        this.trafficTrimCooldown = 1.2;
+      }
+    } else if (this.resolvedQuality < 2 || this.isSoftwareGl) {
+      this.trafficTrimLevel = 0;
+    }
+
+    if (
+      this.resolvedQuality === 2 &&
+      !this.isSoftwareGl &&
+      this.trafficTrimLevel < 2 &&
+      this.ensureHighPostAndPlanar()
+    ) {
       this.renderer.getDrawingBufferSize(this.postDrawBufSize);
 
       // 1. Half-resolution real-time planar reflection pass on wet asphalt puddles
+      //    (throttled to every 2nd frame under moderate traffic to protect 60 FPS)
       if (this.trackWetness >= 0.08 && this.planarReflTarget && this.planarCam) {
-        const planeY = (this.playerAgent?.car.position.y ?? 0) + 0.03;
-        this.planarCam.position.set(
-          this.camera.position.x,
-          2 * planeY - this.camera.position.y,
-          this.camera.position.z
-        );
-        this.camera.getWorldDirection(this.postFwdVec);
-        this.postFwdVec.y = -this.postFwdVec.y;
-        this.postTargetVec.copy(this.planarCam.position).add(this.postFwdVec);
-        this.planarCam.up.set(0, 1, 0);
-        this.planarCam.fov = this.camera.fov;
-        this.planarCam.aspect = this.camera.aspect;
-        this.planarCam.near = this.camera.near;
-        this.planarCam.far = this.camera.far;
-        this.planarCam.updateProjectionMatrix();
-        this.planarCam.lookAt(this.postTargetVec);
+        this.planarFrameParity = (this.planarFrameParity + 1) & 1;
+        const shouldCapture = this.trafficTrimLevel === 0 || this.planarFrameParity === 0;
+        if (shouldCapture) {
+          const planeY = (this.playerAgent?.car.position.y ?? 0) + 0.03;
+          this.planarCam.position.set(
+            this.camera.position.x,
+            2 * planeY - this.camera.position.y,
+            this.camera.position.z
+          );
+          this.camera.getWorldDirection(this.postFwdVec);
+          this.postFwdVec.y = -this.postFwdVec.y;
+          this.postTargetVec.copy(this.planarCam.position).add(this.postFwdVec);
+          this.planarCam.up.set(0, 1, 0);
+          this.planarCam.fov = this.camera.fov;
+          this.planarCam.aspect = this.camera.aspect;
+          this.planarCam.near = this.camera.near;
+          this.planarCam.far = this.camera.far;
+          this.planarCam.updateProjectionMatrix();
+          this.planarCam.lookAt(this.postTargetVec);
 
-        const prevRainVis = this.rainPoints.visible;
-        this.rainPoints.visible = false;
-        this.track.setPlanarCaptureHidden(true);
-        if (this.skyDome?.mesh.visible) {
-          this.skyDome.mesh.position.copy(this.planarCam.position);
-        }
+          const prevRainVis = this.rainPoints.visible;
+          this.rainPoints.visible = false;
+          this.track.setPlanarCaptureHidden(true);
+          if (this.skyDome?.mesh.visible) {
+            this.skyDome.mesh.position.copy(this.planarCam.position);
+          }
 
-        const prevTarget = this.renderer.getRenderTarget();
-        this.renderer.setRenderTarget(this.planarReflTarget);
-        this.renderer.render(this.scene, this.planarCam);
-        this.renderer.setRenderTarget(prevTarget);
+          const prevTarget = this.renderer.getRenderTarget();
+          this.renderer.setRenderTarget(this.planarReflTarget);
+          this.renderer.render(this.scene, this.planarCam);
+          this.renderer.setRenderTarget(prevTarget);
 
-        this.track.setPlanarCaptureHidden(false);
-        this.rainPoints.visible = prevRainVis;
-        if (this.skyDome?.mesh.visible) {
-          this.skyDome.mesh.position.copy(this.camera.position);
+          this.track.setPlanarCaptureHidden(false);
+          this.rainPoints.visible = prevRainVis;
+          if (this.skyDome?.mesh.visible) {
+            this.skyDome.mesh.position.copy(this.camera.position);
+          }
         }
 
         const planarMix = THREE.MathUtils.clamp((this.trackWetness - 0.06) / 0.55, 0, 0.92);
@@ -954,7 +1052,8 @@ export class RaceEngine {
         let godStrength = 0;
         if (sunDot > 0.08 && this.postSunPosVec.z < 1.0) {
           const base = THREE.MathUtils.clamp((sunDot - 0.08) * 1.45, 0, 1);
-          godStrength = isNight ? base * 0.34 : base * 0.68 * (1 - this.rainIntensity * 0.72);
+          const trimScale = this.trafficTrimLevel === 1 ? 0.65 : 1.0;
+          godStrength = (isNight ? base * 0.36 : base * 0.68 * (1 - this.rainIntensity * 0.72)) * trimScale;
         }
 
         this.postPass.uniforms.uSunScreenPos.value.set(
@@ -962,7 +1061,7 @@ export class RaceEngine {
           this.postSunPosVec.y * 0.5 + 0.5
         );
         this.postPass.uniforms.uGodRayStrength.value = godStrength;
-        this.postPass.uniforms.uGodRayColor.value.setHex(isNight ? 0xcfe3ff : 0xfff1cc);
+        this.postPass.uniforms.uGodRayColor.value.setHex(isNight ? 0xdbeafe : 0xfff1cc);
 
         const speedKmh = this.playerAgent?.car ? this.playerAgent.car.velocity.length() * 3.6 : 0;
         const targetBlur =
@@ -2184,9 +2283,7 @@ export class RaceEngine {
       const y = THREE.MathUtils.lerp(dA[base + 1], dB[base + 1], alpha);
       const z = THREE.MathUtils.lerp(dA[base + 2], dB[base + 2], alpha);
 
-      let hDiff = dB[base + 3] - dA[base + 3];
-      while (hDiff > Math.PI) hDiff -= Math.PI * 2;
-      while (hDiff < -Math.PI) hDiff += Math.PI * 2;
+      const hDiff = wrapAngleRad(dB[base + 3] - dA[base + 3]);
       const heading = dA[base + 3] + hDiff * alpha;
 
       const roadPitch = THREE.MathUtils.lerp(dA[base + 4], dB[base + 4], alpha);
@@ -3210,9 +3307,9 @@ export class RaceEngine {
       (this.scene.background as THREE.Color).copy(_skyColorA);
       this.fog.color.copy(_skyColorA);
       if (circuitDef.isNightRace) {
-        this.fog.density = THREE.MathUtils.lerp(0.0008, 0.0022, Math.max(overcastMix * 0.4, this.rainIntensity));
-        this.sunLight.intensity = THREE.MathUtils.lerp(2.25, 1.55, Math.max(overcastMix * 0.45, this.rainIntensity));
-        this.hemiLight.intensity = THREE.MathUtils.lerp(1.38, 1.15, this.rainIntensity);
+        this.fog.density = THREE.MathUtils.lerp(0.00062, 0.00175, Math.max(overcastMix * 0.4, this.rainIntensity));
+        this.sunLight.intensity = THREE.MathUtils.lerp(2.75, 2.05, Math.max(overcastMix * 0.35, this.rainIntensity));
+        this.hemiLight.intensity = THREE.MathUtils.lerp(1.78, 1.48, this.rainIntensity);
       } else {
         this.fog.density = THREE.MathUtils.lerp(0.00095, 0.0025, Math.max(overcastMix * 0.45, this.rainIntensity));
         this.sunLight.intensity = THREE.MathUtils.lerp(2.65, 1.55, Math.max(overcastMix * 0.55, this.rainIntensity));
@@ -3493,6 +3590,7 @@ export class RaceEngine {
         if (p.life <= 0) {
           this.scene.remove(p.obj);
           this.detachedAeroPieces.splice(i, 1);
+          if (this.detachedPiecePool.length < 24) this.detachedPiecePool.push(p);
           continue;
         }
         p.obj.position.addScaledVector(p.vel, dt);
@@ -3555,24 +3653,35 @@ export class RaceEngine {
       const latSpeed = spec.sidePush * (4.2 + Math.random() * 4.5);
       const upSpeed = spec.upPush * (4.0 + Math.random() * 3.8);
       const fwdRetain = 0.55 + Math.random() * 0.25;
-      const piece: DetachedAeroPiece = {
-        obj: clone,
-        vel: new THREE.Vector3(
-          car.velocity.x * fwdRetain + rightX * latSpeed + (Math.random() - 0.5) * 2.2,
-          upSpeed,
-          car.velocity.z * fwdRetain + rightZ * latSpeed + (Math.random() - 0.5) * 2.2
-        ),
-        rotVel: new THREE.Vector3(
-          (Math.random() - 0.5) * 14,
-          (Math.random() - 0.5) * 14,
-          (Math.random() - 0.5) * 14
-        ),
-        life: 10.5,
-        bounces: 0,
-      };
+      const recycled = this.detachedPiecePool.pop();
+      const vx = car.velocity.x * fwdRetain + rightX * latSpeed + (Math.random() - 0.5) * 2.2;
+      const vz = car.velocity.z * fwdRetain + rightZ * latSpeed + (Math.random() - 0.5) * 2.2;
+      const rvx = (Math.random() - 0.5) * 14;
+      const rvy = (Math.random() - 0.5) * 14;
+      const rvz = (Math.random() - 0.5) * 14;
+      let piece: DetachedAeroPiece;
+      if (recycled) {
+        recycled.obj = clone;
+        recycled.vel.set(vx, upSpeed, vz);
+        recycled.rotVel.set(rvx, rvy, rvz);
+        recycled.life = 10.5;
+        recycled.bounces = 0;
+        piece = recycled;
+      } else {
+        piece = {
+          obj: clone,
+          vel: new THREE.Vector3(vx, upSpeed, vz),
+          rotVel: new THREE.Vector3(rvx, rvy, rvz),
+          life: 10.5,
+          bounces: 0,
+        };
+      }
       if (this.detachedAeroPieces.length >= 24) {
         const oldest = this.detachedAeroPieces.shift();
-        if (oldest) this.scene.remove(oldest.obj);
+        if (oldest) {
+          this.scene.remove(oldest.obj);
+          if (this.detachedPiecePool.length < 24) this.detachedPiecePool.push(oldest);
+        }
       }
       this.detachedAeroPieces.push(piece);
       this.emitSparks(clone.position, car.heading, car.velocity, 5);
@@ -3775,9 +3884,7 @@ export class RaceEngine {
       if (aiTeamBox) {
         car.position.x = THREE.MathUtils.damp(car.position.x, aiTeamBox.pos.x, 8.5, dt);
         car.position.z = THREE.MathUtils.damp(car.position.z, aiTeamBox.pos.z, 8.5, dt);
-        let hDiff = aiTeamBox.heading - car.heading;
-        while (hDiff > Math.PI) hDiff -= Math.PI * 2;
-        while (hDiff < -Math.PI) hDiff += Math.PI * 2;
+        const hDiff = wrapAngleRad(aiTeamBox.heading - car.heading);
         car.heading += hDiff * Math.min(1, dt * 8.5);
       }
       agent.pitBoxTimer -= dt;
@@ -3835,9 +3942,7 @@ export class RaceEngine {
         this.track.getPitLanePoint(lookSample, targetLat, _v2);
         _v1.subVectors(_v2, car.position);
         const targetHeading = Math.atan2(-_v1.x, -_v1.z);
-        let angleDiff = targetHeading - car.heading;
-        while (angleDiff > Math.PI) angleDiff -= Math.PI * 2;
-        while (angleDiff < -Math.PI) angleDiff += Math.PI * 2;
+        const angleDiff = wrapAngleRad(targetHeading - car.heading);
         const steer = THREE.MathUtils.clamp(-angleDiff * 2.5, -1, 1);
         agent.aiSteer = THREE.MathUtils.damp(agent.aiSteer, steer, 12, dt);
 
@@ -3931,9 +4036,7 @@ export class RaceEngine {
       _v2.copy(launchSample.point).addScaledVector(launchSample.right, agent.gridSlotOffset);
       _v1.subVectors(_v2, car.position);
       const launchHeading = Math.atan2(-_v1.x, -_v1.z);
-      let launchDiff = launchHeading - car.heading;
-      while (launchDiff > Math.PI) launchDiff -= Math.PI * 2;
-      while (launchDiff < -Math.PI) launchDiff += Math.PI * 2;
+      const launchDiff = wrapAngleRad(launchHeading - car.heading);
 
       const rawLaunchSteer = THREE.MathUtils.clamp(-launchDiff * 1.4, -0.35, 0.35);
       agent.aiSteer = THREE.MathUtils.damp(agent.aiSteer, rawLaunchSteer, 11, dt);
@@ -4137,9 +4240,7 @@ export class RaceEngine {
     _v1.subVectors(_v2, car.position);
     const targetHeading = Math.atan2(-_v1.x, -_v1.z);
 
-    let angleDiff = targetHeading - car.heading;
-    while (angleDiff > Math.PI) angleDiff -= Math.PI * 2;
-    while (angleDiff < -Math.PI) angleDiff += Math.PI * 2;
+    const angleDiff = wrapAngleRad(targetHeading - car.heading);
 
     const rawSteer = THREE.MathUtils.clamp(-angleDiff * 1.9, -1, 1);
     // Match player keyboard rack damping (11/s) so AI front wheels turn with human physical weight
@@ -4590,9 +4691,7 @@ export class RaceEngine {
       if (pTeamBox) {
         pCar.position.x = THREE.MathUtils.damp(pCar.position.x, pTeamBox.pos.x, 8.5, dt);
         pCar.position.z = THREE.MathUtils.damp(pCar.position.z, pTeamBox.pos.z, 8.5, dt);
-        let hDiff = pTeamBox.heading - pCar.heading;
-        while (hDiff > Math.PI) hDiff -= Math.PI * 2;
-        while (hDiff < -Math.PI) hDiff += Math.PI * 2;
+        const hDiff = wrapAngleRad(pTeamBox.heading - pCar.heading);
         pCar.heading += hDiff * Math.min(1, dt * 8.5);
       }
       this.racePhase = 'pitting';
@@ -4693,9 +4792,7 @@ export class RaceEngine {
     this.track.getPitLanePoint(lookSample, targetLat, _v2);
     _v1.subVectors(_v2, pCar.position);
     const targetHeading = Math.atan2(-_v1.x, -_v1.z);
-    let angleDiff = targetHeading - pCar.heading;
-    while (angleDiff > Math.PI) angleDiff -= Math.PI * 2;
-    while (angleDiff < -Math.PI) angleDiff += Math.PI * 2;
+    const angleDiff = wrapAngleRad(targetHeading - pCar.heading);
     const steer = THREE.MathUtils.clamp(-angleDiff * 2.8, -1, 1);
 
     if (this.pitGuidedStage === 'entry' && distToBox <= 2.4 && !sameTeamBusy) {
@@ -5037,9 +5134,7 @@ export class RaceEngine {
     _v2.copy(lookSample.point).addScaledVector(lookSample.right, targetOffset);
     _v1.subVectors(_v2, car.position);
     const targetHeading = Math.atan2(-_v1.x, -_v1.z);
-    let angleDiff = targetHeading - car.heading;
-    while (angleDiff > Math.PI) angleDiff -= Math.PI * 2;
-    while (angleDiff < -Math.PI) angleDiff += Math.PI * 2;
+    const angleDiff = wrapAngleRad(targetHeading - car.heading);
     const steer = THREE.MathUtils.clamp(-angleDiff * 2.2, -0.95, 0.95);
     agent.aiSteer = THREE.MathUtils.damp(agent.aiSteer, steer, 10, dt);
 
@@ -6668,7 +6763,8 @@ export class RaceEngine {
             const buf = agent.rxBuffer;
             let interpolatedFromBuffer = false;
             if (buf && buf.length >= 2) {
-              while (buf.length >= 2 && buf[1].timeMs <= renderTimeMs) {
+              let drainCap = 0;
+              while (buf.length >= 2 && buf[1].timeMs <= renderTimeMs && drainCap++ < 32) {
                 buf.shift();
               }
               if (buf.length >= 2 && buf[0].timeMs <= renderTimeMs && buf[1].timeMs >= renderTimeMs) {
@@ -6736,9 +6832,7 @@ export class RaceEngine {
                     0,
                     THREE.MathUtils.lerp(s0.vz, s1.vz, t)
                   );
-                  let hd = s1.heading - s0.heading;
-                  while (hd > Math.PI) hd -= Math.PI * 2;
-                  while (hd < -Math.PI) hd += Math.PI * 2;
+                  const hd = wrapAngleRad(s1.heading - s0.heading);
                   agent.predHeading = s0.heading + hd * t;
                   agent.targetSteer = THREE.MathUtils.lerp(s0.steerAngle, s1.steerAngle, t);
 
@@ -6800,9 +6894,7 @@ export class RaceEngine {
                 const velDotTrack = predVel.x * tDirX + predVel.z * tDirZ;
                 if (velDotTrack > predSpd * 0.45) {
                   const trackYaw = Math.atan2(-tDirX, -tDirZ);
-                  let yawErr = trackYaw - (agent.predHeading ?? agent.car.heading);
-                  while (yawErr > Math.PI) yawErr -= Math.PI * 2;
-                  while (yawErr < -Math.PI) yawErr += Math.PI * 2;
+                  const yawErr = wrapAngleRad(trackYaw - (agent.predHeading ?? agent.car.heading));
                   const steerYawRate =
                     -(agent.targetSteer ?? 0) * Math.min(1.6, predSpd * 0.032) + yawErr * 2.2;
                   const dYaw = THREE.MathUtils.clamp(steerYawRate, -2.6, 2.6) * dt;
@@ -6877,9 +6969,7 @@ export class RaceEngine {
               dt
             );
 
-            let hDiff = (agent.predHeading ?? agent.targetHeading ?? agent.car.heading) - agent.car.heading;
-            while (hDiff > Math.PI) hDiff -= Math.PI * 2;
-            while (hDiff < -Math.PI) hDiff += Math.PI * 2;
+            const hDiff = wrapAngleRad((agent.predHeading ?? agent.targetHeading ?? agent.car.heading) - agent.car.heading);
             agent.car.heading += hDiff * (1 - Math.exp(-18 * dt));
             agent.car.steerAngle = THREE.MathUtils.damp(
               agent.car.steerAngle,
@@ -6920,9 +7010,7 @@ export class RaceEngine {
             agent.prevRoadPitch !== undefined &&
             agent.prevRoadRoll !== undefined
           ) {
-            let hd = agent.car.heading - agent.prevHeading;
-            while (hd > Math.PI) hd -= Math.PI * 2;
-            while (hd < -Math.PI) hd += Math.PI * 2;
+            const hd = wrapAngleRad(agent.car.heading - agent.prevHeading);
             agent.rig.root.position.set(
               agent.prevPosX + (agent.car.position.x - agent.prevPosX) * interpAlpha,
               agent.prevPosY + (agent.car.position.y - agent.prevPosY) * interpAlpha,
@@ -7262,7 +7350,14 @@ export class RaceEngine {
 
     if (!this.contextLost && !tabHidden) {
       if (this.resolvedQuality > 0 && !this.isSoftwareGl && this.shadowSnapMoved) {
-        const mod = this.resolvedQuality === 1 ? 3 : 2;
+        const mod =
+          this.trafficTrimLevel === 2
+            ? 8
+            : this.trafficTrimLevel === 1
+              ? 5
+              : this.resolvedQuality === 1
+                ? 3
+                : 2;
         this.shadowFrameParity = (this.shadowFrameParity + 1) % mod;
         if (this.shadowFrameParity === 0) {
           this.renderer.shadowMap.needsUpdate = true;
@@ -7347,6 +7442,11 @@ export class RaceEngine {
     this.studioEnvTex = null;
     this.envPmrem?.dispose();
     this.scene.environment = null;
+    for (let i = 0; i < this.nightPoolLights.length; i++) {
+      this.scene.remove(this.nightPoolLights[i]);
+    }
+    this.nightPoolLights.length = 0;
+    this.detachedPiecePool.length = 0;
     this.composer?.dispose();
     this.composer = null;
     this.postPass = null;

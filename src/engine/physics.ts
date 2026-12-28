@@ -1179,8 +1179,13 @@ export function stepVehiclePhysics(
       const escapeBias = sign * 0.12;
       const desiredHeading = trackHeading + escapeBias;
       let diff = desiredHeading - car.heading;
-      while (diff > Math.PI) diff -= Math.PI * 2;
-      while (diff < -Math.PI) diff += Math.PI * 2;
+      if (Number.isFinite(diff)) {
+        diff = (diff + Math.PI) % (Math.PI * 2);
+        if (diff < 0) diff += Math.PI * 2;
+        diff -= Math.PI;
+      } else {
+        diff = 0;
+      }
       const alignRate = fwdDotN < -0.35 ? 0.38 : 0.22;
       car.heading += diff * alignRate;
       car.angularVel *= 0.25;
