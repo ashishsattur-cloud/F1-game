@@ -4,7 +4,7 @@ import { CircuitDefinition } from '../types/game';
 import { TEAMS } from '../data/teamsAndCircuits';
 import { TextureBundle } from './textures';
 import { buildPitCrewRig, PitCrewRig } from './pitCrew';
-import { attachAsphaltPuddleShader } from './shaders';
+import { attachAsphaltPuddleShader, createVolumetricBeamMaterial } from './shaders';
 import {
   buildTrackSpline,
   CornerZone,
@@ -94,6 +94,7 @@ export interface BuiltTrack {
     heightPx?: number
   ) => void;
   setPlanarCaptureHidden: (hidden: boolean) => void;
+  setVolumetricQualityTier: (tier: 0 | 1 | 2) => void;
   dispose: () => void;
 }
 
@@ -110,6 +111,19 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
   const trackMat = <T extends THREE.Material>(m: T): T => {
     materials.push(m);
     return m;
+  };
+  const circuitMood: 'day' | 'golden' | 'night' =
+    circuit.timeOfDay ?? (circuit.isNightRace ? 'night' : 'day');
+  const volumetricTimeUniforms: Array<{ value: number }> = [];
+  const volumetricMidObjects: THREE.Object3D[] = [];
+  const volumetricHighObjects: THREE.Object3D[] = [];
+  const setVolumetricQualityTier = (tier: 0 | 1 | 2) => {
+    for (let i = 0; i < volumetricMidObjects.length; i++) {
+      volumetricMidObjects[i].visible = tier >= 1;
+    }
+    for (let i = 0; i < volumetricHighObjects.length; i++) {
+      volumetricHighObjects[i].visible = tier === 2;
+    }
   };
 
   const spline = buildTrackSpline(circuit);
@@ -765,14 +779,19 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
     mat: THREE.Material,
     matrices: THREE.Matrix4[],
     castShadow = false,
-    receiveShadow = false
-  ) => {
-    if (matrices.length === 0) return;
+    receiveShadow = false,
+    colors?: THREE.Color[]
+  ): THREE.InstancedMesh | null => {
+    if (matrices.length === 0) return null;
     const mesh = new THREE.InstancedMesh(geo, mat, matrices.length);
     for (let i = 0; i < matrices.length; i++) {
       mesh.setMatrixAt(i, matrices[i]);
+      if (colors && colors[i]) {
+        mesh.setColorAt(i, colors[i]);
+      }
     }
     mesh.instanceMatrix.needsUpdate = true;
+    if (colors && mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
     mesh.computeBoundingSphere();
     mesh.castShadow = castShadow;
     mesh.receiveShadow = receiveShadow;
@@ -780,6 +799,7 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
     mesh.updateMatrix();
     staticInstancedMeshes.push(mesh);
     group.add(mesh);
+    return mesh;
   };
   addStaticInstanced(wallPostGeo, pitWallBodyMat, wallBlockMatrices, true, true);
   addStaticInstanced(fencePostGeo, fenceMat, fencePostMatrices);
@@ -885,6 +905,8 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
   const pitArchLegGeo = trackGeo(new THREE.BoxGeometry(0.45, 4.6, 0.45));
   const pitArchBeamGeo = trackGeo(new THREE.BoxGeometry(8.2, 0.85, 0.5));
   const pitArchLedGeo = trackGeo(new THREE.BoxGeometry(7.6, 0.34, 0.56));
+  const pitArchLegMatrices: THREE.Matrix4[] = [];
+  const pitArchBeamMatrices: THREE.Matrix4[] = [];
   for (let a = 0; a < 4; a++) {
     const sp = pitSeparatedSamples[a * 3];
     if (!sp) break;
@@ -910,33 +932,53 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
       group.add(bollard);
     });
 
-    // Overhead Pit-Entry Illuminated Arches on first two separated gates
+    // Overhead Pit-Entry Illuminated Arches (legs & beams instanced; LED strip + volumetric haze curtain)
     if (a < 2) {
-      const arch = new THREE.Group();
-      arch.position.copy(center);
-      arch.rotation.y = yaw;
+      const archDummy = new THREE.Object3D();
+      const archWorld = new THREE.Vector3();
+      const archUp = new THREE.Vector3(0, 1, 0);
 
       [-3.7, 3.7].forEach((px) => {
         if (Math.abs(sp.pitOffset + px) < sp.halfWidth + 0.55) return;
-        const leg = new THREE.Mesh(pitArchLegGeo, archSteelMat);
-        leg.position.set(px, 2.3, 0);
-        arch.add(leg);
+        archWorld.set(px, 2.3, 0).applyAxisAngle(archUp, yaw).add(center);
+        archDummy.position.copy(archWorld);
+        archDummy.rotation.set(0, yaw, 0);
+        archDummy.scale.set(1, 1, 1);
+        archDummy.updateMatrix();
+        pitArchLegMatrices.push(archDummy.matrix.clone());
       });
 
-      const beam = new THREE.Mesh(pitArchBeamGeo, archSteelMat);
-      beam.position.set(0, 4.6, 0);
-      arch.add(beam);
+      archDummy.position.set(center.x, center.y + 4.6, center.z);
+      archDummy.rotation.set(0, yaw, 0);
+      archDummy.scale.set(1, 1, 1);
+      archDummy.updateMatrix();
+      pitArchBeamMatrices.push(archDummy.matrix.clone());
 
       const ledStrip = new THREE.Mesh(
         pitArchLedGeo,
         a === 0 ? chevMat : speedLimitMat
       );
-      ledStrip.position.set(0, 4.6, 0);
-      arch.add(ledStrip);
+      ledStrip.position.set(center.x, center.y + 4.6, center.z);
+      ledStrip.rotation.y = yaw;
+      group.add(ledStrip);
 
-      group.add(arch);
+      // Soft volumetric haze curtain dropping under each pit-entry arch
+      const archHazeBeam = createVolumetricBeamMaterial(a === 0 ? 0xf59e0b : 0x38bdf8, 0.14, 1.5);
+      trackMat(archHazeBeam.material);
+      volumetricTimeUniforms.push(archHazeBeam.uniforms.uTime);
+      const archHazeMesh = new THREE.Mesh(
+        trackGeo(new THREE.CylinderGeometry(2.6, 4.1, 4.3, 10, 1, true)),
+        archHazeBeam.material
+      );
+      archHazeMesh.position.set(center.x, center.y + 2.35, center.z);
+      archHazeMesh.rotation.y = yaw;
+      archHazeMesh.scale.set(1.25, 1, 0.42);
+      volumetricMidObjects.push(archHazeMesh);
+      group.add(archHazeMesh);
     }
   }
+  addStaticInstanced(pitArchLegGeo, archSteelMat, pitArchLegMatrices);
+  addStaticInstanced(pitArchBeamGeo, archSteelMat, pitArchBeamMatrices);
 
   // Helper to paint crisp Team ShortName pit sign boards
   const signTextures: THREE.CanvasTexture[] = [];
@@ -972,53 +1014,83 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
   );
   const pitBoxes: Record<string, TeamPitBox> = {};
 
+  const pitGarageCanopyMat = trackMat(
+    new THREE.MeshStandardMaterial({ color: 0x0f172a, roughness: 0.4, metalness: 0.65 })
+  );
+  const pitFasciaMat = trackMat(new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.35 }));
+  const pitHousingMat = trackMat(
+    new THREE.MeshStandardMaterial({ color: 0x0b1018, roughness: 0.32, metalness: 0.72 })
+  );
+  const garageBodyGeo = trackGeo(new THREE.BoxGeometry(7.2, 4.6, 10.8));
+  const garageDoorGeo = trackGeo(new THREE.BoxGeometry(0.2, 2.9, 8.0));
+  const garageCanopyGeo = trackGeo(new THREE.BoxGeometry(2.6, 0.24, 10.8));
+  const garageFasciaGeo = trackGeo(new THREE.BoxGeometry(0.35, 0.8, 10.8));
+  const boomPostGeo = trackGeo(new THREE.CylinderGeometry(0.14, 0.17, 4.6, 8));
+  const boomCollarGeo = trackGeo(new THREE.CylinderGeometry(0.28, 0.34, 0.38, 8));
+  const boomGussetGeo = trackGeo(new THREE.BoxGeometry(2.15, 0.11, 0.11));
+  const boomArmGeo = trackGeo(new THREE.BoxGeometry(3.9, 0.18, 0.22));
+  const boomHoseGeo = trackGeo(new THREE.CylinderGeometry(0.045, 0.045, 1.1, 6));
+  const gantryHousingGeo = trackGeo(new THREE.BoxGeometry(1.94, 0.58, 0.36));
+  const gantryVisorGeo = trackGeo(new THREE.BoxGeometry(1.98, 0.06, 0.42));
+
+  const gBodyMats: THREE.Matrix4[] = [];
+  const gDoorMats: THREE.Matrix4[] = [];
+  const gCanopyMats: THREE.Matrix4[] = [];
+  const gFasciaMats: THREE.Matrix4[] = [];
+  const gFasciaCols: THREE.Color[] = [];
+  const bPostMats: THREE.Matrix4[] = [];
+  const bCollarMats: THREE.Matrix4[] = [];
+  const bGussetMats: THREE.Matrix4[] = [];
+  const bArmMats: THREE.Matrix4[] = [];
+  const bHoseMats: THREE.Matrix4[] = [];
+  const bHousingMats: THREE.Matrix4[] = [];
+  const bVisorMats: THREE.Matrix4[] = [];
+  const pitDummy = new THREE.Object3D();
+  const pitLocal = new THREE.Vector3();
+  const pitUp = new THREE.Vector3(0, 1, 0);
+  const pushPitInst = (
+    target: THREE.Matrix4[],
+    origin: THREE.Vector3,
+    yaw: number,
+    lx: number,
+    ly: number,
+    lz: number,
+    rx = 0,
+    rz = 0
+  ) => {
+    pitLocal.set(lx, ly, lz).applyAxisAngle(pitUp, yaw).add(origin);
+    pitDummy.position.copy(pitLocal);
+    pitDummy.rotation.set(rx, yaw, rz, 'YXZ');
+    pitDummy.scale.set(1, 1, 1);
+    pitDummy.updateMatrix();
+    target.push(pitDummy.matrix.clone());
+  };
+
   TEAMS.forEach((team, g) => {
     const gIdx = (pitBoxSampleIndex - 12 + g * 6 + sampleCount) % sampleCount;
     const gs = samples[gIdx];
     const yaw = Math.atan2(-gs.tangent.x, -gs.tangent.z);
 
-    // 1. Constructor Garage Building (positioned behind the offset team stop bay apron)
+    // 1. Constructor Garage Building (batched into InstancedMesh across all teams)
     const gPos = gs.point
       .clone()
       .addScaledVector(gs.right, gs.pitOffset + garageSide * PIT_GARAGE_OFFSET);
-    const gGroup = new THREE.Group();
-    gGroup.position.set(gPos.x, gPos.y, gPos.z);
-    gGroup.rotation.y = yaw;
+    pushPitInst(gBodyMats, gPos, yaw, 0, 2.3, 0);
+    pushPitInst(gDoorMats, gPos, yaw, -garageSide * 3.62, 1.45, 0);
+    pushPitInst(gCanopyMats, gPos, yaw, -garageSide * 4.8, 3.85, 0);
+    pushPitInst(gFasciaMats, gPos, yaw, -garageSide * 3.6, 4.1, 0);
+    gFasciaCols.push(new THREE.Color(team.primaryColor));
 
-    const body = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(7.2, 4.6, 10.8)), garageMat);
-    body.position.y = 2.3;
-    body.castShadow = true;
-    gGroup.add(body);
-
-    const door = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.2, 2.9, 8.0)), garageDoorMat);
-    door.position.set(-garageSide * 3.62, 1.45, 0);
-    gGroup.add(door);
-
-    const canopyRoof = new THREE.Mesh(
-      trackGeo(new THREE.BoxGeometry(2.6, 0.24, 10.8)),
-      trackMat(new THREE.MeshStandardMaterial({ color: 0x0f172a, roughness: 0.4, metalness: 0.65 }))
-    );
-    canopyRoof.position.set(-garageSide * 4.8, 3.85, 0);
-    gGroup.add(canopyRoof);
-
-    const fascia = new THREE.Mesh(
-      trackGeo(new THREE.BoxGeometry(0.35, 0.8, 10.8)),
-      trackMat(new THREE.MeshStandardMaterial({ color: team.primaryColor, roughness: 0.35 }))
-    );
-    fascia.position.set(-garageSide * 3.6, 4.1, 0);
-    gGroup.add(fascia);
-
-    // Garage Team Signboard facing pit lane
+    // Unique per-team garage signboard facing pit lane
     const signTex = makeTeamSignTexture(team.shortName, team.primaryColor, team.accentColor);
     const signMat = trackMat(new THREE.MeshBasicMaterial({ map: signTex, side: THREE.DoubleSide }));
     const garageSign = new THREE.Mesh(trackGeo(new THREE.PlaneGeometry(4.4, 1.45)), signMat);
-    garageSign.position.set(-garageSide * 3.85, 3.1, 0);
-    garageSign.rotation.y = -garageSide * (Math.PI / 2);
-    gGroup.add(garageSign);
+    pitLocal.set(-garageSide * 3.85, 3.1, 0).applyAxisAngle(pitUp, yaw).add(gPos);
+    garageSign.position.copy(pitLocal);
+    garageSign.rotation.y = yaw - garageSide * (Math.PI / 2);
+    group.add(garageSign);
 
-    group.add(gGroup);
-
-    // 2. Team-Colored Painted Pit Box offset cleanly onto the Garage Working Apron (beside the fast lane)
+    // 2. Team-Colored Painted Pit Box offset cleanly onto the Garage Working Apron
     const boxPos = gs.point
       .clone()
       .addScaledVector(gs.right, gs.pitOffset + garageSide * PIT_BAY_OFFSET);
@@ -1055,42 +1127,21 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
     pitFrameMesh.rotation.z = Math.PI / 4 - yaw;
     group.add(pitFrameMesh);
 
-    // Overhead Pit Boom Sign & Live 3-Light Release Gantry above each team's pit box
+    // Overhead Pit Boom Sign & Live 3-Light Release Gantry (structural hardware instanced!)
+    pushPitInst(bPostMats, boxPos, yaw, garageSide * 3.7, 2.3, 0);
+    pushPitInst(bCollarMats, boxPos, yaw, garageSide * 3.7, 0.19, 0);
+    pushPitInst(bGussetMats, boxPos, yaw, garageSide * 2.85, 3.85, 0, 0, garageSide * 0.56);
+    pushPitInst(bArmMats, boxPos, yaw, garageSide * 1.9, 4.5, 0);
+    pushPitInst(bHoseMats, boxPos, yaw, garageSide * 0.95, 3.92, 0.16);
+    pushPitInst(bHousingMats, boxPos, yaw, 0, 3.35, -1.65);
+    pushPitInst(bVisorMats, boxPos, yaw, 0, 3.66, -1.46, 0.22, 0);
+
     const boomGroup = new THREE.Group();
     boomGroup.position.copy(boxPos);
     boomGroup.rotation.y = yaw;
-    const boomPost = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(0.14, 0.17, 4.6, 8)), archSteelMat);
-    boomPost.position.set(garageSide * 3.7, 2.3, 0);
-    boomGroup.add(boomPost);
-    // Bolted steel anchor collar + diagonal gusset strut + overhead hose conduit
-    const baseCollar = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(0.28, 0.34, 0.38, 8)), archSteelMat);
-    baseCollar.position.set(garageSide * 3.7, 0.19, 0);
-    boomGroup.add(baseCollar);
-    const boomGusset = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(2.15, 0.11, 0.11)), archSteelMat);
-    boomGusset.position.set(garageSide * 2.85, 3.85, 0);
-    boomGusset.rotation.z = garageSide * 0.56;
-    boomGroup.add(boomGusset);
-    const boomArm = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(3.9, 0.18, 0.22)), archSteelMat);
-    boomArm.position.set(garageSide * 1.9, 4.5, 0);
-    boomGroup.add(boomArm);
-    const hoseDrop = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(0.045, 0.045, 1.1, 6)), archSteelMat);
-    hoseDrop.position.set(garageSide * 0.95, 3.92, 0.16);
-    boomGroup.add(hoseDrop);
     const boomBoard = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(2.6, 0.9, 0.14)), signMat);
     boomBoard.position.set(garageSide * 0.6, 4.05, 0);
     boomGroup.add(boomBoard);
-
-    const gantryHousing = new THREE.Mesh(
-      trackGeo(new THREE.BoxGeometry(1.94, 0.58, 0.36)),
-      trackMat(new THREE.MeshStandardMaterial({ color: 0x0b1018, roughness: 0.32, metalness: 0.72 }))
-    );
-    gantryHousing.position.set(0, 3.35, -1.65);
-    boomGroup.add(gantryHousing);
-    // Angled anti-glare hood visor over the 3 release lights
-    const gantryVisor = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(1.98, 0.06, 0.42)), archSteelMat);
-    gantryVisor.position.set(0, 3.66, -1.46);
-    gantryVisor.rotation.x = 0.22;
-    boomGroup.add(gantryVisor);
 
     const makeLampMat = (hex: number) =>
       trackMat(
@@ -1135,6 +1186,19 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
       gantryLights,
     };
   });
+
+  // Flush batched pit-lane garage & boom InstancedMeshes (~60+ draw calls -> 11)
+  addStaticInstanced(garageBodyGeo, garageMat, gBodyMats, true, false);
+  addStaticInstanced(garageDoorGeo, garageDoorMat, gDoorMats);
+  addStaticInstanced(garageCanopyGeo, pitGarageCanopyMat, gCanopyMats);
+  addStaticInstanced(garageFasciaGeo, pitFasciaMat, gFasciaMats, false, false, gFasciaCols);
+  addStaticInstanced(boomPostGeo, archSteelMat, bPostMats);
+  addStaticInstanced(boomCollarGeo, archSteelMat, bCollarMats);
+  addStaticInstanced(boomGussetGeo, archSteelMat, bGussetMats);
+  addStaticInstanced(boomArmGeo, archSteelMat, bArmMats);
+  addStaticInstanced(boomHoseGeo, archSteelMat, bHoseMats);
+  addStaticInstanced(gantryHousingGeo, pitHousingMat, bHousingMats);
+  addStaticInstanced(gantryVisorGeo, archSteelMat, bVisorMats);
 
   // 6. Painted 10-Slot F1 Starting Grid Boxes (Matching spawnGrid slots!)
   const gridWhiteMat = trackMat(
@@ -1754,6 +1818,45 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
     gantryGroup.add(bulb);
     startLights.push(bulb);
   }
+
+  // Soft volumetric gantry light-haze curtain beneath start/finish gantry
+  const gantryHazeColor =
+    circuitMood === 'night' ? 0xdbeafe : circuitMood === 'golden' ? 0xffd194 : 0xfff7e6;
+  const gantryHazeCtrl = createVolumetricBeamMaterial(
+    gantryHazeColor,
+    circuitMood === 'night' ? 0.16 : 0.11,
+    1.6
+  );
+  trackMat(gantryHazeCtrl.material);
+  volumetricTimeUniforms.push(gantryHazeCtrl.uniforms.uTime);
+  const gantryHazeMesh = new THREE.Mesh(
+    trackGeo(new THREE.CylinderGeometry(halfWidth * 0.72, halfWidth * 0.96, 6.2, 14, 1, true)),
+    gantryHazeCtrl.material
+  );
+  gantryHazeMesh.position.set(0, 3.1, 0);
+  gantryHazeMesh.scale.set(1.0, 1.0, 0.34);
+  volumetricMidObjects.push(gantryHazeMesh);
+  gantryGroup.add(gantryHazeMesh);
+
+  // Angled volumetric sun-beam shafts sweeping through start/finish gantry (High tier only)
+  const shaftColor =
+    circuitMood === 'night' ? 0xcfe3ff : circuitMood === 'golden' ? 0xffb866 : 0xfff2cc;
+  const shaftCtrl = createVolumetricBeamMaterial(
+    shaftColor,
+    circuitMood === 'night' ? 0.13 : circuitMood === 'golden' ? 0.17 : 0.11,
+    1.35
+  );
+  trackMat(shaftCtrl.material);
+  volumetricTimeUniforms.push(shaftCtrl.uniforms.uTime);
+  const shaftGeo = trackGeo(new THREE.PlaneGeometry(7.2, 24));
+  [-halfWidth * 0.55, 0, halfWidth * 0.55].forEach((sx, si) => {
+    const shaft = new THREE.Mesh(shaftGeo, shaftCtrl.material);
+    shaft.position.set(sx, 10.5, -1.8 + si * 0.9);
+    shaft.rotation.set(0.32, si * 0.12 - 0.1, circuitMood === 'golden' ? 0.62 : 0.38);
+    volumetricHighObjects.push(shaft);
+    gantryGroup.add(shaft);
+  });
+
   group.add(gantryGroup);
 
   // 10. DRS Zone Boards
@@ -2078,14 +2181,19 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
     geo: THREE.BufferGeometry,
     mat: THREE.Material,
     matrices: THREE.Matrix4[]
-  ) => {
-    if (matrices.length === 0) return;
+  ): THREE.InstancedMesh | null => {
+    if (matrices.length === 0) return null;
     const inst = new THREE.InstancedMesh(geo, mat, matrices.length);
     for (let i = 0; i < matrices.length; i++) {
       inst.setMatrixAt(i, matrices[i]);
     }
+    inst.instanceMatrix.needsUpdate = true;
     inst.computeBoundingSphere();
+    inst.matrixAutoUpdate = false;
+    inst.updateMatrix();
+    staticInstancedMeshes.push(inst);
     group.add(inst);
+    return inst;
   };
 
   addInstancedMatrices(cornerPostUnitGeo, gantrySteelMat, postTransforms);
@@ -2248,9 +2356,47 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
     return { pos, yaw };
   };
 
+  // Instanced background grandstand architectural batches (~130 draw calls -> 6)
+  const unitBoxGeo = trackGeo(new THREE.BoxGeometry(1, 1, 1));
+  const standGlassMat = trackMat(
+    new THREE.MeshStandardMaterial({
+      color: 0x93c5fd,
+      transparent: true,
+      opacity: 0.34,
+      roughness: 0.12,
+      metalness: 0.25,
+    })
+  );
+  const standStepMatrices: THREE.Matrix4[] = [];
+  const standRoofMatrices: THREE.Matrix4[] = [];
+  const standFasciaMatrices: THREE.Matrix4[] = [];
+  const standRibMatrices: THREE.Matrix4[] = [];
+  const standColMatrices: THREE.Matrix4[] = [];
+  const standGlassMatrices: THREE.Matrix4[] = [];
+  const gsDummy = new THREE.Object3D();
+  const gsLocal = new THREE.Vector3();
+  const pushStandBox = (
+    target: THREE.Matrix4[],
+    origin: THREE.Vector3,
+    yaw: number,
+    lx: number,
+    ly: number,
+    lz: number,
+    sx: number,
+    sy: number,
+    sz: number,
+    rz = 0
+  ) => {
+    gsLocal.set(lx, ly, lz).applyAxisAngle(worldUp, yaw).add(origin);
+    gsDummy.position.copy(gsLocal);
+    gsDummy.rotation.set(0, yaw, rz, 'YXZ');
+    gsDummy.scale.set(sx, sy, sz);
+    gsDummy.updateMatrix();
+    target.push(gsDummy.matrix.clone());
+  };
+
   grandstandSpecs.forEach((gs) => {
     const sp = samples[Math.floor(gs.t * sampleCount) % sampleCount];
-    // Try preferred side first, then opposite side (great for straights/outside bends without forcing inside clips)
     let chosenSide: 1 | -1 = gs.side;
     let placement = canPlaceGrandstand(sp, chosenSide, gs.length, gs.tiers);
     if (!placement) {
@@ -2260,25 +2406,18 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
     if (!placement) return;
 
     const { pos, yaw } = placement;
-    const standGroup = new THREE.Group();
-    standGroup.position.copy(pos);
-    standGroup.rotation.y = yaw;
 
     for (let tier = 0; tier < gs.tiers; tier++) {
-      const step = new THREE.Mesh(
-        trackGeo(new THREE.BoxGeometry(2.2, 1.2 + tier * 1.05, gs.length)),
-        standMat
-      );
+      const stepH = 1.2 + tier * 1.05;
       const stepX = chosenSide * (tier * 2.15);
-      step.position.set(stepX, (1.2 + tier * 1.05) * 0.5, 0);
-      standGroup.add(step);
+      pushStandBox(standStepMatrices, pos, yaw, stepX, stepH * 0.5, 0, 2.2, stepH, gs.length);
 
       // Packed spectators across every bleacher tier
       const cols = Math.floor(gs.length / 1.55);
       for (let c = 0; c < cols; c++) {
         if (specIdx >= maxSpecs || Math.random() < 0.08) continue;
         const localZ = -gs.length * 0.47 + c * 1.55 + (Math.random() - 0.5) * 0.28;
-        const localY = 1.2 + tier * 1.05 + 0.45;
+        const localY = stepH + 0.45;
         const localPos = new THREE.Vector3(stepX, localY, localZ);
         localPos.applyAxisAngle(worldUp, yaw).add(pos);
 
@@ -2305,62 +2444,63 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
       }
     }
 
-    // Hard-surface cantilevered grandstand canopy roof with structural steel ribs, fascia lip & rear stanchions
+    // Hard-surface cantilevered grandstand canopy roof, fascia lip, structural ribs & rear stanchions
     const roofW = gs.tiers * 2.2 + 2.2;
     const roofY = 1.8 + gs.tiers * 1.05 + 1.4;
     const roofX = chosenSide * ((gs.tiers - 1) * 1.075);
-    const roof = new THREE.Mesh(
-      trackGeo(new THREE.BoxGeometry(roofW, 0.32, gs.length + 1.8)),
-      roofMat
+    pushStandBox(
+      standRoofMatrices,
+      pos,
+      yaw,
+      roofX,
+      roofY,
+      0,
+      roofW,
+      0.32,
+      gs.length + 1.8,
+      chosenSide * 0.12
     );
-    roof.position.set(roofX, roofY, 0);
-    roof.rotation.z = chosenSide * 0.12;
-    standGroup.add(roof);
-
-    // Metallic front broadcast fascia lip
-    const fascia = new THREE.Mesh(
-      trackGeo(new THREE.BoxGeometry(0.28, 0.55, gs.length + 2.0)),
-      archSteelMat
+    pushStandBox(
+      standFasciaMatrices,
+      pos,
+      yaw,
+      roofX - chosenSide * (roofW * 0.5 - 0.1),
+      roofY - 0.42,
+      0,
+      0.28,
+      0.55,
+      gs.length + 2.0
     );
-    fascia.position.set(roofX - chosenSide * (roofW * 0.5 - 0.1), roofY - 0.42, 0);
-    standGroup.add(fascia);
 
-    // Cantilevered structural steel ribs & rear support columns spaced every ~12m
     const ribCount = Math.max(3, Math.floor(gs.length / 12) + 1);
-    const ribGeo = trackGeo(new THREE.BoxGeometry(roofW + 0.6, 0.48, 0.42));
     const colH = roofY + 0.6;
-    const rearColGeo = trackGeo(new THREE.BoxGeometry(0.55, colH, 0.55));
     const rearX = chosenSide * ((gs.tiers - 1) * 2.15 + 0.6);
     for (let r = 0; r < ribCount; r++) {
       const rz = -gs.length * 0.46 + (r / Math.max(1, ribCount - 1)) * (gs.length * 0.92);
-      const rib = new THREE.Mesh(ribGeo, archSteelMat);
-      rib.position.set(roofX, roofY + 0.24, rz);
-      rib.rotation.z = chosenSide * 0.12;
-      standGroup.add(rib);
-
-      const rCol = new THREE.Mesh(rearColGeo, archSteelMat);
-      rCol.position.set(rearX, colH * 0.5 - 0.2, rz);
-      standGroup.add(rCol);
+      pushStandBox(
+        standRibMatrices,
+        pos,
+        yaw,
+        roofX,
+        roofY + 0.24,
+        rz,
+        roofW + 0.6,
+        0.48,
+        0.42,
+        chosenSide * 0.12
+      );
+      pushStandBox(standColMatrices, pos, yaw, rearX, colH * 0.5 - 0.2, rz, 0.55, colH, 0.55);
     }
 
-    // Translucent front safety glass balustrade along lower grandstand terrace
-    const balustrade = new THREE.Mesh(
-      trackGeo(new THREE.BoxGeometry(0.14, 1.05, gs.length + 0.4)),
-      trackMat(
-        new THREE.MeshStandardMaterial({
-          color: 0x93c5fd,
-          transparent: true,
-          opacity: 0.34,
-          roughness: 0.12,
-          metalness: 0.25,
-        })
-      )
-    );
-    balustrade.position.set(-chosenSide * 0.6, 1.32, 0);
-    standGroup.add(balustrade);
-
-    group.add(standGroup);
+    pushStandBox(standGlassMatrices, pos, yaw, -chosenSide * 0.6, 1.32, 0, 0.14, 1.05, gs.length + 0.4);
   });
+
+  addStaticInstanced(unitBoxGeo, standMat, standStepMatrices);
+  addStaticInstanced(unitBoxGeo, roofMat, standRoofMatrices);
+  addStaticInstanced(unitBoxGeo, archSteelMat, standFasciaMatrices);
+  addStaticInstanced(unitBoxGeo, archSteelMat, standRibMatrices);
+  addStaticInstanced(unitBoxGeo, archSteelMat, standColMatrices);
+  addStaticInstanced(unitBoxGeo, standGlassMat, standGlassMatrices);
 
   specPhaseAttr.needsUpdate = true;
   specHeadPhaseAttr.needsUpdate = true;
@@ -2468,16 +2608,6 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
           roughness: 0.12,
         })
       );
-      const beamMat = trackMat(
-        new THREE.MeshBasicMaterial({
-          color: 0xdbeafe,
-          transparent: true,
-          opacity: 0.09,
-          blending: THREE.AdditiveBlending,
-          depthWrite: false,
-          side: THREE.DoubleSide,
-        })
-      );
 
       // Procedural soft radial light pool texture drawn onto asphalt beneath every floodlight
       const poolCanvas = document.createElement('canvas');
@@ -2562,7 +2692,12 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
       }
       addInstancedMatrices(poleGeo, poleMat, poleMatrices);
       addInstancedMatrices(panelGeo, lampPanelMat, panelMatrices);
-      addInstancedMatrices(beamGeo, beamMat, beamMatrices);
+      // Soft Fresnel-faded volumetric stadium floodlight cones (High & Medium; hidden on Low)
+      const beamCtrl = createVolumetricBeamMaterial(0xdbeafe, 0.22, 1.85);
+      trackMat(beamCtrl.material);
+      volumetricTimeUniforms.push(beamCtrl.uniforms.uTime);
+      const beamInst = addInstancedMatrices(beamGeo, beamCtrl.material, beamMatrices);
+      if (beamInst) volumetricMidObjects.push(beamInst);
       addInstancedMatrices(poolGeo, poolMat, poolMatrices);
     }
   } else {
@@ -3904,6 +4039,9 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
     hasYellowFlag: boolean
   ) => {
     gridCrewsGroup.visible = racePhase === 'countdown';
+    for (let i = 0; i < volumetricTimeUniforms.length; i++) {
+      volumetricTimeUniforms[i].value = timeSec;
+    }
 
     // Update FIA corner marshal LED flag panels (calm, non-strobing cues)
     for (let i = 0; i < marshalPanelMats.length; i++) {
@@ -3998,6 +4136,7 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
     roadMesh,
     setPlanarReflection,
     setPlanarCaptureHidden,
+    setVolumetricQualityTier,
     racingLineMesh,
     startLights,
     pitChevronMats,

@@ -53,6 +53,7 @@ export interface F1CarRig {
   steeringWheelLedMat: THREE.MeshStandardMaterial;
   steeringWheelMesh: THREE.Group;
   helmetGroup: THREE.Group;
+  haloGroup: THREE.Group;
   tireSidewallMeshes: THREE.Mesh[];
   setTireCompound: (compound: TireCompound) => void;
   setTireWearVisuals?: (wear01: number, wetness01: number) => void;
@@ -66,7 +67,8 @@ export interface F1CarRig {
     spinDelta: number,
     suspensionRoll: number,
     suspensionPitch: number,
-    frontLockupFactor?: number
+    frontLockupFactor?: number,
+    rearSpinDelta?: number
   ) => void;
   dispose: () => void;
 }
@@ -531,21 +533,50 @@ export function buildF1CarModel(
     })
   );
 
-  // Contact Shadow Plane grounded at y = 0.015
+  // Contact Shadow Plane + 4 Tire Rubber Contact Patch Shadows grounded flush on asphalt
   const shadowPlane = new THREE.Mesh(
-    trackGeo(new THREE.PlaneGeometry(2.8, 5.9)),
+    trackGeo(new THREE.PlaneGeometry(2.65, 5.75)),
     trackMat(
       new THREE.MeshBasicMaterial({
         map: textures.contactShadow,
         transparent: true,
         depthWrite: false,
-        opacity: 0.76,
+        opacity: 0.86,
+        polygonOffset: true,
+        polygonOffsetFactor: -1,
+        polygonOffsetUnits: -1,
       })
     )
   );
   shadowPlane.rotation.x = -Math.PI / 2;
-  shadowPlane.position.y = 0.015;
+  shadowPlane.position.y = 0.014;
   root.add(shadowPlane);
+
+  const tirePatchGeo = trackGeo(new THREE.PlaneGeometry(0.62, 0.92));
+  tirePatchGeo.rotateX(-Math.PI / 2);
+  const tirePatchMat = trackMat(
+    new THREE.MeshBasicMaterial({
+      map: textures.contactShadow,
+      color: 0x05070a,
+      transparent: true,
+      depthWrite: false,
+      opacity: 0.72,
+      polygonOffset: true,
+      polygonOffsetFactor: -2,
+      polygonOffsetUnits: -2,
+    })
+  );
+  [
+    [-0.92, -1.68, 0.92, 0.88],
+    [0.92, -1.68, 0.92, 0.88],
+    [-0.94, 1.56, 1.12, 0.96],
+    [0.94, 1.56, 1.12, 0.96],
+  ].forEach(([px, pz, sx, sz]) => {
+    const patch = new THREE.Mesh(tirePatchGeo, tirePatchMat);
+    patch.position.set(px, 0.016, pz);
+    patch.scale.set(sx, 1, sz);
+    root.add(patch);
+  });
 
   // Car orientation: Forward = -Z, Rear = +Z, Left = -X, Right = +X
   // 1. Sculpted Venturi Ground-Effect Floor (smooth curved outline)
@@ -619,18 +650,28 @@ export function buildF1CarModel(
   beamGeo.dispose();
   chassisBodyAnchor.add(floorGroup);
 
-  // 2. Smooth Continuously Lofted Monocoque Tub + Drooping Nose Cone
-  const hullGeo = buildLoftedHull(
+  // 2. Split Lofted Monocoque Tub (Open Recessed Cockpit between z = -0.58 and z = 0.16!)
+  const frontHullGeo = buildLoftedHull(
     [
       { z: -2.62, cy: 0.225, rx: 0.052, ryTop: 0.036, ryBot: 0.022, expTop: 2.0, expBot: 2.2 },
       { z: -2.42, cy: 0.258, rx: 0.105, ryTop: 0.068, ryBot: 0.042, expTop: 2.1, expBot: 2.4 },
       { z: -2.02, cy: 0.315, rx: 0.165, ryTop: 0.095, ryBot: 0.068, expTop: 2.3, expBot: 2.6 },
       { z: -1.55, cy: 0.365, rx: 0.225, ryTop: 0.12, ryBot: 0.11, expTop: 2.5, expBot: 2.8 },
-      { z: -1.08, cy: 0.39, rx: 0.29, ryTop: 0.145, ryBot: 0.16, expTop: 2.6, expBot: 2.9 },
-      { z: -0.58, cy: 0.38, rx: 0.34, ryTop: 0.175, ryBot: 0.20, expTop: 2.7, expBot: 2.9 },
-      { z: -0.15, cy: 0.37, rx: 0.355, ryTop: 0.185, ryBot: 0.21, expTop: 2.8, expBot: 3.0 },
-      { z: 0.28, cy: 0.38, rx: 0.32, ryTop: 0.19, ryBot: 0.20, expTop: 2.7, expBot: 2.8 },
-      { z: 0.85, cy: 0.365, rx: 0.25, ryTop: 0.165, ryBot: 0.18, expTop: 2.5, expBot: 2.7 },
+      { z: -1.08, cy: 0.39, rx: 0.29, ryTop: 0.142, ryBot: 0.16, expTop: 2.6, expBot: 2.9 },
+      { z: -0.58, cy: 0.355, rx: 0.335, ryTop: 0.155, ryBot: 0.19, expTop: 2.7, expBot: 2.9 },
+    ],
+    hullSegs,
+    true,
+    true
+  );
+  bakeInto(primaryGeos, frontHullGeo);
+  frontHullGeo.dispose();
+
+  const rearHullGeo = buildLoftedHull(
+    [
+      { z: 0.16, cy: 0.37, rx: 0.33, ryTop: 0.175, ryBot: 0.2, expTop: 2.7, expBot: 2.8 },
+      { z: 0.55, cy: 0.372, rx: 0.29, ryTop: 0.178, ryBot: 0.19, expTop: 2.6, expBot: 2.8 },
+      { z: 0.92, cy: 0.362, rx: 0.24, ryTop: 0.162, ryBot: 0.178, expTop: 2.5, expBot: 2.7 },
       { z: 1.42, cy: 0.345, rx: 0.165, ryTop: 0.125, ryBot: 0.135, expTop: 2.3, expBot: 2.4 },
       { z: 1.88, cy: 0.34, rx: 0.095, ryTop: 0.088, ryBot: 0.088, expTop: 2.1, expBot: 2.1 },
     ],
@@ -638,8 +679,28 @@ export function buildF1CarModel(
     true,
     true
   );
-  bakeInto(primaryGeos, hullGeo);
-  hullGeo.dispose();
+  bakeInto(primaryGeos, rearHullGeo);
+  rearHullGeo.dispose();
+
+  // Recessed dark matte-carbon cockpit tub floor, side bolsters & front dashboard bulkhead
+  const tubFloorGeo = new THREE.BoxGeometry(0.58, 0.12, 0.82);
+  bakeInto(matteCarbonGeos, tubFloorGeo, 0, 0.21, -0.2);
+  tubFloorGeo.dispose();
+
+  const tubSideWallGeo = new THREE.BoxGeometry(0.068, 0.29, 0.8);
+  [-1, 1].forEach((side) => {
+    bakeInto(primaryGeos, tubSideWallGeo, side * 0.315, 0.39, -0.21, 0, 0, side * 0.09);
+    bakeInto(matteCarbonGeos, tubSideWallGeo, side * 0.258, 0.375, -0.2, 0, 0, side * 0.06, 0.65, 0.94, 0.98);
+  });
+  tubSideWallGeo.dispose();
+
+  const dashBulkheadGeo = new THREE.BoxGeometry(0.52, 0.28, 0.08);
+  bakeInto(matteCarbonGeos, dashBulkheadGeo, 0, 0.37, -0.58, 0.18, 0, 0);
+  dashBulkheadGeo.dispose();
+
+  const seatBackGeo = new THREE.BoxGeometry(0.46, 0.26, 0.07);
+  bakeInto(matteCarbonGeos, seatBackGeo, 0, 0.38, 0.13, -0.24, 0, 0);
+  seatBackGeo.dispose();
 
   // Smooth sculpted cockpit collar rim & rounded headrest bolster
   const coamingCurve = new THREE.CatmullRomCurve3([
@@ -672,13 +733,16 @@ export function buildF1CarModel(
   bakeInto(accentGeos, noseStripeGeo, 0, 0, 0, 0, 0, 0, 1.65, 0.38, 1);
   noseStripeGeo.dispose();
 
-  // Pitot Sensor Array (smooth high-seg cylinder)
+  // Pitot Sensor Array + crisp vertical center aerial matching onboard sightline
   const pitotBaseGeo = new THREE.CylinderGeometry(0.011, 0.016, 0.08, 10);
   bakeInto(carbonGeos, pitotBaseGeo, 0, 0.47, -1.55, 0.2, 0, 0);
   pitotBaseGeo.dispose();
   const pitotNeedleGeo = new THREE.CylinderGeometry(0.004, 0.006, 0.14, 10);
   bakeInto(metalGeos, pitotNeedleGeo, 0, 0.505, -1.62, Math.PI / 2, 0, 0);
   pitotNeedleGeo.dispose();
+  const noseAerialGeo = new THREE.CylinderGeometry(0.003, 0.006, 0.22, 8);
+  bakeInto(carbonGeos, noseAerialGeo, 0, 0.625, -1.28, -0.06, 0, 0);
+  noseAerialGeo.dispose();
 
   // 3. Smooth Lofted Coke-Bottle Sidepods (Deep Undercut + Rounded Overbite Intakes)
   const sidepodWidthScale =
@@ -1030,69 +1094,71 @@ export function buildF1CarModel(
     engineScuffMeshes.push(engScuff);
   });
 
-  // 5. High-Resolution Smooth Halo Safety Bar, Teardrop Wing Mirrors & Driver Helmet
+  // 5. High-Resolution Smooth Curved Halo Safety Bar (visible & framed in onboard cockpit view)
+  const haloGroup = new THREE.Group();
   const haloCurve = new THREE.CatmullRomCurve3([
-    new THREE.Vector3(-0.26, 0.56, 0.06),
-    new THREE.Vector3(-0.24, 0.70, -0.24),
-    new THREE.Vector3(0, 0.715, -0.56),
-    new THREE.Vector3(0.24, 0.70, -0.24),
-    new THREE.Vector3(0.26, 0.56, 0.06),
+    new THREE.Vector3(-0.295, 0.565, 0.05),
+    new THREE.Vector3(-0.275, 0.725, -0.25),
+    new THREE.Vector3(0, 0.742, -0.56),
+    new THREE.Vector3(0.275, 0.725, -0.25),
+    new THREE.Vector3(0.295, 0.565, 0.05),
   ]);
-  const haloGeo = new THREE.TubeGeometry(haloCurve, tubeSegs, 0.029, isHigh ? 18 : 12, false);
-  bakeInto(carbonGeos, haloGeo);
-  haloGeo.dispose();
+  const haloGeo = trackGeo(new THREE.TubeGeometry(haloCurve, tubeSegs, 0.025, isHigh ? 16 : 12, false));
+  haloGroup.add(new THREE.Mesh(haloGeo, carbonMat));
 
   const haloPillarCurve = new THREE.CatmullRomCurve3([
-    new THREE.Vector3(0, 0.50, -0.66),
-    new THREE.Vector3(0, 0.61, -0.61),
-    new THREE.Vector3(0, 0.712, -0.56),
+    new THREE.Vector3(0, 0.495, -0.66),
+    new THREE.Vector3(0, 0.625, -0.61),
+    new THREE.Vector3(0, 0.74, -0.56),
   ]);
-  const haloPillarGeo = new THREE.TubeGeometry(haloPillarCurve, 12, 0.024, 12, false);
-  bakeInto(carbonGeos, haloPillarGeo);
-  haloPillarGeo.dispose();
+  const haloPillarGeo = trackGeo(new THREE.TubeGeometry(haloPillarCurve, 12, 0.018, 12, false));
+  haloGroup.add(new THREE.Mesh(haloPillarGeo, carbonMat));
 
-  // Hard-surface halo dorsal aero boomerang fairing + titanium nose mounting collar
-  const haloCollarGeo = new THREE.CylinderGeometry(0.036, 0.044, 0.055, 14);
-  bakeInto(metalGeos, haloCollarGeo, 0, 0.515, -0.655, 0.42, 0, 0);
-  haloCollarGeo.dispose();
-  const haloBoomGeo = new THREE.BoxGeometry(0.56, 0.014, 0.055);
-  bakeInto(accentGeos, haloBoomGeo, 0, 0.722, -0.22, 0.05, 0, 0);
-  haloBoomGeo.dispose();
-  const haloSideFinGeo = new THREE.BoxGeometry(0.014, 0.048, 0.28);
-  [-0.255, 0.255].forEach((hx) => {
-    bakeInto(carbonGeos, haloSideFinGeo, hx, 0.692, -0.18, -0.1, hx > 0 ? 0.08 : -0.08, 0);
+  // Titanium nose mounting collar + slim halo aero side fins
+  const haloCollarGeo = trackGeo(new THREE.CylinderGeometry(0.036, 0.044, 0.055, 14));
+  const haloCollar = new THREE.Mesh(haloCollarGeo, metalMat);
+  haloCollar.position.set(0, 0.505, -0.655);
+  haloCollar.rotation.x = 0.42;
+  haloGroup.add(haloCollar);
+
+  const haloSideFinGeo = trackGeo(new THREE.BoxGeometry(0.014, 0.038, 0.28));
+  [-0.285, 0.285].forEach((hx) => {
+    const fin = new THREE.Mesh(haloSideFinGeo, carbonMat);
+    fin.position.set(hx, 0.718, -0.19);
+    fin.rotation.set(-0.1, hx > 0 ? 0.08 : -0.08, 0);
+    haloGroup.add(fin);
   });
-  haloSideFinGeo.dispose();
+  chassisBodyAnchor.add(haloGroup);
 
   // Smooth aerodynamic teardrop mirrors + dual aero stays & vertical vortex stay fin
-  const mirrorStalkGeo = new THREE.CapsuleGeometry(0.011, 0.16, 6, 10);
+  const mirrorStalkGeo = new THREE.CapsuleGeometry(0.011, 0.18, 6, 10);
   mirrorStalkGeo.rotateZ(Math.PI / 2);
-  const mirrorPodGeo = new THREE.SphereGeometry(0.056, 16, 12);
-  const mirrorStayGeo = new THREE.BoxGeometry(0.012, 0.11, 0.08);
+  const mirrorPodGeo = new THREE.SphereGeometry(0.062, 16, 12);
+  const mirrorStayGeo = new THREE.BoxGeometry(0.012, 0.135, 0.08);
   [-1, 1].forEach((side) => {
-    bakeInto(carbonGeos, mirrorStalkGeo, side * 0.34, 0.62, -0.34, 0, 0, side * -0.14);
-    bakeInto(carbonGeos, mirrorStayGeo, side * 0.44, 0.545, -0.33, 0, side * -0.08, side * 0.08);
+    bakeInto(carbonGeos, mirrorStalkGeo, side * 0.36, 0.65, -0.34, 0, 0, side * -0.14);
+    bakeInto(carbonGeos, mirrorStayGeo, side * 0.465, 0.568, -0.33, 0, side * -0.08, side * 0.08);
     bakeInto(
       primaryGeos,
       mirrorPodGeo,
-      side * 0.44,
-      0.61,
+      side * 0.465,
+      0.645,
       -0.34,
       0,
-      side * -0.15,
+      side * -0.14,
       0,
-      1.25,
-      0.56,
+      1.42,
+      0.62,
       0.85
     );
 
     const mirrorGlass = new THREE.Mesh(
-      trackGeo(new THREE.CircleGeometry(0.036, 16)),
+      trackGeo(new THREE.CircleGeometry(0.04, 16)),
       mirrorFaceMat
     );
-    mirrorGlass.scale.set(1.45, 0.65, 1);
-    mirrorGlass.position.set(side * 0.44, 0.61, -0.295);
-    mirrorGlass.rotation.y = side * -0.15;
+    mirrorGlass.scale.set(1.68, 0.78, 1);
+    mirrorGlass.position.set(side * 0.465, 0.645, -0.292);
+    mirrorGlass.rotation.y = side * -0.14;
     chassisBodyAnchor.add(mirrorGlass);
   });
   mirrorStalkGeo.dispose();
@@ -1121,10 +1187,17 @@ export function buildF1CarModel(
   helmetGroup.add(visor);
   chassisBodyAnchor.add(helmetGroup);
 
-  // 6. Sculpted Carbon Steering Wheel with Rounded Grips & Telemetry Screen
+  // 6. Raised Cockpit Carbon Steering Wheel, Column Shaft, Shift LEDs & Telemetry Screen
+  const steeringColumnGeo = trackGeo(new THREE.CylinderGeometry(0.022, 0.026, 0.2, 12));
+  const steeringColumn = new THREE.Mesh(steeringColumnGeo, carbonMat);
+  steeringColumn.position.set(0, 0.515, -0.54);
+  steeringColumn.rotation.x = Math.PI / 2 - 0.24;
+  chassisBodyAnchor.add(steeringColumn);
+
   const steeringWheelMesh = new THREE.Group();
-  steeringWheelMesh.position.set(0, 0.49, -0.43);
-  steeringWheelMesh.rotation.x = -0.34;
+  steeringWheelMesh.position.set(0, 0.545, -0.455);
+  steeringWheelMesh.rotation.x = -0.22;
+  steeringWheelMesh.scale.setScalar(1.12);
   const wheelShape = new THREE.Shape();
   wheelShape.moveTo(-0.095, -0.062);
   wheelShape.quadraticCurveTo(0, -0.072, 0.095, -0.062);
@@ -1133,30 +1206,56 @@ export function buildF1CarModel(
   wheelShape.quadraticCurveTo(-0.128, 0, -0.095, -0.062);
   wheelShape.closePath();
   const wheelBodyGeo = new THREE.ExtrudeGeometry(wheelShape, {
-    depth: 0.022,
+    depth: 0.024,
     bevelEnabled: true,
     bevelThickness: 0.005,
     bevelSize: 0.005,
     bevelSegments: 2,
     curveSegments: 12,
   });
-  wheelBodyGeo.translate(0, 0, -0.011);
+  wheelBodyGeo.translate(0, 0, -0.012);
   const wheelBody = new THREE.Mesh(trackGeo(wheelBodyGeo), carbonMat);
   steeringWheelMesh.add(wheelBody);
   [-0.122, 0.122].forEach((gx) => {
     const grip = new THREE.Mesh(
-      trackGeo(new THREE.CapsuleGeometry(0.021, 0.1, 6, 12)),
+      trackGeo(new THREE.CapsuleGeometry(0.022, 0.104, 6, 12)),
       rubberMat
     );
-    grip.position.set(gx, -0.004, 0.005);
+    grip.position.set(gx, -0.004, 0.006);
     steeringWheelMesh.add(grip);
   });
   const wheelDisplay = new THREE.Mesh(
-    trackGeo(new THREE.PlaneGeometry(0.135, 0.068)),
+    trackGeo(new THREE.PlaneGeometry(0.145, 0.074)),
     steeringWheelLedMat
   );
-  wheelDisplay.position.set(0, 0.014, 0.017);
+  wheelDisplay.position.set(0, 0.008, 0.019);
   steeringWheelMesh.add(wheelDisplay);
+
+  // Colored top shift-light LED array + rotary dial accents visible clearly from cockpit view
+  const ledColors = [0x22c55e, 0x22c55e, 0xfacc15, 0xfacc15, 0xef4444, 0xef4444, 0x3b82f6];
+  const ledGeo = trackGeo(new THREE.BoxGeometry(0.012, 0.008, 0.006));
+  ledColors.forEach((hex, idx) => {
+    const ledMat = trackMat(
+      new THREE.MeshBasicMaterial({ color: hex })
+    );
+    const led = new THREE.Mesh(ledGeo, ledMat);
+    led.position.set((idx - 3) * 0.018, 0.056, 0.02);
+    steeringWheelMesh.add(led);
+  });
+  const dialGeo = trackGeo(new THREE.CylinderGeometry(0.01, 0.01, 0.012, 10));
+  dialGeo.rotateX(Math.PI / 2);
+  [
+    [-0.068, -0.042, 0xef4444],
+    [0, -0.046, 0x3b82f6],
+    [0.068, -0.042, 0xfacc15],
+  ].forEach(([dx, dy, hex]) => {
+    const dial = new THREE.Mesh(
+      dialGeo,
+      trackMat(new THREE.MeshStandardMaterial({ color: hex, roughness: 0.35 }))
+    );
+    dial.position.set(dx as number, dy as number, 0.02);
+    steeringWheelMesh.add(dial);
+  });
   chassisBodyAnchor.add(steeringWheelMesh);
 
   // 7. Curved Multi-Element Front Wing Assembly (Split Left / Right for damage)
@@ -1631,6 +1730,7 @@ export function buildF1CarModel(
     steeringWheelLedMat,
     steeringWheelMesh,
     helmetGroup,
+    haloGroup,
     tireSidewallMeshes,
     setTireCompound: (compound: TireCompound) => {
       const tex = textures.tireSidewalls[compound];
@@ -1828,17 +1928,20 @@ export function buildF1CarModel(
       spinDelta: number,
       suspensionRoll: number,
       suspensionPitch: number,
-      frontLockupFactor = 0
+      frontLockupFactor = 0,
+      rearSpinDelta?: number
     ) => {
       fl.pivot.rotation.y = steerAngle + flToeOffset;
       fr.pivot.rotation.y = steerAngle + frToeOffset;
-      steeringWheelMesh.rotation.z = -steerAngle * 1.4;
+      // Positive steerAngle turns nose left (-X); counter-clockwise +Z rotation turns wheel top left
+      steeringWheelMesh.rotation.z = steerAngle * 1.65;
 
       const frontSpinMult = 1 - THREE.MathUtils.clamp(frontLockupFactor, 0, 1) * 0.92;
+      const rearDelta = rearSpinDelta ?? spinDelta;
       fl.spin.rotation.x -= spinDelta * frontSpinMult;
       fr.spin.rotation.x -= spinDelta * frontSpinMult;
-      rl.spin.rotation.x -= spinDelta;
-      rr.spin.rotation.x -= spinDelta;
+      rl.spin.rotation.x -= rearDelta;
+      rr.spin.rotation.x -= rearDelta;
 
       chassisGroup.rotation.z = THREE.MathUtils.clamp(suspensionRoll, -0.065, 0.065);
       chassisGroup.rotation.x = THREE.MathUtils.clamp(baseRakePitch + suspensionPitch, -0.065, 0.065);

@@ -1,5 +1,7 @@
 import * as THREE from 'three';
 
+export type SkyMood = 'day' | 'golden' | 'night';
+
 export interface SkyDomeController {
   mesh: THREE.Mesh;
   uniforms: {
@@ -12,6 +14,8 @@ export interface SkyDomeController {
     uCloudCoverage: { value: number };
     uRainIntensity: { value: number };
     uNightMix: { value: number };
+    uGoldenMix: { value: number };
+    uSunDiscPeak: { value: number };
   };
   update: (
     timeSec: number,
@@ -20,7 +24,8 @@ export interface SkyDomeController {
     rainHex: string,
     overcastMix: number,
     rainIntensity: number,
-    isNight: boolean
+    isNight: boolean,
+    mood?: SkyMood
   ) => void;
   dispose: () => void;
 }
@@ -44,6 +49,8 @@ const SKY_FRAG = /* glsl */ `
   uniform float uCloudCoverage;
   uniform float uRainIntensity;
   uniform float uNightMix;
+  uniform float uGoldenMix;
+  uniform float uSunDiscPeak;
   varying vec3 vWorldDir;
 
   float hash21(vec2 p) {
@@ -82,22 +89,28 @@ const SKY_FRAG = /* glsl */ `
     float grad = pow(h, 0.56);
     vec3 col = mix(uHorizonColor, uZenithColor, grad);
 
-    // Bright subtle ground bounce so lower reflections stay lifted and never black
+    // Bright subtle ground bounce so lower HDR reflections stay lifted and never black
     if (dir.y < 0.0) {
       float under = clamp(-dir.y * 3.0, 0.0, 1.0);
+      vec3 dayBounce = mix(vec3(0.28, 0.30, 0.34), vec3(0.32, 0.23, 0.17), uGoldenMix);
       vec3 groundBounce = mix(
         uHorizonColor * 0.72,
-        mix(vec3(0.26, 0.28, 0.31), vec3(0.10, 0.14, 0.22), uNightMix),
+        mix(dayBounce, vec3(0.11, 0.15, 0.24), uNightMix),
         under
       );
       col = mix(col, groundBounce, clamp(-dir.y * 4.0, 0.0, 1.0));
     }
 
-    // Soft bright sun halo & disc (fades behind heavy storm clouds)
+    // Horizon atmospheric Mie forward scattering band (lush golden hour & crisp day haze)
     float sunAmt = clamp(dot(dir, normalize(uSunDir)), 0.0, 1.0);
+    float horizonBand = exp(-abs(dir.y) * mix(6.5, 4.2, uGoldenMix));
+    float mieGlow = pow(max(sunAmt, 0.0001), mix(4.5, 2.8, uGoldenMix)) * horizonBand;
+    col += uSunColor * mieGlow * (0.48 + 0.65 * uGoldenMix) * (1.0 - uNightMix * 0.8) * (1.0 - uRainIntensity * 0.65);
+
+    // High-dynamic-range solar halo & sharp disc for realistic clearcoat / puddle speculars
     float sunVis = (1.0 - smoothstep(0.42, 0.96, uCloudCoverage) * 0.78) * (1.0 - uNightMix * 0.75);
-    float halo = pow(max(sunAmt, 0.0001), 9.0) * 0.42 * sunVis;
-    float disc = smoothstep(0.9984, 0.9994, sunAmt) * 1.15 * sunVis;
+    float halo = pow(max(sunAmt, 0.0001), mix(10.0, 6.5, uGoldenMix)) * (0.55 + 0.35 * uGoldenMix) * sunVis;
+    float disc = smoothstep(0.9982, 0.9994, sunAmt) * uSunDiscPeak * sunVis;
     col += uSunColor * (halo + disc);
 
     // Night starfield + bright stadium floodlight horizon rim bounce
@@ -137,8 +150,8 @@ const SKY_FRAG = /* glsl */ `
       col = mix(col, cloudCol, cloudAlpha * 0.86);
     }
 
-    // Guarantee finite, well-behaved values so PMREMGenerator never blurs NaN across the scene
-    col = clamp(col, vec3(0.02), vec3(3.5));
+    // Guarantee finite linear HDR radiance values (safe for HalfFloat PMREMGenerator!)
+    col = clamp(col, vec3(0.02), vec3(8.5));
     gl_FragColor = vec4(col, 1.0);
   }
 `;
@@ -152,19 +165,45 @@ const _tmpNightZenithTarget = new THREE.Color(0x1f314d);
 const _tmpNightCloudTarget = new THREE.Color(0x3a4d68);
 const _tmpDayZenithRain = new THREE.Color(0x6d7f94);
 const _tmpDayCloudRain = new THREE.Color(0x9aa8b8);
+const _tmpGoldenZenith = new THREE.Color(0x3c4f82);
+const _tmpGoldenCloud = new THREE.Color(0xffcfa0);
+const _tmpGoldenHorizonMix = new THREE.Color(0xffb36b);
 
-export function createSkyDome(isNightRace: boolean, radius = 1900): SkyDomeController {
+export function createSkyDome(
+  isNightRace: boolean,
+  radius = 1900,
+  initialMood?: SkyMood
+): SkyDomeController {
   const geo = new THREE.SphereGeometry(radius, 36, 20);
+  const startMood: SkyMood = initialMood ?? (isNightRace ? 'night' : 'day');
   const uniforms = {
     uTime: { value: 0 },
     uSunDir: { value: new THREE.Vector3(0.45, 0.72, 0.36).normalize() },
-    uZenithColor: { value: new THREE.Color(isNightRace ? 0x162945 : 0x3f84c7) },
-    uHorizonColor: { value: new THREE.Color(isNightRace ? 0x354d70 : 0xc4ddf2) },
-    uCloudColor: { value: new THREE.Color(isNightRace ? 0x4b6280 : 0xf4f8fc) },
-    uSunColor: { value: new THREE.Color(isNightRace ? 0xe6f0ff : 0xfff5de) },
+    uZenithColor: {
+      value: new THREE.Color(
+        startMood === 'night' ? 0x162945 : startMood === 'golden' ? 0x3c4f82 : 0x3a82c9
+      ),
+    },
+    uHorizonColor: {
+      value: new THREE.Color(
+        startMood === 'night' ? 0x354d70 : startMood === 'golden' ? 0xf2a666 : 0xc4ddf2
+      ),
+    },
+    uCloudColor: {
+      value: new THREE.Color(
+        startMood === 'night' ? 0x4b6280 : startMood === 'golden' ? 0xffcfa0 : 0xf4f8fc
+      ),
+    },
+    uSunColor: {
+      value: new THREE.Color(
+        startMood === 'night' ? 0xe6f0ff : startMood === 'golden' ? 0xffbe73 : 0xfff5de
+      ),
+    },
     uCloudCoverage: { value: 0.32 },
     uRainIntensity: { value: 0 },
-    uNightMix: { value: isNightRace ? 1 : 0 },
+    uNightMix: { value: startMood === 'night' ? 1 : 0 },
+    uGoldenMix: { value: startMood === 'golden' ? 1 : 0 },
+    uSunDiscPeak: { value: startMood === 'night' ? 3.2 : startMood === 'golden' ? 7.2 : 8.0 },
   };
   const mat = new THREE.ShaderMaterial({
     uniforms,
@@ -185,29 +224,46 @@ export function createSkyDome(isNightRace: boolean, radius = 1900): SkyDomeContr
     rainHex: string,
     overcastMix: number,
     rainIntensity: number,
-    isNight: boolean
+    isNight: boolean,
+    mood?: SkyMood
   ) => {
+    const resolvedMood: SkyMood = mood ?? (isNight ? 'night' : 'day');
     uniforms.uTime.value = timeSec;
     uniforms.uSunDir.value.copy(sunDir).normalize();
     _tmpClear.set(clearHex);
     _tmpRain.set(rainHex);
     const mixAmt = THREE.MathUtils.clamp(Math.max(overcastMix, rainIntensity), 0, 1);
 
-    if (isNight) {
+    if (resolvedMood === 'night') {
       _tmpZenith.setHex(0x142640).lerp(_tmpNightZenithTarget, mixAmt * 0.65);
       _tmpHorizon.copy(_tmpClear).lerp(_tmpRain, mixAmt * 0.65).multiplyScalar(1.32);
       _tmpCloud.setHex(0x4b6280).lerp(_tmpNightCloudTarget, rainIntensity * 0.55);
+      uniforms.uSunColor.value.setHex(0xe6f0ff);
+      uniforms.uSunDiscPeak.value = 3.2;
+      uniforms.uNightMix.value = 1;
+      uniforms.uGoldenMix.value = 0;
+    } else if (resolvedMood === 'golden') {
+      _tmpZenith.copy(_tmpGoldenZenith).lerp(_tmpDayZenithRain, mixAmt * 0.72);
+      _tmpHorizon.copy(_tmpClear).lerp(_tmpGoldenHorizonMix, 0.35).lerp(_tmpRain, mixAmt * 0.72);
+      _tmpCloud.copy(_tmpGoldenCloud).lerp(_tmpDayCloudRain, mixAmt * 0.75);
+      uniforms.uSunColor.value.setHex(0xffc070);
+      uniforms.uSunDiscPeak.value = 7.2;
+      uniforms.uNightMix.value = 0;
+      uniforms.uGoldenMix.value = 1;
     } else {
       _tmpZenith.setHex(0x3a7ec2).lerp(_tmpDayZenithRain, mixAmt * 0.85);
       _tmpHorizon.copy(_tmpClear).lerp(_tmpRain, mixAmt * 0.78).lerp(new THREE.Color(0xcbd8e6), 0.22);
       _tmpCloud.setHex(0xf2f6fa).lerp(_tmpDayCloudRain, mixAmt * 0.78);
+      uniforms.uSunColor.value.setHex(0xfff5de);
+      uniforms.uSunDiscPeak.value = 8.0;
+      uniforms.uNightMix.value = 0;
+      uniforms.uGoldenMix.value = 0;
     }
     uniforms.uZenithColor.value.copy(_tmpZenith);
     uniforms.uHorizonColor.value.copy(_tmpHorizon);
     uniforms.uCloudColor.value.copy(_tmpCloud);
     uniforms.uCloudCoverage.value = THREE.MathUtils.lerp(0.30, 0.94, mixAmt);
     uniforms.uRainIntensity.value = rainIntensity;
-    uniforms.uNightMix.value = isNight ? 1 : 0;
   };
 
   return {
@@ -219,6 +275,76 @@ export function createSkyDome(isNightRace: boolean, radius = 1900): SkyDomeContr
       mat.dispose();
     },
   };
+}
+
+export interface VolumetricBeamController {
+  material: THREE.ShaderMaterial;
+  uniforms: {
+    uTime: { value: number };
+    uColor: { value: THREE.Color };
+    uOpacity: { value: number };
+    uPower: { value: number };
+  };
+}
+
+/**
+ * Shared Fresnel-faded additive volumetric light beam shader for stadium floodlight
+ * cones, gantry haze curtains, and angled sun-beam shafts (soft edges, zero hard lines).
+ */
+export function createVolumetricBeamMaterial(
+  colorHex: number,
+  opacity = 0.2,
+  power = 1.9
+): VolumetricBeamController {
+  const uniforms = {
+    uTime: { value: 0 },
+    uColor: { value: new THREE.Color(colorHex) },
+    uOpacity: { value: opacity },
+    uPower: { value: power },
+  };
+  const material = new THREE.ShaderMaterial({
+    uniforms,
+    transparent: true,
+    depthWrite: false,
+    blending: THREE.AdditiveBlending,
+    side: THREE.DoubleSide,
+    vertexShader: /* glsl */ `
+      varying vec2 vUv;
+      varying vec3 vNormalView;
+      varying vec3 vViewDir;
+      void main() {
+        vUv = uv;
+        vec4 localPos = vec4(position, 1.0);
+        vec3 localNormal = normal;
+        #ifdef USE_INSTANCING
+          localPos = instanceMatrix * localPos;
+          localNormal = mat3(instanceMatrix) * localNormal;
+        #endif
+        vec4 mvPos = modelViewMatrix * localPos;
+        vNormalView = normalize(normalMatrix * localNormal);
+        vViewDir = normalize(-mvPos.xyz);
+        gl_Position = projectionMatrix * mvPos;
+      }
+    `,
+    fragmentShader: /* glsl */ `
+      uniform float uTime;
+      uniform vec3 uColor;
+      uniform float uOpacity;
+      uniform float uPower;
+      varying vec2 vUv;
+      varying vec3 vNormalView;
+      varying vec3 vViewDir;
+      void main() {
+        float ndotv = abs(dot(normalize(vNormalView), normalize(vViewDir)));
+        float edgeFade = pow(max(ndotv, 0.0001), uPower);
+        float verticalFade = smoothstep(0.0, 0.24, vUv.y) * smoothstep(1.0, 0.52, vUv.y);
+        float dustShimmer = 0.90 + 0.10 * sin(vUv.y * 12.0 - uTime * 0.55 + vUv.x * 6.2831);
+        float alpha = edgeFade * verticalFade * dustShimmer * uOpacity;
+        gl_FragColor = vec4(uColor * alpha, alpha);
+      }
+    `,
+  });
+  return { material, uniforms };
 }
 
 // ---------------------------------------------------------------------------

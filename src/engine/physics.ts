@@ -444,10 +444,10 @@ export function stepVehiclePhysics(
     centerY +
     lateralOffset * rightY +
     (car.onCurb ? 0.012 : car.inGravel ? -0.04 : 0);
-  if (car.position.y < targetY - 0.04) {
+  if (car.position.y < targetY - 0.025 || car.position.y > targetY + 0.045) {
     car.position.y = targetY;
   } else {
-    car.position.y = THREE.MathUtils.damp(car.position.y, targetY, 22, dt);
+    car.position.y = THREE.MathUtils.damp(car.position.y, targetY, 64, dt);
   }
 
   // Align car attitude smoothly to interpolated road gradient & corner banking
@@ -927,12 +927,12 @@ export function stepVehiclePhysics(
         )
       : 0;
   const gripLateral =
-    (9.4 *
+    (13.8 *
       totalGrip *
       latLoadSat *
       rearAxleLoad *
-      (1 - kbFullThrottlePush * 0.36) *
-      (1 - trailOversteerFactor * 0.18) *
+      (1 - kbFullThrottlePush * 0.22) *
+      (1 - trailOversteerFactor * 0.16) *
       (car.damage.rearWing < 55 ? 0.88 : 1.0)) /
     Math.sqrt(massRatio);
   const suspTurnResponse = setupPhysics
@@ -987,10 +987,9 @@ export function stepVehiclePhysics(
   _fwd.set(-nSin, 0, -nCos);
   _right.set(nCos, 0, -nSin);
 
-  // Smooth axle pivot bias (grounded 800kg chassis inertia with no micro-snapping)
-  const rearPivotBias = 0.16;
-  car.position.x += (_fwd.x - prevFwdX) * rearPivotBias;
-  car.position.z += (_fwd.z - prevFwdZ) * rearPivotBias;
+  // Keep chassis grounded on real tire velocity (no artificial sideways pivot shift)
+  void prevFwdX;
+  void prevFwdZ;
 
   car.velocity
     .copy(_fwd)

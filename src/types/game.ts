@@ -168,6 +168,7 @@ export interface CircuitDefinition {
   skyColorRain: string;
   groundColor: string;
   isNightRace?: boolean;
+  timeOfDay?: 'day' | 'golden' | 'night';
   barrierStyle: 'street_wall' | 'forest_armco' | 'airfield_runoff' | 'suzuka_tecpro';
   points: CircuitPoint[];
   drsZones: Array<{ startT: number; endT: number }>;
