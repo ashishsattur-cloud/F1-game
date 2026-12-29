@@ -361,7 +361,7 @@ export const CIRCUITS: Record<CircuitId, CircuitDefinition> = {
     barrierStyle: 'suzuka_tecpro',
     targetLapTimeSec: 70.5,
     drsZones: [{ startT: 0.91, endT: 0.06 }],
-    pitLaneRange: { entryT: 0.89, boxT: 0.965, exitT: 0.055, side: 1 },
+    pitLaneRange: { entryT: 0.89, boxT: 0.965, exitT: 0.055, side: -1 },
     curbRanges: [
       { startT: 0.08, endT: 0.27, side: 'both' },
       { startT: 0.34, endT: 0.45, side: 'both' },

@@ -707,12 +707,12 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
   );
   group.add(pitDeckMesh);
 
-  // Distinct concrete working apron hosting offset team stop bays (clear of the fast lane!)
+  // Distinct warm-concrete working apron hosting offset team stop bays (clear of the fast lane!)
   const pitApronMat = trackMat(
     new THREE.MeshStandardMaterial({
-      color: 0x262c36,
-      roughness: 0.84,
-      metalness: 0.08,
+      color: 0x454d58,
+      roughness: 0.86,
+      metalness: 0.04,
       polygonOffset: true,
       polygonOffsetFactor: -1,
       polygonOffsetUnits: -1,
@@ -1124,8 +1124,31 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
     target.push(pitDummy.matrix.clone());
   };
 
+  // Collect all fully separated flat pit-lane samples so no team box/crew ever lands on a sloped entry/exit ramp
+  const flatPitIndices: number[] = [];
+  for (let i = 0; i < sampleCount; i++) {
+    const idx = (pitEntrySampleIndex + i) % sampleCount;
+    const sp = samples[idx];
+    if (!sp.inPitZone) {
+      if (flatPitIndices.length > 0) break;
+      continue;
+    }
+    if (Math.abs(sp.pitOffset) >= sp.halfWidth + 9.2) {
+      flatPitIndices.push(idx);
+    }
+  }
+  const usableStart = flatPitIndices.length > 6 ? 2 : 0;
+  const usableEnd =
+    flatPitIndices.length > 6 ? flatPitIndices.length - 3 : Math.max(0, flatPitIndices.length - 1);
+  const usableSpan = Math.max(1, usableEnd - usableStart);
+
   TEAMS.forEach((team, g) => {
-    const gIdx = (pitBoxSampleIndex - 12 + g * 6 + sampleCount) % sampleCount;
+    const gIdx =
+      flatPitIndices.length > 0
+        ? flatPitIndices[
+            usableStart + Math.round((g / Math.max(1, TEAMS.length - 1)) * usableSpan)
+          ]
+        : (pitBoxSampleIndex - 12 + g * 5 + sampleCount) % sampleCount;
     const gs = samples[gIdx];
     const yaw = Math.atan2(-gs.tangent.x, -gs.tangent.z);
 
@@ -1148,23 +1171,26 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
     garageSign.rotation.y = yaw - garageSide * (Math.PI / 2);
     group.add(garageSign);
 
-    // 2. Team-Colored Painted Pit Box offset cleanly onto the Garage Working Apron
+    // 2. Team-Colored Painted Pit Box seated cleanly on top of the raised Garage Working Apron
     const boxPos = gs.point
       .clone()
       .addScaledVector(gs.right, gs.pitOffset + garageSide * PIT_BAY_OFFSET);
+    boxPos.y += 0.036;
     const pitBoxMesh = new THREE.Mesh(
-      trackGeo(new THREE.PlaneGeometry(4.8, 11.2)),
+      trackGeo(new THREE.PlaneGeometry(5.0, 11.4)),
       trackMat(
         new THREE.MeshStandardMaterial({
           color: new THREE.Color(team.primaryColor),
-          roughness: 0.5,
+          emissive: new THREE.Color(team.primaryColor),
+          emissiveIntensity: 0.28,
+          roughness: 0.56,
           polygonOffset: true,
           polygonOffsetFactor: -2,
           polygonOffsetUnits: -2,
         })
       )
     );
-    pitBoxMesh.position.set(boxPos.x, boxPos.y + 0.044, boxPos.z);
+    pitBoxMesh.position.set(boxPos.x, boxPos.y + 0.012, boxPos.z);
     pitBoxMesh.rotation.x = -Math.PI / 2;
     pitBoxMesh.rotation.z = -yaw;
     group.add(pitBoxMesh);
@@ -1226,9 +1252,9 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
 
     group.add(boomGroup);
 
-    // 3. Animated 3D Pit Crew wearing this team's suit & helmet colors
+    // 3. Animated 3D Pit Crew wearing this team's suit & helmet colors (boots flush above apron!)
     const crew = buildPitCrewRig(team.primaryColor, team.accentColor, textures.tireSidewalls);
-    crew.group.position.set(boxPos.x, boxPos.y, boxPos.z);
+    crew.group.position.set(boxPos.x, boxPos.y + 0.02, boxPos.z);
     crew.group.rotation.y = yaw;
     group.add(crew.group);
 
@@ -3291,12 +3317,12 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
       const yaw = Math.atan2(-sp.tangent.x, -sp.tangent.z);
       const pPosL = sp.point.clone().addScaledVector(sp.right, -(sp.halfWidth + 1.65));
       const pPosR = sp.point.clone().addScaledVector(sp.right, sp.halfWidth + 1.65);
-      const leftClear = isPierClearOfOtherTracks(pPosL.x, pPosL.z, i, 2.4);
-      const rightClear = isPierClearOfOtherTracks(pPosR.x, pPosR.z, i, 2.4);
+      const leftClear = isPierClearOfOtherTracks(pPosL.x, pPosL.z, i, 3.6);
+      const rightClear = isPierClearOfOtherTracks(pPosR.x, pPosR.z, i, 3.6);
       const centerClear =
         leftClear &&
         rightClear &&
-        isPierClearOfOtherTracks(sp.point.x, sp.point.z, i, sp.halfWidth + 2.2);
+        isPierClearOfOtherTracks(sp.point.x, sp.point.z, i, sp.halfWidth + 3.4);
       if (leftClear) {
         const pg = new THREE.BoxGeometry(1.25, pierH, 1.25);
         pg.rotateY(yaw);

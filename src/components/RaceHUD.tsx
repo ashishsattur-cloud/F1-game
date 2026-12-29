@@ -7,8 +7,6 @@ import {
   ChevronLeft,
   ChevronRight,
   CloudRain,
-  FastForward,
-  Film,
   Flag,
   Gamepad2,
   Maximize2,
@@ -20,7 +18,6 @@ import {
   Play,
   Radio,
   RefreshCw,
-  Rewind,
   RotateCcw,
   ShieldAlert,
   Sun,
@@ -517,14 +514,10 @@ export default function RaceHUD({
         ? 'N'
         : String(telemetry.gear);
 
-  const replayStatus = telemetry?.replayStatus;
-  const replayActive = Boolean(replayStatus?.active);
-
   const isActiveDriving =
     !paused &&
     !finishSummary &&
     !dnfSummary &&
-    !replayActive &&
     !showPostRaceAnalytics &&
     !showDnfClassification &&
     !showMpClassification &&
@@ -549,7 +542,7 @@ export default function RaceHUD({
       <div ref={mountRef} className="w-full h-full" />
 
       {/* Top-Left (Desktop Only): Compact Position/Lap/Sectors, Weather, Mandatory Pit & Left-Side F1 Broadcast Timing Tower */}
-      {!deviceMode.isTouchDevice && telemetry && telemetry.podiumCeremonyMode === 'none' && !replayActive && (
+      {!deviceMode.isTouchDevice && telemetry && telemetry.podiumCeremonyMode === 'none' && (
         <div className="pointer-events-none absolute top-3 left-3 z-10 flex flex-col gap-1.5">
           <div className="bg-[#090B10]/94 border border-[#D4AF37]/30 border-l-2 border-l-[#E10600] rounded-md px-3.5 py-2 flex items-center gap-4 shadow-[0_8px_28px_rgba(0,0,0,0.55)]">
             <div>
@@ -964,35 +957,12 @@ export default function RaceHUD({
             </div>
           )}
 
-          {/* Live Highlight Bookmarks Quick-Jump (Offline races) */}
-          {!isMultiplayer &&
-            !finishSummary &&
-            replayStatus &&
-            replayStatus.highlights.length > 0 && (
-              <div className="pointer-events-auto flex flex-col gap-1 max-w-[278px]">
-                {replayStatus.highlights.slice(0, 2).map((hl) => (
-                  <button
-                    key={hl.id}
-                    type="button"
-                    onClick={() => engineRef.current?.jumpToReplayHighlight(hl.id)}
-                    className="px-2.5 py-1 rounded bg-[#0B0D11]/90 border border-cyan-500/40 hover:border-cyan-300 text-left flex items-center justify-between gap-2 text-[10px] font-mono text-cyan-200 cursor-pointer transition-colors"
-                    title="Watch Instant Replay Highlight (H)"
-                  >
-                    <span className="flex items-center gap-1.5 truncate">
-                      <Film className="w-3 h-3 text-cyan-400 shrink-0" />
-                      <span className="truncate">{hl.label}</span>
-                    </span>
-                    <span className="text-[9px] text-slate-400 shrink-0">REPLAY</span>
-                  </button>
-                ))}
-              </div>
-            )}
         </div>
       )}
 
 
       {/* Top-Center: FIA Stewards Banner, Lights-Out Gantry, In-Pit Tire Picker, DRS, Pit Limiter & Warnings */}
-      {telemetry && !replayActive && (
+      {telemetry && (
         <div
           className={`pointer-events-none absolute left-1/2 -translate-x-1/2 z-10 flex flex-col items-center gap-2 ${
             deviceMode.isTouchDevice ? 'top-13' : 'top-4'
@@ -1097,7 +1067,6 @@ export default function RaceHUD({
 
       {/* Bottom-Center: F1 Broadcast Pit Stop Console & Post-Release Timing Toast */}
       {telemetry &&
-        !replayActive &&
         telemetry.podiumCeremonyMode === 'none' &&
         telemetry.racePhase !== 'finished' &&
         telemetry.racePhase !== 'dnf' &&
@@ -1354,7 +1323,6 @@ export default function RaceHUD({
           showLeaderboard={showLeaderboard}
           paused={paused}
           inActivePlay={
-            !replayActive &&
             !finishSummary &&
             !dnfSummary &&
             !showPostRaceAnalytics &&
@@ -1423,8 +1391,8 @@ export default function RaceHUD({
           </div>
         )}
 
-      {/* Top-Right (Desktop Only): Camera Mode Switcher, Replay, Pit Toggle, Mute & Pause */}
-      {!deviceMode.isTouchDevice && (telemetry?.podiumCeremonyMode === 'none' || isMultiplayer) && !replayActive && (
+      {/* Top-Right (Desktop Only): Camera Mode Switcher, Pit Toggle, Mute & Pause */}
+      {!deviceMode.isTouchDevice && (telemetry?.podiumCeremonyMode === 'none' || isMultiplayer) && (
         <div className="absolute top-4 right-4 z-10 flex items-center gap-2">
           <div className="bg-[#0B0D11]/88 border border-white/12 rounded-lg p-1 flex items-center gap-1">
             <Camera className="w-3.5 h-3.5 text-slate-400 mx-1.5" />
@@ -1442,23 +1410,6 @@ export default function RaceHUD({
               </button>
             ))}
           </div>
-
-          {!isMultiplayer && (
-            <button
-              onClick={() => engineRef.current?.enterReplay()}
-              disabled={!replayStatus || replayStatus.durationSec < 0.5}
-              className={`px-3 py-2 rounded-lg border text-xs font-semibold flex items-center gap-1.5 transition-colors ${
-                replayStatus && replayStatus.durationSec >= 0.5
-                  ? 'bg-[#0B0D11]/88 border-cyan-500/40 text-cyan-200 hover:border-cyan-300 hover:text-white cursor-pointer'
-                  : 'bg-[#0B0D11]/60 border-white/10 text-slate-500 cursor-not-allowed'
-              }`}
-              title="Watch 30s Instant Replay (H)"
-            >
-              <Film className="w-3.5 h-3.5 text-cyan-400" />
-              Replay
-              <span className="font-mono text-[10px] text-slate-400">H</span>
-            </button>
-          )}
 
           <button
             onClick={() => setShowLeaderboard((v) => !v)}
@@ -1803,8 +1754,7 @@ export default function RaceHUD({
       {!deviceMode.isTouchDevice &&
         telemetry &&
         telemetry.podiumCeremonyMode === 'none' &&
-        telemetry.racePhase !== 'dnf' &&
-        !replayActive && (
+        telemetry.racePhase !== 'dnf' && (
         <div className="pointer-events-none absolute bottom-4 left-4 z-10 flex items-end gap-3">
           {/* Track Minimap with Pit Lane Loop, Entry Gate & Team Pit Box */}
           <div className="bg-[#0B0D11]/88 border border-white/12 rounded-lg p-2">
@@ -2076,8 +2026,7 @@ export default function RaceHUD({
       {!deviceMode.isTouchDevice &&
         telemetry &&
         telemetry.podiumCeremonyMode === 'none' &&
-        telemetry.racePhase !== 'dnf' &&
-        !replayActive && (
+        telemetry.racePhase !== 'dnf' && (
         <div className="pointer-events-none absolute bottom-4 right-4 z-10 bg-[#090B10]/94 border border-[#D4AF37]/30 border-t-2 border-t-[#E10600]/90 rounded-xl px-5 py-3.5 w-80 space-y-2.5 shadow-[0_14px_36px_rgba(0,0,0,0.65)]">
           {/* 15-LED Shift Light Bar */}
           <div className="flex items-center gap-1">
@@ -2166,147 +2115,8 @@ export default function RaceHUD({
         </div>
       )}
 
-      {/* 30-Second Instant Replay Broadcast Director Dock */}
-      {replayActive && replayStatus && (
-        <div className="absolute inset-x-0 bottom-5 z-30 flex justify-center px-4">
-          <div className="w-full max-w-4xl bg-[#0B0D11]/94 border border-cyan-500/45 rounded-xl px-5 py-3.5 shadow-2xl space-y-2.5">
-            <div className="flex flex-wrap items-center justify-between gap-3">
-              <div className="flex items-center gap-2.5">
-                <span className="px-2 py-0.5 rounded bg-[#E10600] text-white font-mono text-[10px] font-bold uppercase tracking-wider">
-                  Instant Replay
-                </span>
-                <span className="font-mono text-xs text-cyan-300 tabular-nums font-semibold">
-                  -{(replayStatus.durationSec - replayStatus.cursorSec).toFixed(1)}s /{' '}
-                  {replayStatus.durationSec.toFixed(1)}s
-                </span>
-                <span className="font-mono text-[11px] text-slate-400 tabular-nums">
-                  (Race {replayStatus.replayRaceTimeSec.toFixed(1)}s)
-                </span>
-              </div>
-
-              {replayStatus.highlights.length > 0 && (
-                <div className="flex flex-wrap items-center gap-1.5">
-                  {replayStatus.highlights.map((hl) => (
-                    <button
-                      key={hl.id}
-                      type="button"
-                      onClick={() => engineRef.current?.jumpToReplayHighlight(hl.id)}
-                      className={`px-2 py-1 rounded border text-[10px] font-mono cursor-pointer transition-colors ${
-                        hl.kind === 'incident'
-                          ? 'bg-red-950/60 border-red-500/45 text-red-200 hover:border-red-400'
-                          : hl.kind === 'fastest'
-                            ? 'bg-purple-950/60 border-purple-400/45 text-purple-200 hover:border-purple-300'
-                            : 'bg-cyan-950/60 border-cyan-400/45 text-cyan-200 hover:border-cyan-300'
-                      }`}
-                    >
-                      {hl.label}
-                    </button>
-                  ))}
-                </div>
-              )}
-
-              <button
-                type="button"
-                onClick={() => engineRef.current?.exitReplay()}
-                className="px-3.5 py-1.5 rounded-md bg-[#E10600] hover:bg-[#c50500] text-white text-xs font-semibold uppercase tracking-wide cursor-pointer whitespace-nowrap"
-              >
-                Exit Replay (H)
-              </button>
-            </div>
-
-            <div className="flex items-center gap-3">
-              <button
-                type="button"
-                onClick={() => engineRef.current?.seekReplay(Math.max(0, replayStatus.cursorSec - 5))}
-                className="p-1.5 rounded bg-[#1B202C] hover:bg-[#252c3b] border border-white/15 text-slate-200 cursor-pointer"
-                title="Rewind 5s"
-              >
-                <Rewind className="w-3.5 h-3.5" />
-              </button>
-              <button
-                type="button"
-                onClick={() => engineRef.current?.setReplayPlaying(!replayStatus.playing)}
-                className="p-1.5 rounded bg-[#E10600] hover:bg-[#c50500] text-white cursor-pointer"
-                title={replayStatus.playing ? 'Pause Replay' : 'Play Replay'}
-              >
-                {replayStatus.playing ? (
-                  <Pause className="w-3.5 h-3.5" />
-                ) : (
-                  <Play className="w-3.5 h-3.5" />
-                )}
-              </button>
-              <button
-                type="button"
-                onClick={() =>
-                  engineRef.current?.seekReplay(
-                    Math.min(replayStatus.durationSec, replayStatus.cursorSec + 5)
-                  )
-                }
-                className="p-1.5 rounded bg-[#1B202C] hover:bg-[#252c3b] border border-white/15 text-slate-200 cursor-pointer"
-                title="Forward 5s"
-              >
-                <FastForward className="w-3.5 h-3.5" />
-              </button>
-
-              <input
-                type="range"
-                min={0}
-                max={Math.max(0.1, replayStatus.durationSec)}
-                step={0.05}
-                value={replayStatus.cursorSec}
-                onChange={(e) => engineRef.current?.seekReplay(Number(e.target.value))}
-                className="flex-1 accent-cyan-400 cursor-pointer"
-              />
-            </div>
-
-            <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono">
-              <div className="flex items-center gap-1 bg-[#131720] border border-white/12 rounded p-0.5">
-                {([0.25, 0.5, 1, 2] as const).map((spd) => (
-                  <button
-                    key={spd}
-                    type="button"
-                    onClick={() => engineRef.current?.setReplaySpeed(spd)}
-                    className={`px-2 py-0.5 rounded cursor-pointer transition-colors ${
-                      replayStatus.speed === spd
-                        ? 'bg-cyan-500 text-black font-bold'
-                        : 'text-slate-300 hover:text-white'
-                    }`}
-                  >
-                    {spd}x
-                  </button>
-                ))}
-              </div>
-
-              <div className="flex items-center gap-1 bg-[#131720] border border-white/12 rounded p-0.5">
-                {(
-                  [
-                    { id: 'tv', label: 'TV Cam' },
-                    { id: 'helicopter', label: 'Helicopter' },
-                    { id: 'chase', label: 'Chase' },
-                    { id: 'cockpit', label: 'Cockpit' },
-                  ] as const
-                ).map((cam) => (
-                  <button
-                    key={cam.id}
-                    type="button"
-                    onClick={() => engineRef.current?.setReplayCamMode(cam.id)}
-                    className={`px-2.5 py-0.5 rounded cursor-pointer transition-colors ${
-                      replayStatus.camMode === cam.id
-                        ? 'bg-[#E10600] text-white font-semibold'
-                        : 'text-slate-300 hover:text-white'
-                    }`}
-                  >
-                    {cam.label}
-                  </button>
-                ))}
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
-
       {/* Pause Overlay */}
-      {paused && !finishSummary && !dnfSummary && !replayActive && (
+      {paused && !finishSummary && !dnfSummary && (
         <div className="absolute inset-0 z-30 bg-[#0B0D11]/85 flex items-center justify-center p-6">
           <div className="w-full max-w-md bg-[#131720] border border-white/15 rounded-xl p-6 space-y-4">
             <h2 className="font-display text-2xl font-bold text-white">
@@ -2383,20 +2193,6 @@ export default function RaceHUD({
                   ))}
                 </div>
               </div>
-            )}
-
-            {!isMultiplayer && replayStatus && replayStatus.durationSec >= 0.5 && (
-              <button
-                onClick={() => {
-                  setPaused(false);
-                  engineRef.current?.setPaused(false);
-                  engineRef.current?.enterReplay();
-                }}
-                className="w-full py-2 px-3 bg-[#1B202C] hover:bg-[#252c3b] border border-cyan-500/45 text-cyan-200 text-xs font-semibold uppercase rounded-md cursor-pointer flex items-center justify-center gap-2"
-              >
-                <Film className="w-3.5 h-3.5" />
-                Watch 30s Instant Replay
-              </button>
             )}
 
             <div className="flex items-center gap-3 pt-2">

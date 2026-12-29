@@ -12,8 +12,6 @@ import type {
   RaceIncidentEntry,
   RaceLaunchConfig,
   RadioTransmission,
-  ReplayHighlightBookmark,
-  ReplayStatusSnapshot,
   SectorStatus,
   SpectateTargetInfo,
   StewardBanner,
@@ -150,17 +148,6 @@ interface RacerAgent {
   hasPrevPose?: boolean;
   cachedAiInputs?: PhysicsInputs;
   detachedMask?: number;
-}
-
-const REPLAY_CAPACITY = 600; // 30s @ 20Hz
-const REPLAY_STEP_SEC = 0.05;
-const REPLAY_STRIDE = 14; // x,y,z,heading,roadPitch,roadRoll,steer,wheelSpin,suspPitch,suspRoll,drs,brakeHeat,retired,sampleIdx
-
-interface ReplayFrame {
-  valid: boolean;
-  raceElapsed: number;
-  carCount: number;
-  carData: Float32Array;
 }
 
 interface DebrisParticle {
@@ -416,6 +403,11 @@ export class RaceEngine {
   private sprayVelocities: Float32Array = new Float32Array(240 * 3);
   private sprayCursor = 0;
   private sprayActive = false;
+  private skidMesh: THREE.InstancedMesh | null = null;
+  private skidCursor = 0;
+  private skidMatDummy = new THREE.Object3D();
+  private skidColorTmp = new THREE.Color();
+  private speedBlurActive = false;
   private sparkPoints!: THREE.Points;
   private sparkPositions!: Float32Array;
   private sparkVelocities: Float32Array = new Float32Array(220 * 3);
@@ -474,39 +466,9 @@ export class RaceEngine {
   private broadcastAnchor = new THREE.Vector3();
   private broadcastSampleIdx = -999;
 
-  // Zero-allocation 30-second Instant Replay & Overtake Highlights ring buffer
-  private replayBuffer: ReplayFrame[] = [];
-  private replayHead = 0;
-  private replayCount = 0;
-  private replaySampleAccum = 0;
-  private replayActive = false;
-  private replayPlaying = false;
-  private replaySpeed: 0.25 | 0.5 | 1 | 2 = 1;
-  private replayCamMode: 'tv' | 'helicopter' | 'chase' | 'cockpit' = 'tv';
-  private replayCursorSec = 0;
-  private replayTracksideIdx = -999;
-  private replayTracksideAnchor = new THREE.Vector3();
-  private replayHighlights: ReplayHighlightBookmark[] = [];
-  private replayHighlightSeq = 0;
   private prevPlayerRacePos = 0;
   private lastOvertakeBookmarkTime = -10;
   private playerOvertakesCount = 0;
-  private replaySavedLivePoses: Array<{
-    x: number;
-    y: number;
-    z: number;
-    heading: number;
-    roadPitch: number;
-    roadRoll: number;
-    steer: number;
-    spin: number;
-    suspRoll: number;
-    suspPitch: number;
-    lockup: number;
-    drs: boolean;
-    brakeHeat: number;
-    helmetVis: boolean;
-  }> = [];
 
   // Driver-Crew Team Radio Queue
   private activeRadio: RadioTransmission | null = null;
@@ -613,9 +575,9 @@ export class RaceEngine {
     const skyMoodInit: SkyMood = circuitDef.timeOfDay ?? (isNightInit ? 'night' : 'day');
     const initSkyBg = new THREE.Color(circuitDef.skyColorClear);
     if (skyMoodInit === 'day') {
-      initSkyBg.lerp(new THREE.Color(0xc8c7c1), 0.56);
+      initSkyBg.lerp(new THREE.Color(0xc6c3bc), 0.72);
     } else if (skyMoodInit === 'golden') {
-      initSkyBg.lerp(new THREE.Color(0xc6beb0), 0.58);
+      initSkyBg.lerp(new THREE.Color(0xc4bdb0), 0.68);
     }
     this.scene.background = initSkyBg.clone();
     this.fog = new THREE.FogExp2(
@@ -634,7 +596,7 @@ export class RaceEngine {
       60,
       container.clientWidth / Math.max(1, container.clientHeight),
       0.1,
-      2600
+      2800
     );
 
     // Bright, crisp daylight, warm golden hour & floodlit night stadium lighting rig
@@ -687,7 +649,7 @@ export class RaceEngine {
     }
 
     // Procedural HDRI Atmospheric Sky & Drifting Cloud Dome (hidden automatically on Low graphics)
-    this.skyDome = createSkyDome(isNight, 1950, skyMood);
+    this.skyDome = createSkyDome(isNight, 1400, skyMood);
     this.skyDome.update(
       0,
       this.sunDirVec,
@@ -720,16 +682,6 @@ export class RaceEngine {
 
     // Apply initial Graphics Quality tier (Auto or explicit preset)
     this.applyGraphicsTier(this.resolveInitialQuality(this.assists.graphicsQuality));
-
-    // Pre-allocate 600-frame (30s @ 20Hz) replay ring buffer
-    for (let i = 0; i < REPLAY_CAPACITY; i++) {
-      this.replayBuffer.push({
-        valid: false,
-        raceElapsed: 0,
-        carCount: 0,
-        carData: new Float32Array(10 * REPLAY_STRIDE),
-      });
-    }
 
     // Spawn 10-Car Grid
     this.spawnGrid();
@@ -967,7 +919,7 @@ export class RaceEngine {
     }
   }
 
-  private renderActiveFrame(dt: number, isReplay: boolean) {
+  private renderActiveFrame(dt: number) {
     if (this.skyDome?.mesh.visible) {
       this.skyDome.mesh.position.copy(this.camera.position);
     }
@@ -1004,7 +956,7 @@ export class RaceEngine {
         nearbyCars++;
       }
     }
-    if (this.resolvedQuality === 2 && !this.isSoftwareGl && !this.paused && !isReplay) {
+    if (this.resolvedQuality === 2 && !this.isSoftwareGl && !this.paused) {
       const wantedTrim: 0 | 1 | 2 =
         nearbyCars >= 7 || this.smoothedFrameMs >= 22.0
           ? 2
@@ -1029,11 +981,17 @@ export class RaceEngine {
     const allowPostBlur = this.resolvedQuality >= 1 && !this.isSoftwareGl;
     const playerCar = this.playerAgent?.car;
     const speedKmh = playerCar ? playerCar.velocity.length() * 3.6 : 0;
+    if (!allowPostBlur || this.paused || this.racePhase !== 'racing' || playerCar?.inPitLane) {
+      this.speedBlurActive = false;
+    } else if (speedKmh >= 188) {
+      this.speedBlurActive = true;
+    } else if (speedKmh < 172) {
+      this.speedBlurActive = false;
+    }
     const drsBoost = playerCar?.drsActive ? 0.12 : 0;
-    const targetBlur =
-      !allowPostBlur || isReplay || this.paused || this.racePhase !== 'racing' || playerCar?.inPitLane
-        ? 0
-        : THREE.MathUtils.clamp((speedKmh - 180) / 145, 0, 1) + (speedKmh > 180 ? drsBoost : 0);
+    const targetBlur = this.speedBlurActive
+      ? THREE.MathUtils.clamp((speedKmh - 172) / 150, 0, 1) + drsBoost
+      : 0;
     this.currentSpeedBlur = THREE.MathUtils.damp(
       this.currentSpeedBlur,
       Math.min(1.05, targetBlur),
@@ -1042,8 +1000,8 @@ export class RaceEngine {
     );
     this.track.setPlanarReflection(null, 0);
 
-    // Direct fast single-pass render whenever speed blur is inactive (huge win below 180 km/h)
-    if (allowPostBlur && this.currentSpeedBlur > 0.015 && this.ensureHighPostAndPlanar()) {
+    // Direct fast single-pass render whenever speed blur is inactive (with hysteresis so it never flickers)
+    if (allowPostBlur && this.currentSpeedBlur > 0.02 && this.ensureHighPostAndPlanar()) {
       if (this.postPass && this.composer) {
         this.postPass.uniforms.uGodRayStrength.value = 0;
         this.postPass.uniforms.uSpeedBlur.value = this.currentSpeedBlur;
@@ -1459,16 +1417,45 @@ export class RaceEngine {
     sprayGeo.setAttribute('position', new THREE.BufferAttribute(this.sprayPositions, 3));
     const sprayMat = new THREE.PointsMaterial({
       map: this.sprayTexture,
-      color: 0xcbd5e1,
-      size: 0.72,
+      color: 0xd8e2ec,
+      size: 1.55,
       transparent: true,
-      opacity: 0.34,
+      opacity: 0.48,
       depthWrite: false,
     });
     this.sprayPoints = new THREE.Points(sprayGeo, sprayMat);
     this.sprayPoints.frustumCulled = false;
     this.sprayPoints.visible = false;
     this.scene.add(this.sprayPoints);
+
+    // Pooled instanced tire skid & wet aquaplaning displacement marks (zero per-frame alloc)
+    const skidGeo = new THREE.PlaneGeometry(0.46, 2.35);
+    skidGeo.rotateX(-Math.PI / 2);
+    const skidMat = new THREE.MeshBasicMaterial({
+      color: 0xffffff,
+      transparent: true,
+      opacity: 0.54,
+      depthWrite: false,
+      polygonOffset: true,
+      polygonOffsetFactor: -3,
+      polygonOffsetUnits: -3,
+    });
+    const skidCount = 380;
+    this.skidMesh = new THREE.InstancedMesh(skidGeo, skidMat, skidCount);
+    this.skidMesh.frustumCulled = false;
+    this.skidMesh.renderOrder = 1;
+    this.skidMatDummy.position.set(0, -9999, 0);
+    this.skidMatDummy.scale.set(1, 1, 1);
+    this.skidMatDummy.rotation.set(0, 0, 0);
+    this.skidMatDummy.updateMatrix();
+    this.skidColorTmp.setHex(0x1b2029);
+    for (let i = 0; i < skidCount; i++) {
+      this.skidMesh.setMatrixAt(i, this.skidMatDummy.matrix);
+      this.skidMesh.setColorAt(i, this.skidColorTmp);
+    }
+    this.skidMesh.instanceMatrix.needsUpdate = true;
+    if (this.skidMesh.instanceColor) this.skidMesh.instanceColor.needsUpdate = true;
+    this.scene.add(this.skidMesh);
 
     // Dedicated Titanium Skid-Plank Sparks (additive hot amber-orange glow)
     const sparkCanvas = document.createElement('canvas');
@@ -2153,331 +2140,6 @@ export class RaceEngine {
     }
   }
 
-  private recordHighlight(
-    label: string,
-    timeSec: number,
-    kind: ReplayHighlightBookmark['kind']
-  ) {
-    this.replayHighlightSeq += 1;
-    this.replayHighlights.unshift({
-      id: this.replayHighlightSeq,
-      label,
-      timeSec,
-      kind,
-    });
-    if (this.replayHighlights.length > 10) {
-      this.replayHighlights.length = 10;
-    }
-  }
-
-  private getReplayBounds(): { minTime: number; maxTime: number; duration: number; startSlot: number } {
-    if (this.replayCount === 0) {
-      return { minTime: 0, maxTime: 0, duration: 0, startSlot: 0 };
-    }
-    const startSlot =
-      (this.replayHead - this.replayCount + REPLAY_CAPACITY) % REPLAY_CAPACITY;
-    const newestSlot =
-      (this.replayHead - 1 + REPLAY_CAPACITY) % REPLAY_CAPACITY;
-    const minTime = this.replayBuffer[startSlot].raceElapsed;
-    const maxTime = this.replayBuffer[newestSlot].raceElapsed;
-    return {
-      minTime,
-      maxTime,
-      duration: Math.max(0, maxTime - minTime),
-      startSlot,
-    };
-  }
-
-  private recordReplayFrame() {
-    const slot = this.replayBuffer[this.replayHead];
-    slot.valid = true;
-    slot.raceElapsed = this.raceElapsed;
-    const count = Math.min(10, this.racers.length);
-    slot.carCount = count;
-    const data = slot.carData;
-    for (let i = 0; i < count; i++) {
-      const r = this.racers[i];
-      const c = r.car;
-      const base = i * REPLAY_STRIDE;
-      data[base] = c.position.x;
-      data[base + 1] = c.position.y;
-      data[base + 2] = c.position.z;
-      data[base + 3] = c.heading;
-      data[base + 4] = c.roadPitch;
-      data[base + 5] = c.roadRoll;
-      data[base + 6] = c.steerAngle;
-      data[base + 7] = c.velocity.length();
-      data[base + 8] = c.suspensionPitch;
-      data[base + 9] = c.suspensionRoll;
-      data[base + 10] = c.drsActive ? 1 : 0;
-      data[base + 11] = c.brakeHeat;
-      data[base + 12] = c.retired ? 1 : 0;
-      data[base + 13] = c.lastSampleIdx;
-    }
-    this.replayHead = (this.replayHead + 1) % REPLAY_CAPACITY;
-    if (this.replayCount < REPLAY_CAPACITY) {
-      this.replayCount += 1;
-    }
-  }
-
-  private applyReplayPose(cursorSec: number, dt: number) {
-    const bounds = this.getReplayBounds();
-    if (this.replayCount < 2) return;
-
-    const clampedCursor = THREE.MathUtils.clamp(cursorSec, 0, bounds.duration);
-    const targetRaceTime = bounds.minTime + clampedCursor;
-
-    // Locate bracketing frame indices via linear walk over <= 600 items (fast, zero-alloc)
-    let idxA = bounds.startSlot;
-    let idxB = bounds.startSlot;
-    for (let i = 0; i < this.replayCount; i++) {
-      const sIdx = (bounds.startSlot + i) % REPLAY_CAPACITY;
-      const f = this.replayBuffer[sIdx];
-      if (f.raceElapsed <= targetRaceTime) {
-        idxA = sIdx;
-        idxB = (bounds.startSlot + Math.min(i + 1, this.replayCount - 1)) % REPLAY_CAPACITY;
-      } else {
-        break;
-      }
-    }
-
-    const fA = this.replayBuffer[idxA];
-    const fB = this.replayBuffer[idxB];
-    const span = Math.max(1e-4, fB.raceElapsed - fA.raceElapsed);
-    const alpha = idxA === idxB ? 0 : THREE.MathUtils.clamp((targetRaceTime - fA.raceElapsed) / span, 0, 1);
-
-    const count = Math.min(this.racers.length, fA.carCount);
-    const dA = fA.carData;
-    const dB = fB.carData;
-
-    let playerX = 0;
-    let playerY = 0;
-    let playerZ = 0;
-    let playerH = 0;
-    let playerPitch = 0;
-    let playerRoll = 0;
-    let playerSpd = 0;
-    let playerSampleIdx = 0;
-
-    for (let i = 0; i < count; i++) {
-      const r = this.racers[i];
-      const base = i * REPLAY_STRIDE;
-
-      const x = THREE.MathUtils.lerp(dA[base], dB[base], alpha);
-      const y = THREE.MathUtils.lerp(dA[base + 1], dB[base + 1], alpha);
-      const z = THREE.MathUtils.lerp(dA[base + 2], dB[base + 2], alpha);
-
-      const hDiff = wrapAngleRad(dB[base + 3] - dA[base + 3]);
-      const heading = dA[base + 3] + hDiff * alpha;
-
-      const roadPitch = THREE.MathUtils.lerp(dA[base + 4], dB[base + 4], alpha);
-      const roadRoll = THREE.MathUtils.lerp(dA[base + 5], dB[base + 5], alpha);
-      const steer = THREE.MathUtils.lerp(dA[base + 6], dB[base + 6], alpha);
-      const spdMs = THREE.MathUtils.lerp(dA[base + 7], dB[base + 7], alpha);
-      const suspPitch = THREE.MathUtils.lerp(dA[base + 8], dB[base + 8], alpha);
-      const suspRoll = THREE.MathUtils.lerp(dA[base + 9], dB[base + 9], alpha);
-      const drs = dA[base + 10] > 0.5;
-      const brakeHeat = THREE.MathUtils.lerp(dA[base + 11], dB[base + 11], alpha);
-
-      r.rig.root.position.set(x, y, z);
-      r.rig.root.rotation.order = 'YXZ';
-      r.rig.root.rotation.set(roadPitch, heading, roadRoll, 'YXZ');
-      const frontSpinDelta = this.replayPlaying ? (spdMs / CAR_FRONT_WHEEL_RADIUS) * dt * this.replaySpeed : 0;
-      const rearSpinDelta = this.replayPlaying ? (spdMs / CAR_REAR_WHEEL_RADIUS) * dt * this.replaySpeed : 0;
-      r.rig.setSteerAndSpin(steer, frontSpinDelta, suspRoll, suspPitch, 0, rearSpinDelta);
-      r.rig.setDrsOpen(drs, dt);
-      r.rig.setBrakeGlow(brakeHeat);
-      const hideCockpitBlockers = r.isPlayer && this.replayCamMode === 'cockpit';
-      r.rig.helmetGroup.visible = !hideCockpitBlockers;
-      r.rig.haloGroup.visible = true;
-
-      if (r.isPlayer) {
-        playerX = x;
-        playerY = y;
-        playerZ = z;
-        playerH = heading;
-        playerPitch = roadPitch;
-        playerRoll = roadRoll;
-        playerSpd = spdMs;
-        playerSampleIdx = Math.round(dA[base + 13]) % this.track.samples.length;
-      }
-    }
-
-    // Update Broadcast Replay Camera
-    const sinH = Math.sin(playerH);
-    const cosH = Math.cos(playerH);
-    _v1.set(-sinH, 0, -cosH);
-    _v2.set(cosH, 0, -sinH);
-
-    if (this.replayCamMode === 'cockpit') {
-      const cosP = Math.cos(playerPitch);
-      const sinP = Math.sin(playerPitch);
-      _v3.set(-sinH * cosP, sinP, -cosH * cosP);
-      _camPos.set(playerX + sinH * 0.11, playerY + 1.04, playerZ + cosH * 0.11);
-      _camTarget.copy(_camPos).addScaledVector(_v3, 22);
-      _camTarget.y -= 1.24;
-      this.camera.position.copy(_camPos);
-      this.camera.lookAt(_camTarget);
-      this.camera.rotateZ(playerRoll * 0.72);
-      this.currentCamFov = THREE.MathUtils.damp(this.currentCamFov, 72, 8, dt);
-    } else if (this.replayCamMode === 'helicopter') {
-      const orbitAngle = clampedCursor * 0.32;
-      _camPos.set(
-        playerX + Math.sin(orbitAngle) * 16.5,
-        playerY + 11.5,
-        playerZ + Math.cos(orbitAngle) * 16.5
-      );
-      _camTarget.set(playerX, playerY + 0.55, playerZ);
-      this.camera.position.lerp(_camPos, 1 - Math.exp(-8 * dt));
-      this.camera.lookAt(_camTarget);
-      this.currentCamFov = THREE.MathUtils.damp(this.currentCamFov, 46, 6, dt);
-    } else if (this.replayCamMode === 'chase') {
-      const speedKmh = playerSpd * 3.6;
-      const dist = 6.2 + (speedKmh / 350) * 1.2;
-      _camPos.set(playerX - _v1.x * dist, playerY + 2.35, playerZ - _v1.z * dist);
-      _camTarget.set(playerX + _v1.x * 9, playerY + 0.85, playerZ + _v1.z * 9);
-      this.camera.position.lerp(_camPos, 1 - Math.exp(-12 * dt));
-      this.camera.lookAt(_camTarget);
-      this.currentCamFov = THREE.MathUtils.damp(this.currentCamFov, 63, 6, dt);
-    } else {
-      // Broadcast Trackside Telephoto Cam jumping smoothly along corners
-      const total = this.track.samples.length;
-      const fwdDelta =
-        this.replayTracksideIdx >= 0
-          ? (this.replayTracksideIdx - playerSampleIdx + total) % total
-          : 999;
-      if (this.replayTracksideIdx < 0 || (fwdDelta > 95 && fwdDelta < total - 18)) {
-        const nextIdx = (playerSampleIdx + 36) % total;
-        this.replayTracksideIdx = nextIdx;
-        const sp = this.track.samples[nextIdx];
-        const sideSign = nextIdx % 2 === 0 ? 1 : -1;
-        const latDist = Math.min(sp.wallDist - 1.2, sp.halfWidth + 6.4);
-        this.replayTracksideAnchor
-          .copy(sp.point)
-          .addScaledVector(sp.right, sideSign * latDist);
-        this.replayTracksideAnchor.y += 2.2;
-        this.camera.position.copy(this.replayTracksideAnchor);
-      }
-      _camTarget.set(playerX, playerY + 0.55, playerZ);
-      const dist = this.camera.position.distanceTo(_camTarget);
-      this.camera.lookAt(_camTarget);
-      this.currentCamFov = THREE.MathUtils.clamp(44 - (dist - 12) * 0.25, 28, 44);
-    }
-
-    if (Math.abs(this.camera.fov - this.currentCamFov) > 0.05) {
-      this.camera.fov = this.currentCamFov;
-      this.camera.updateProjectionMatrix();
-    }
-    this.sunLight.position.set(playerX + 120, playerY + 180, playerZ + 90);
-    this.sunLight.target.position.set(playerX, playerY, playerZ);
-  }
-
-  public enterReplay(targetRaceTimeSec?: number) {
-    if (this.disposed || this.replayCount < 2 || this.replayActive) return;
-    this.replaySavedLivePoses = this.racers.map((r) => ({
-      x: r.rig.root.position.x,
-      y: r.rig.root.position.y,
-      z: r.rig.root.position.z,
-      heading: r.car.heading,
-      roadPitch: r.car.roadPitch,
-      roadRoll: r.car.roadRoll,
-      steer: r.car.steerAngle,
-      spin: r.car.wheelSpinAccum,
-      suspRoll: r.car.suspensionRoll,
-      suspPitch: r.car.suspensionPitch,
-      lockup: r.car.frontLockupFactor,
-      drs: r.car.drsActive,
-      brakeHeat: r.car.brakeHeat,
-      helmetVis: r.rig.helmetGroup.visible,
-    }));
-
-    const bounds = this.getReplayBounds();
-    this.replayActive = true;
-    this.replayPlaying = true;
-    this.replaySpeed = 1;
-    this.replayTracksideIdx = -999;
-    if (typeof targetRaceTimeSec === 'number') {
-      this.replayCursorSec = THREE.MathUtils.clamp(
-        targetRaceTimeSec - bounds.minTime - 3.0,
-        0,
-        Math.max(0, bounds.duration - 0.2)
-      );
-    } else {
-      this.replayCursorSec = Math.max(0, bounds.duration - Math.min(8, bounds.duration));
-    }
-    this.applyReplayPose(this.replayCursorSec, 0.016);
-    this.emitTelemetry(this.inputManager.poll(this.assists, 0.016, 0));
-  }
-
-  public exitReplay() {
-    if (!this.replayActive) return;
-    this.replayActive = false;
-    this.replayPlaying = false;
-    this.racers.forEach((r, i) => {
-      const saved = this.replaySavedLivePoses[i];
-      if (!saved) return;
-      r.rig.root.position.set(saved.x, saved.y, saved.z);
-      r.rig.root.rotation.order = 'YXZ';
-      r.rig.root.rotation.set(saved.roadPitch, saved.heading, saved.roadRoll, 'YXZ');
-      r.rig.setSteerAndSpin(saved.steer, 0, saved.suspRoll, saved.suspPitch, saved.lockup);
-      r.rig.setDrsOpen(saved.drs, 0.016);
-      r.rig.setBrakeGlow(saved.brakeHeat);
-      r.rig.helmetGroup.visible = saved.helmetVis;
-    });
-    this.replaySavedLivePoses.length = 0;
-    this.resetPhysicsInterpolation();
-    this.camInitialized = false;
-    this.emitTelemetry(this.inputManager.poll(this.assists, 0.016, 0));
-  }
-
-  public setReplayPlaying(playing: boolean) {
-    if (!this.replayActive) return;
-    const bounds = this.getReplayBounds();
-    if (playing && this.replayCursorSec >= bounds.duration - 0.05) {
-      this.replayCursorSec = 0;
-    }
-    this.replayPlaying = playing;
-    this.emitTelemetry(this.inputManager.poll(this.assists, 0.016, 0));
-  }
-
-  public setReplaySpeed(speed: 0.25 | 0.5 | 1 | 2) {
-    this.replaySpeed = speed;
-    this.emitTelemetry(this.inputManager.poll(this.assists, 0.016, 0));
-  }
-
-  public setReplayCamMode(mode: 'tv' | 'helicopter' | 'chase' | 'cockpit') {
-    this.replayCamMode = mode;
-    this.replayTracksideIdx = -999;
-    this.emitTelemetry(this.inputManager.poll(this.assists, 0.016, 0));
-  }
-
-  public seekReplay(cursorSec: number) {
-    if (!this.replayActive) return;
-    const bounds = this.getReplayBounds();
-    this.replayCursorSec = THREE.MathUtils.clamp(cursorSec, 0, bounds.duration);
-    this.applyReplayPose(this.replayCursorSec, 0.016);
-    this.emitTelemetry(this.inputManager.poll(this.assists, 0.016, 0));
-  }
-
-  public jumpToReplayHighlight(highlightId: number) {
-    const item = this.replayHighlights.find((h) => h.id === highlightId);
-    if (!item) return;
-    if (!this.replayActive) {
-      this.enterReplay(item.timeSec);
-      return;
-    }
-    const bounds = this.getReplayBounds();
-    this.replayCursorSec = THREE.MathUtils.clamp(
-      item.timeSec - bounds.minTime - 3.0,
-      0,
-      Math.max(0, bounds.duration - 0.2)
-    );
-    this.replayPlaying = true;
-    this.replayTracksideIdx = -999;
-    this.applyReplayPose(this.replayCursorSec, 0.016);
-    this.emitTelemetry(this.inputManager.poll(this.assists, 0.016, 0));
-  }
-
   public cycleSpectateTarget(delta: -1 | 1) {
     if (!this.isSpectatingMode() || this.racers.length === 0) return;
     if (this.racePhase === 'dnf' && this.dnfSpectateLockSec > 0) return;
@@ -3133,16 +2795,47 @@ export class RaceEngine {
     const idx = this.sprayCursor * 3;
     const sinH = Math.sin(heading);
     const cosH = Math.cos(heading);
-    this.sprayPositions[idx] = pos.x + sinH * 2.1 + (Math.random() - 0.5) * 1.1;
-    this.sprayPositions[idx + 1] = pos.y + 0.25;
-    this.sprayPositions[idx + 2] = pos.z + cosH * 2.1 + (Math.random() - 0.5) * 1.1;
+    this.sprayPositions[idx] = pos.x + sinH * 2.2 + (Math.random() - 0.5) * 1.35;
+    this.sprayPositions[idx + 1] = pos.y + 0.32 + Math.random() * 0.24;
+    this.sprayPositions[idx + 2] = pos.z + cosH * 2.2 + (Math.random() - 0.5) * 1.35;
 
-    this.sprayVelocities[idx] = (Math.random() - 0.5) * 2.4;
-    this.sprayVelocities[idx + 1] = isSpark ? 3.5 : 1.8 + Math.random() * 2.2;
-    this.sprayVelocities[idx + 2] = (Math.random() - 0.5) * 2.4;
+    this.sprayVelocities[idx] = sinH * (2.6 + Math.random() * 2.2) + (Math.random() - 0.5) * 2.8;
+    this.sprayVelocities[idx + 1] = isSpark ? 3.5 : 2.3 + Math.random() * 2.4;
+    this.sprayVelocities[idx + 2] = cosH * (2.6 + Math.random() * 2.2) + (Math.random() - 0.5) * 2.8;
     this.sprayCursor = (this.sprayCursor + 1) % 240;
     this.sprayActive = true;
     this.sprayPoints.visible = true;
+  }
+
+  private stampTireSkid(
+    pos: THREE.Vector3,
+    heading: number,
+    isFront: boolean,
+    isWet: boolean,
+    scaleLen = 1.0
+  ) {
+    if (!this.skidMesh) return;
+    const sinH = Math.sin(heading);
+    const cosH = Math.cos(heading);
+    const axleZ = isFront ? -1.62 : 1.56;
+    const total = this.skidMesh.count;
+    this.skidColorTmp.setHex(isWet ? 0x161c26 : 0x1e2024);
+    for (let s = -1; s <= 1; s += 2) {
+      const sideX = s * 0.89;
+      this.skidMatDummy.position.set(
+        pos.x + sinH * axleZ + cosH * sideX,
+        pos.y + 0.032,
+        pos.z + cosH * axleZ - sinH * sideX
+      );
+      this.skidMatDummy.rotation.set(0, heading, 0);
+      this.skidMatDummy.scale.set(isWet ? 1.18 : 0.94, 1, scaleLen);
+      this.skidMatDummy.updateMatrix();
+      this.skidMesh.setMatrixAt(this.skidCursor, this.skidMatDummy.matrix);
+      this.skidMesh.setColorAt(this.skidCursor, this.skidColorTmp);
+      this.skidCursor = (this.skidCursor + 1) % total;
+    }
+    this.skidMesh.instanceMatrix.needsUpdate = true;
+    if (this.skidMesh.instanceColor) this.skidMesh.instanceColor.needsUpdate = true;
   }
 
   private emitSparks(pos: THREE.Vector3, heading: number, vel: THREE.Vector3, count = 4) {
@@ -3319,9 +3012,9 @@ export class RaceEngine {
       const skyMood: SkyMood = circuitDef.timeOfDay ?? (isNightMood ? 'night' : 'day');
       _skyColorA.set(circuitDef.skyColorClear);
       if (skyMood === 'day') {
-        _skyColorA.lerp(_skyColorB.setHex(0xc8c7c1), 0.56);
+        _skyColorA.lerp(_skyColorB.setHex(0xc6c3bc), 0.72);
       } else if (skyMood === 'golden') {
-        _skyColorA.lerp(_skyColorB.setHex(0xc6beb0), 0.58);
+        _skyColorA.lerp(_skyColorB.setHex(0xc4bdb0), 0.68);
       }
       _skyColorB.set(circuitDef.skyColorRain);
       _skyColorA.lerp(_skyColorB, weatherMix);
@@ -4627,11 +4320,6 @@ export class RaceEngine {
                       'cleared',
                       `${aiSide.code} +${aiPenSec}s for contact (NFA)`
                     );
-                    this.recordHighlight(
-                      `Contact by ${aiSide.code} (NFA)`,
-                      this.raceElapsed,
-                      'incident'
-                    );
                     this.pushRadio(
                       'engineer',
                       'RACE ENGINEER',
@@ -4648,11 +4336,6 @@ export class RaceEngine {
                       'penalty',
                       `+${penSec}s Rear-end w/ ${aiSide.code}`
                     );
-                    this.recordHighlight(
-                      `Contact w/ ${aiSide.code} (+${penSec}s)`,
-                      this.raceElapsed,
-                      'incident'
-                    );
                     this.pushRadio(
                       'engineer',
                       'RACE ENGINEER',
@@ -4667,11 +4350,6 @@ export class RaceEngine {
                       5,
                       'penalty',
                       `+5s Unsafe move w/ ${aiSide.code}`
-                    );
-                    this.recordHighlight(
-                      `Contact w/ ${aiSide.code} (+5s)`,
-                      this.raceElapsed,
-                      'incident'
                     );
                     this.pushRadio(
                       'engineer',
@@ -5078,15 +4756,6 @@ export class RaceEngine {
               weatherPhase: this.weatherPhase,
             });
             this.playerCurrentLapTopSpeedKmh = 0;
-          }
-          if (agent.isPlayer && (agent.bestLapTime === lapTime || this.config.mode === 'qualifying')) {
-            if (agent.bestLapTime === lapTime && this.raceElapsed > 15) {
-              this.recordHighlight(
-                `Personal Best ${lapTime.toFixed(2)}s`,
-                Math.max(0, this.raceElapsed - 1.5),
-                'fastest'
-              );
-            }
           }
         }
         agent.currentLapStartTime = this.raceElapsed;
@@ -5783,9 +5452,8 @@ export class RaceEngine {
         ? (qualifyingGrid.find((g) => g.isPlayer)?.position ?? 10)
         : (mappedStandings.find((s) => s.isPlayer)?.position ?? playerPosIdx + 1);
 
-    // Detect clean race overtakes for Highlight Bookmarks
+    // Track clean race overtakes count
     if (
-      !this.replayActive &&
       this.racePhase === 'racing' &&
       this.raceElapsed > 3.2 &&
       !this.playerAgent.pitting &&
@@ -5801,11 +5469,6 @@ export class RaceEngine {
         if (passed && !passed.pitting && !passed.retired) {
           this.playerOvertakesCount += Math.min(2, this.prevPlayerRacePos - playerStandingPos);
           this.lastOvertakeBookmarkTime = this.raceElapsed;
-          this.recordHighlight(
-            `Overtake P${playerStandingPos} on ${passed.code}`,
-            this.raceElapsed,
-            'overtake'
-          );
         }
       }
       this.prevPlayerRacePos = playerStandingPos;
@@ -5946,21 +5609,6 @@ export class RaceEngine {
       qualiStage,
       qualiCutlinePos,
       rivalDriverCode: this.config.rivalDriverCode ?? null,
-      replayStatus: (() => {
-        const bounds = this.getReplayBounds();
-        return {
-          active: this.replayActive,
-          playing: this.replayPlaying,
-          speed: this.replaySpeed,
-          camMode: this.replayCamMode,
-          cursorSec: Number(this.replayCursorSec.toFixed(2)),
-          durationSec: Number(bounds.duration.toFixed(2)),
-          replayRaceTimeSec: Number((bounds.minTime + this.replayCursorSec).toFixed(2)),
-          highlights: this.replayHighlights.filter(
-            (h) => h.timeSec >= bounds.minTime && h.timeSec <= bounds.maxTime
-          ),
-        } satisfies ReplayStatusSnapshot;
-      })(),
       lap: Math.min(this.playerAgent.lap, this.config.laps),
       totalLaps: this.config.laps,
       position:
@@ -6208,47 +5856,8 @@ export class RaceEngine {
     const playerSpeedMs = this.playerAgent ? this.playerAgent.car.velocity.length() : 0;
     const polled = this.inputManager.poll(this.assists, dt, playerSpeedMs);
 
-    if (polled.replayToggle && !this.isMultiplayer && this.replayCount >= 2 && this.racePhase !== 'countdown') {
-      if (this.replayActive) {
-        this.exitReplay();
-      } else {
-        this.enterReplay();
-      }
-    }
     if (polled.pauseToggle) {
-      if (this.replayActive) {
-        this.exitReplay();
-      } else {
-        this.onPauseToggle();
-      }
-    }
-
-    if (this.replayActive) {
-      const bounds = this.getReplayBounds();
-      if (this.replayPlaying && bounds.duration > 0) {
-        this.replayCursorSec += dt * this.replaySpeed;
-        if (this.replayCursorSec >= bounds.duration) {
-          this.replayCursorSec = bounds.duration;
-          this.replayPlaying = false;
-        }
-      }
-      this.applyReplayPose(this.replayCursorSec, dt);
-      this.audio.update(4000, 0, 0, 0, this.assists.audioVolume, true, false);
-      this.telemetryThrottle += dt;
-      this.heavyTelemetryAccumSec += dt;
-      if (this.telemetryThrottle >= 0.085) {
-        this.telemetryThrottle = 0;
-        this.emitTelemetry(polled);
-      }
-      if (!this.contextLost && !tabHidden) {
-        this.renderActiveFrame(dt, true);
-      }
-      if (this.isSoftwareGl && !this.contextLost && !tabHidden) {
-        this.afterDraw(this.tick);
-      } else {
-        this.rafId = requestAnimationFrame(this.tick);
-      }
-      return;
+      this.onPauseToggle();
     }
 
     if (polled.cameraCycle) {
@@ -6560,9 +6169,23 @@ export class RaceEngine {
             }
             if (events.frontLockup && s === subSteps - 1) {
               this.emitTireSmoke(agent.car.position, agent.car.heading, true);
+              this.stampTireSkid(
+                agent.car.position,
+                agent.car.heading,
+                true,
+                this.trackWetness > 0.25,
+                1.05
+              );
             }
-            if (events.wheelspinSlip && s === subSteps - 1 && Math.random() < 0.7) {
+            if (events.wheelspinSlip && s === subSteps - 1 && Math.random() < 0.72) {
               this.emitTireSmoke(agent.car.position, agent.car.heading, false);
+              this.stampTireSkid(
+                agent.car.position,
+                agent.car.heading,
+                false,
+                this.trackWetness > 0.25,
+                1.0
+              );
             }
             if (events.wallImpactSpeed > 2.2) {
               this.emitSparks(
@@ -6584,16 +6207,37 @@ export class RaceEngine {
                 agent.car.velocity.length()
               );
             }
-            if (events.puddleDepth > 0.14 && s === subSteps - 1) {
+            if (s === subSteps - 1) {
               const spdMs = agent.car.velocity.length();
-              if (spdMs > 12) {
-                this.emitSpray(agent.car.position, agent.car.heading, false);
-                if (events.puddleDepth > 0.42) {
+              // Continuous wet rooster-tail spray on damp/rainy asphalt (even outside deep puddles)
+              if (this.trackWetness > 0.12 && spdMs > 14) {
+                const sprayChance = Math.min(0.92, 0.25 + this.trackWetness * 0.65);
+                if (Math.random() < sprayChance) {
                   this.emitSpray(agent.car.position, agent.car.heading, false);
                 }
-                if (agent.isPlayer && this.raceElapsed - this.lastPuddleSplashAudioAt > 0.42) {
+                if (this.trackWetness > 0.55 && spdMs > 28 && Math.random() < 0.55) {
+                  this.emitSpray(agent.car.position, agent.car.heading, false);
+                }
+              }
+              // Standing-water puddle splash bursts + wet displaced aquaplaning tracks + audio
+              if (events.puddleDepth > 0.10 && spdMs > 12) {
+                this.emitSpray(agent.car.position, agent.car.heading, false);
+                this.emitSpray(agent.car.position, agent.car.heading, false);
+                if (events.puddleDepth > 0.36) {
+                  this.emitSpray(agent.car.position, agent.car.heading, false);
+                }
+                if (spdMs > 18) {
+                  this.stampTireSkid(
+                    agent.car.position,
+                    agent.car.heading,
+                    false,
+                    true,
+                    Math.min(1.5, 0.9 + spdMs / 55)
+                  );
+                }
+                if (agent.isPlayer && this.raceElapsed - this.lastPuddleSplashAudioAt > 0.38) {
                   this.lastPuddleSplashAudioAt = this.raceElapsed;
-                  this.audio.playPuddleSplash(Math.min(1, events.puddleDepth * (spdMs / 55)));
+                  this.audio.playPuddleSplash(Math.min(1, events.puddleDepth * (spdMs / 50)));
                 }
               }
             }
@@ -6790,9 +6434,9 @@ export class RaceEngine {
             this.emitDamageSmoke(agent.car.position, agent.car.heading, 1);
           }
           if (
-            this.trackWetness > 0.22 &&
-            agent.car.velocity.length() > 25 &&
-            Math.random() < 0.45
+            this.trackWetness > 0.12 &&
+            agent.car.velocity.length() > 14 &&
+            Math.random() < Math.min(0.85, 0.25 + this.trackWetness * 0.6)
           ) {
             this.emitSpray(agent.car.position, agent.car.heading, false);
           }
@@ -7052,9 +6696,9 @@ export class RaceEngine {
               this.emitDamageSmoke(agent.car.position, agent.car.heading, 1);
             }
             if (
-              this.trackWetness > 0.22 &&
-              curSpd > 25 &&
-              Math.random() < 0.45
+              this.trackWetness > 0.12 &&
+              curSpd > 14 &&
+              Math.random() < Math.min(0.85, 0.25 + this.trackWetness * 0.6)
             ) {
               this.emitSpray(agent.car.position, agent.car.heading, false);
             }
@@ -7388,11 +7032,6 @@ export class RaceEngine {
       !this.paused &&
       (this.racePhase === 'racing' || this.racePhase === 'pitting')
     ) {
-      this.replaySampleAccum += dt;
-      if (this.replaySampleAccum >= REPLAY_STEP_SEC) {
-        this.replaySampleAccum -= REPLAY_STEP_SEC;
-        this.recordReplayFrame();
-      }
       if (!this.rivalRadioSent && this.config.rivalDriverCode && this.raceElapsed > 18 && this.radioTimer <= 0) {
         const rivalAgent = this.racers.find((r) => r.isRival && !r.car.retired);
         if (rivalAgent && Math.abs(rivalAgent.totalProgress - this.playerAgent.totalProgress) < 0.032) {
@@ -7437,7 +7076,7 @@ export class RaceEngine {
           this.shadowSnapMoved = false;
         }
       }
-      this.renderActiveFrame(dt, false);
+      this.renderActiveFrame(dt);
     }
 
     if (this.isSoftwareGl && !this.contextLost && !tabHidden) {
@@ -7479,6 +7118,12 @@ export class RaceEngine {
     this.sprayPoints.geometry.dispose();
     (this.sprayPoints.material as THREE.Material).dispose();
     this.sprayTexture?.dispose();
+    if (this.skidMesh) {
+      this.skidMesh.geometry.dispose();
+      (this.skidMesh.material as THREE.Material).dispose();
+      this.scene.remove(this.skidMesh);
+      this.skidMesh = null;
+    }
     this.sparkPoints.geometry.dispose();
     (this.sparkPoints.material as THREE.Material).dispose();
     this.sparkTexture?.dispose();
@@ -7501,9 +7146,6 @@ export class RaceEngine {
     this.playerStints.length = 0;
     this.weatherTimeline.length = 0;
     this.weatherPlan.length = 0;
-    this.replayBuffer.length = 0;
-    this.replaySavedLivePoses.length = 0;
-    this.replayHighlights.length = 0;
     this.qualiAiBenchmarks.length = 0;
     this.incidentLog.length = 0;
     this.stewardPairCooldowns.clear();

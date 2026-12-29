@@ -785,12 +785,12 @@ export function buildWorldLife(ctx: WorldLifeContext): WorldLifeController {
     let cPlaced = 0;
     for (let att = 0; att < blossomCount * 14 && cPlaced < blossomCount; att++) {
       const s = samples[Math.floor(Math.random() * sampleCount)];
-      if (inProtectedCorridor(s.t)) continue;
+      if (inProtectedCorridor(s.t) || s.inPitZone) continue;
       const side = Math.random() > 0.5 ? 1 : -1;
-      const dist = s.wallDist + 10 + Math.random() * 52;
+      const dist = s.wallDist + 14 + Math.random() * 54;
       const px = s.point.x + s.right.x * side * dist;
       const pz = s.point.z + s.right.z * side * dist;
-      if (!isScenerySpotClear(px, pz, 4.5, 6, 18, true)) continue;
+      if (!isScenerySpotClear(px, pz, 6.5, 9, 26, true)) continue;
       const sc = 0.8 + Math.random() * 0.5;
       dummy.position.set(px, s.point.y + 2.4 * sc, pz);
       dummy.rotation.set(0, Math.random() * Math.PI, 0);
@@ -812,8 +812,8 @@ export function buildWorldLife(ctx: WorldLifeContext): WorldLifeController {
     registerTierScenery(trunks, cPlaced);
     group.add(crowns, trunks);
 
-    // Traditional crimson torii paddock gate near start/finish
-    const tSpot = findSafeLandmarkSpot(pitSide * (wallDist + 36), 12, 16);
+    // Traditional crimson torii paddock gate placed well outside the main straight & figure-8 crossing
+    const tSpot = findSafeLandmarkSpot(bounds.minX - 58, (bounds.minZ + bounds.maxZ) * 0.5 - 40, 26);
     const toriiMat = trackMat(new THREE.MeshStandardMaterial({ color: 0xb23630, roughness: 0.72 }));
     [-6, 6].forEach((dx) => {
       const col = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(0.65, 0.8, 12, 8)), toriiMat);

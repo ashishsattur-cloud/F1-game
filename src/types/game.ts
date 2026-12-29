@@ -299,24 +299,6 @@ export interface QualifyingGridEntry {
   eliminated?: boolean;
 }
 
-export interface ReplayHighlightBookmark {
-  id: number;
-  label: string;
-  timeSec: number;
-  kind: 'overtake' | 'incident' | 'fastest';
-}
-
-export interface ReplayStatusSnapshot {
-  active: boolean;
-  playing: boolean;
-  speed: 0.25 | 0.5 | 1 | 2;
-  camMode: 'tv' | 'helicopter' | 'chase' | 'cockpit';
-  cursorSec: number; // 0..durationSec
-  durationSec: number; // up to 30s
-  replayRaceTimeSec: number;
-  highlights: ReplayHighlightBookmark[];
-}
-
 export interface TelemetrySnapshot {
   speedKmh: number;
   gear: number; // -1 = R, 0 = N, 1..8
@@ -365,7 +347,6 @@ export interface TelemetrySnapshot {
   qualifyingGrid?: QualifyingGridEntry[];
   qualiStage?: 'Q1' | 'Q2' | 'Q3';
   qualiCutlinePos?: number;
-  replayStatus?: ReplayStatusSnapshot;
   rivalDriverCode?: string | null;
   lap: number;
   totalLaps: number;

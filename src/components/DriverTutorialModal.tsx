@@ -466,11 +466,8 @@ export default function DriverTutorialModal({ open, onClose }: DriverTutorialMod
                       <KeyCap label="X" />
                     </div>
                     <div className="flex items-center justify-between gap-2 text-xs">
-                      <span className="text-slate-300">Replay / Pause</span>
-                      <div className="flex items-center gap-1">
-                        <KeyCap label="H" />
-                        <KeyCap label="Esc" wide />
-                      </div>
+                      <span className="text-slate-300">Pause</span>
+                      <KeyCap label="Esc" wide />
                     </div>
                   </div>
 
