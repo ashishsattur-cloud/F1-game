@@ -33,7 +33,15 @@ import type {
 import { CIRCUITS, TEAMS, TIRE_COMPOUND_SPECS } from '../data/teamsAndCircuits';
 import type { DerivedSetupPhysics } from '../data/teamAdminPresets';
 import { createProceduralTextures, TextureBundle } from './textures';
-import { buildF1CarModel, type CarDetailLevel, type DetachableAeroPartKey, F1CarRig } from './carModel';
+import {
+  buildF1CarModel,
+  CAR_FRONT_WHEEL_RADIUS,
+  CAR_REAR_WHEEL_RADIUS,
+  CAR_VISUAL_SCALE,
+  type CarDetailLevel,
+  type DetachableAeroPartKey,
+  F1CarRig,
+} from './carModel';
 import { buildCircuit, BuiltTrack } from './trackBuilder';
 import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
 import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
@@ -178,18 +186,18 @@ const DETACH_SPECS: ReadonlyArray<{
   sidePush: number;
   upPush: number;
 }> = [
-  { key: 'fwLeftEndplate', bit: 1 << 0, field: 'frontWingLeft', threshold: 82, sidePush: -1.0, upPush: 1.0 },
-  { key: 'fwLeftCascade', bit: 1 << 1, field: 'frontWingLeft', threshold: 62, sidePush: -0.7, upPush: 1.25 },
-  { key: 'fwLeftFlap', bit: 1 << 2, field: 'frontWingLeft', threshold: 42, sidePush: -0.65, upPush: 1.15 },
-  { key: 'fwLeftMain', bit: 1 << 3, field: 'frontWingLeft', threshold: 20, sidePush: -0.8, upPush: 0.9 },
-  { key: 'fwRightEndplate', bit: 1 << 4, field: 'frontWingRight', threshold: 82, sidePush: 1.0, upPush: 1.0 },
-  { key: 'fwRightCascade', bit: 1 << 5, field: 'frontWingRight', threshold: 62, sidePush: 0.7, upPush: 1.25 },
-  { key: 'fwRightFlap', bit: 1 << 6, field: 'frontWingRight', threshold: 42, sidePush: 0.65, upPush: 1.15 },
-  { key: 'fwRightMain', bit: 1 << 7, field: 'frontWingRight', threshold: 20, sidePush: 0.8, upPush: 0.9 },
-  { key: 'rwLeftEndplate', bit: 1 << 8, field: 'rearWing', threshold: 74, sidePush: -1.1, upPush: 1.1 },
-  { key: 'rwRightEndplate', bit: 1 << 9, field: 'rearWing', threshold: 70, sidePush: 1.1, upPush: 1.1 },
-  { key: 'rwDrsFlap', bit: 1 << 10, field: 'rearWing', threshold: 48, sidePush: 0.35, upPush: 1.45 },
-  { key: 'rwMain', bit: 1 << 11, field: 'rearWing', threshold: 20, sidePush: -0.25, upPush: 1.25 },
+  { key: 'fwLeftEndplate', bit: 1 << 0, field: 'frontWingLeft', threshold: 86, sidePush: -1.0, upPush: 1.0 },
+  { key: 'fwLeftCascade', bit: 1 << 1, field: 'frontWingLeft', threshold: 70, sidePush: -0.7, upPush: 1.25 },
+  { key: 'fwLeftFlap', bit: 1 << 2, field: 'frontWingLeft', threshold: 52, sidePush: -0.65, upPush: 1.15 },
+  { key: 'fwLeftMain', bit: 1 << 3, field: 'frontWingLeft', threshold: 28, sidePush: -0.8, upPush: 0.9 },
+  { key: 'fwRightEndplate', bit: 1 << 4, field: 'frontWingRight', threshold: 86, sidePush: 1.0, upPush: 1.0 },
+  { key: 'fwRightCascade', bit: 1 << 5, field: 'frontWingRight', threshold: 70, sidePush: 0.7, upPush: 1.25 },
+  { key: 'fwRightFlap', bit: 1 << 6, field: 'frontWingRight', threshold: 52, sidePush: 0.65, upPush: 1.15 },
+  { key: 'fwRightMain', bit: 1 << 7, field: 'frontWingRight', threshold: 28, sidePush: 0.8, upPush: 0.9 },
+  { key: 'rwLeftEndplate', bit: 1 << 8, field: 'rearWing', threshold: 78, sidePush: -1.1, upPush: 1.1 },
+  { key: 'rwRightEndplate', bit: 1 << 9, field: 'rearWing', threshold: 74, sidePush: 1.1, upPush: 1.1 },
+  { key: 'rwDrsFlap', bit: 1 << 10, field: 'rearWing', threshold: 56, sidePush: 0.35, upPush: 1.45 },
+  { key: 'rwMain', bit: 1 << 11, field: 'rearWing', threshold: 30, sidePush: -0.25, upPush: 1.25 },
 ];
 
 const RAIN_MAX_STREAKS = 850;
@@ -594,7 +602,7 @@ export class RaceEngine {
     });
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 1.18;
+    this.renderer.toneMappingExposure = 0.98;
     this.renderer.shadowMap.type = THREE.PCFShadowMap;
     this.renderer.setSize(container.clientWidth, container.clientHeight);
     container.appendChild(this.renderer.domElement);
@@ -628,18 +636,18 @@ export class RaceEngine {
     }
 
     this.renderer.toneMappingExposure =
-      skyMood === 'night' ? 1.24 : skyMood === 'golden' ? 1.2 : 1.18;
+      skyMood === 'night' ? 1.08 : skyMood === 'golden' ? 1.0 : 0.98;
     this.hemiLight =
       skyMood === 'night'
-        ? new THREE.HemisphereLight(0xc8e1ff, 0x4f6482, 1.78)
+        ? new THREE.HemisphereLight(0xaec5de, 0x5b6c82, 1.38)
         : skyMood === 'golden'
-          ? new THREE.HemisphereLight(0xc5dcf2, 0x727880, 1.22)
-          : new THREE.HemisphereLight(0xd4ebff, 0x627082, 1.15);
+          ? new THREE.HemisphereLight(0xb4c7d8, 0x7a7e82, 1.18)
+          : new THREE.HemisphereLight(0xbad0e2, 0x747d86, 1.14);
     this.scene.add(this.hemiLight);
 
     this.sunLight = new THREE.DirectionalLight(
-      skyMood === 'night' ? 0xf4f8ff : skyMood === 'golden' ? 0xfff0d4 : 0xfff6e2,
-      skyMood === 'night' ? 2.75 : skyMood === 'golden' ? 2.72 : 2.65
+      skyMood === 'night' ? 0xd4dce6 : skyMood === 'golden' ? 0xddd3c0 : 0xe0dbd2,
+      skyMood === 'night' ? 1.85 : skyMood === 'golden' ? 1.82 : 1.78
     );
     this.sunLight.position.copy(this.sunDirVec).multiplyScalar(280);
     if (!this.isSoftwareGl) {
@@ -1008,108 +1016,40 @@ export class RaceEngine {
       this.trafficTrimLevel = 0;
     }
 
-    if (
-      this.resolvedQuality === 2 &&
-      !this.isSoftwareGl &&
-      this.trafficTrimLevel < 2 &&
-      this.ensureHighPostAndPlanar()
-    ) {
+    const allowPostBlur = this.resolvedQuality >= 1 && !this.isSoftwareGl;
+    const allowHighVisuals = this.resolvedQuality === 2 && !this.isSoftwareGl && this.trafficTrimLevel < 2;
+    if (allowPostBlur && this.ensureHighPostAndPlanar()) {
       this.renderer.getDrawingBufferSize(this.postDrawBufSize);
 
-      // 1. Half-resolution real-time planar reflection pass on wet asphalt puddles
-      //    (throttled to every 2nd frame under moderate traffic to protect 60 FPS)
-      if (this.trackWetness >= 0.08 && this.planarReflTarget && this.planarCam) {
-        this.planarFrameParity = (this.planarFrameParity + 1) & 1;
-        const shouldCapture = this.trafficTrimLevel === 0 || this.planarFrameParity === 0;
-        if (shouldCapture) {
-          const planeY = (this.playerAgent?.car.position.y ?? 0) + 0.03;
-          this.planarCam.position.set(
-            this.camera.position.x,
-            2 * planeY - this.camera.position.y,
-            this.camera.position.z
-          );
-          this.camera.getWorldDirection(this.postFwdVec);
-          this.postFwdVec.y = -this.postFwdVec.y;
-          this.postTargetVec.copy(this.planarCam.position).add(this.postFwdVec);
-          this.planarCam.up.set(0, 1, 0);
-          this.planarCam.fov = this.camera.fov;
-          this.planarCam.aspect = this.camera.aspect;
-          this.planarCam.near = this.camera.near;
-          this.planarCam.far = this.camera.far;
-          this.planarCam.updateProjectionMatrix();
-          this.planarCam.lookAt(this.postTargetVec);
+      // 1. Planar mirror reflection pass disabled for completely matte eye-comfortable asphalt
+      this.track.setPlanarReflection(null, 0);
 
-          const prevRainVis = this.rainPoints.visible;
-          this.rainPoints.visible = false;
-          this.track.setPlanarCaptureHidden(true);
-          if (this.skyDome?.mesh.visible) {
-            this.skyDome.mesh.position.copy(this.planarCam.position);
-          }
-
-          const prevTarget = this.renderer.getRenderTarget();
-          this.renderer.setRenderTarget(this.planarReflTarget);
-          this.renderer.render(this.scene, this.planarCam);
-          this.renderer.setRenderTarget(prevTarget);
-
-          this.track.setPlanarCaptureHidden(false);
-          this.rainPoints.visible = prevRainVis;
-          if (this.skyDome?.mesh.visible) {
-            this.skyDome.mesh.position.copy(this.camera.position);
-          }
-        }
-
-        const planarMix = THREE.MathUtils.clamp((this.trackWetness - 0.06) / 0.55, 0, 0.92);
-        this.track.setPlanarReflection(
-          this.planarReflTarget.texture,
-          planarMix,
-          this.postDrawBufSize.x,
-          this.postDrawBufSize.y
-        );
-      } else {
-        this.track.setPlanarReflection(null, 0);
-      }
-
-      // 2. Soft radial god rays + subtle edge-only speed motion blur
+      // 2. Crisp 180+ km/h radial edge speed motion blur (strong god rays/bloom glare disabled)
       if (this.postPass && this.composer) {
         const cDef = CIRCUITS[this.config.circuitId];
         const isNight = Boolean(cDef.isNightRace);
         const skyMood: SkyMood = cDef.timeOfDay ?? (isNight ? 'night' : 'day');
-        this.camera.getWorldDirection(this.postFwdVec);
-        const sunDot = this.postFwdVec.dot(this.sunDirVec);
-        this.postSunPosVec
-          .copy(this.camera.position)
-          .addScaledVector(this.sunDirVec, 500)
-          .project(this.camera);
-
-        let godStrength = 0;
-        if (sunDot > 0.08 && this.postSunPosVec.z < 1.0) {
-          const base = THREE.MathUtils.clamp((sunDot - 0.08) * 1.45, 0, 1);
-          const trimScale = this.trafficTrimLevel === 1 ? 0.65 : 1.0;
-          godStrength =
-            (skyMood === 'night'
-              ? base * 0.36
-              : skyMood === 'golden'
-                ? base * 0.64 * (1 - this.rainIntensity * 0.72)
-                : base * 0.68 * (1 - this.rainIntensity * 0.72)) * trimScale;
-        }
-
-        this.postPass.uniforms.uSunScreenPos.value.set(
-          this.postSunPosVec.x * 0.5 + 0.5,
-          this.postSunPosVec.y * 0.5 + 0.5
-        );
-        this.postPass.uniforms.uGodRayStrength.value = godStrength;
+        this.postPass.uniforms.uGodRayStrength.value = 0;
         this.postPass.uniforms.uGodRayColor.value.setHex(
-          skyMood === 'night' ? 0xdbeafe : skyMood === 'golden' ? 0xfff5e3 : 0xfff1cc
+          skyMood === 'night' ? 0xb9cce0 : skyMood === 'golden' ? 0xd8cdb8 : 0xdad5ca
         );
 
-        const speedKmh = this.playerAgent?.car ? this.playerAgent.car.velocity.length() * 3.6 : 0;
+        const playerCar = this.playerAgent?.car;
+        const speedKmh = playerCar ? playerCar.velocity.length() * 3.6 : 0;
+        const drsBoost = playerCar?.drsActive ? 0.12 : 0;
         const targetBlur =
-          isReplay || this.paused || this.racePhase !== 'racing'
+          isReplay || this.paused || this.racePhase !== 'racing' || playerCar?.inPitLane
             ? 0
-            : THREE.MathUtils.clamp((speedKmh - 140) / 195, 0, 1);
-        this.currentSpeedBlur = THREE.MathUtils.damp(this.currentSpeedBlur, targetBlur, 6, dt);
+            : THREE.MathUtils.clamp((speedKmh - 180) / 145, 0, 1) + (speedKmh > 180 ? drsBoost : 0);
+        this.currentSpeedBlur = THREE.MathUtils.damp(
+          this.currentSpeedBlur,
+          Math.min(1.12, targetBlur),
+          7,
+          dt
+        );
         this.postPass.uniforms.uSpeedBlur.value = this.currentSpeedBlur;
         this.postPass.uniforms.uAspect.value = this.camera.aspect;
+        this.postPass.uniforms.uTime.value = this.raceElapsed;
 
         this.composer.render();
         return;
@@ -2345,8 +2285,8 @@ export class RaceEngine {
       r.rig.root.position.set(x, y, z);
       r.rig.root.rotation.order = 'YXZ';
       r.rig.root.rotation.set(roadPitch, heading, roadRoll, 'YXZ');
-      const frontSpinDelta = this.replayPlaying ? (spdMs / 0.363) * dt * this.replaySpeed : 0;
-      const rearSpinDelta = this.replayPlaying ? (spdMs / 0.385) * dt * this.replaySpeed : 0;
+      const frontSpinDelta = this.replayPlaying ? (spdMs / CAR_FRONT_WHEEL_RADIUS) * dt * this.replaySpeed : 0;
+      const rearSpinDelta = this.replayPlaying ? (spdMs / CAR_REAR_WHEEL_RADIUS) * dt * this.replaySpeed : 0;
       r.rig.setSteerAndSpin(steer, frontSpinDelta, suspRoll, suspPitch, 0, rearSpinDelta);
       r.rig.setDrsOpen(drs, dt);
       r.rig.setBrakeGlow(brakeHeat);
@@ -3253,9 +3193,9 @@ export class RaceEngine {
     const cosH = Math.cos(heading);
     for (let i = 0; i < count; i++) {
       const idx = this.damageSmokeCursor * 3;
-      this.damageSmokePositions[idx] = pos.x + sinH * 1.15 + (Math.random() - 0.5) * 0.45;
-      this.damageSmokePositions[idx + 1] = pos.y + 0.58 + Math.random() * 0.15;
-      this.damageSmokePositions[idx + 2] = pos.z + cosH * 1.15 + (Math.random() - 0.5) * 0.45;
+      this.damageSmokePositions[idx] = pos.x + sinH * 1.38 + (Math.random() - 0.5) * 0.52;
+      this.damageSmokePositions[idx + 1] = pos.y + 0.72 + Math.random() * 0.18;
+      this.damageSmokePositions[idx + 2] = pos.z + cosH * 1.38 + (Math.random() - 0.5) * 0.52;
 
       this.damageSmokeVelocities[idx] = (Math.random() - 0.5) * 1.6;
       this.damageSmokeVelocities[idx + 1] = 1.8 + Math.random() * 1.8;
@@ -3387,17 +3327,17 @@ export class RaceEngine {
       const isNightMood = Boolean(circuitDef.isNightRace);
       const skyMood: SkyMood = circuitDef.timeOfDay ?? (isNightMood ? 'night' : 'day');
       if (skyMood === 'night') {
-        this.fog.density = THREE.MathUtils.lerp(0.00062, 0.00175, Math.max(overcastMix * 0.4, this.rainIntensity));
-        this.sunLight.intensity = THREE.MathUtils.lerp(2.75, 2.05, Math.max(overcastMix * 0.35, this.rainIntensity));
-        this.hemiLight.intensity = THREE.MathUtils.lerp(1.78, 1.48, this.rainIntensity);
+        this.fog.density = THREE.MathUtils.lerp(0.00072, 0.00185, Math.max(overcastMix * 0.4, this.rainIntensity));
+        this.sunLight.intensity = THREE.MathUtils.lerp(1.85, 1.38, Math.max(overcastMix * 0.35, this.rainIntensity));
+        this.hemiLight.intensity = THREE.MathUtils.lerp(1.38, 1.12, this.rainIntensity);
       } else if (skyMood === 'golden') {
-        this.fog.density = THREE.MathUtils.lerp(0.00088, 0.0023, Math.max(overcastMix * 0.45, this.rainIntensity));
-        this.sunLight.intensity = THREE.MathUtils.lerp(2.85, 1.55, Math.max(overcastMix * 0.52, this.rainIntensity));
-        this.hemiLight.intensity = THREE.MathUtils.lerp(1.28, 0.95, this.rainIntensity);
+        this.fog.density = THREE.MathUtils.lerp(0.00095, 0.00235, Math.max(overcastMix * 0.45, this.rainIntensity));
+        this.sunLight.intensity = THREE.MathUtils.lerp(1.82, 1.22, Math.max(overcastMix * 0.52, this.rainIntensity));
+        this.hemiLight.intensity = THREE.MathUtils.lerp(1.18, 0.96, this.rainIntensity);
       } else {
-        this.fog.density = THREE.MathUtils.lerp(0.00095, 0.0025, Math.max(overcastMix * 0.45, this.rainIntensity));
-        this.sunLight.intensity = THREE.MathUtils.lerp(2.65, 1.55, Math.max(overcastMix * 0.55, this.rainIntensity));
-        this.hemiLight.intensity = THREE.MathUtils.lerp(1.15, 0.92, this.rainIntensity);
+        this.fog.density = THREE.MathUtils.lerp(0.00105, 0.00255, Math.max(overcastMix * 0.45, this.rainIntensity));
+        this.sunLight.intensity = THREE.MathUtils.lerp(1.78, 1.18, Math.max(overcastMix * 0.55, this.rainIntensity));
+        this.hemiLight.intensity = THREE.MathUtils.lerp(1.14, 0.92, this.rainIntensity);
       }
       // Refresh weather-matched reflection probe on High when sky shifts meaningfully
       if (
@@ -3427,8 +3367,8 @@ export class RaceEngine {
     // Standard tiers modulate scalar roughness; High preserves per-pixel puddle shader roughness & syncs sky mirror colors
     if (this.resolvedQuality < 2 && Math.abs(this.trackWetness - this.lastAppliedWetness) >= 0.004) {
       this.lastAppliedWetness = this.trackWetness;
-      this.track.asphaltMaterial.roughness = THREE.MathUtils.lerp(0.84, 0.34, this.trackWetness);
-      this.track.asphaltMaterial.metalness = THREE.MathUtils.lerp(0.08, 0.22, this.trackWetness);
+      this.track.asphaltMaterial.roughness = THREE.MathUtils.lerp(0.96, 0.91, this.trackWetness);
+      this.track.asphaltMaterial.metalness = 0.0;
     }
     if (this.resolvedQuality === 2) {
       this.lastAppliedWetness = this.trackWetness;
@@ -4207,20 +4147,24 @@ export class RaceEngine {
         aheadLat = otherTrackLat;
       }
 
-      // Dynamic forward traffic corridor (including predicted lateral drift) prevents rear-ending!
-      const inCurrentPath = Math.abs(relLat) < 2.85;
-      const inProjectedPath = Math.abs(projOtherLat - myTrackLat) < 2.75;
-      const inTargetPath = Math.abs(otherTrackLat - agent.aiLaneOffset) < 2.65;
+      // Dynamic forward traffic corridor (extra wide around player so AI never steers across player nose or rear-ends)
+      const isPlayerOther = other.isPlayer;
+      const inCurrentPath = Math.abs(relLat) < (isPlayerOther ? 3.8 : 2.85);
+      const inProjectedPath = Math.abs(projOtherLat - myTrackLat) < (isPlayerOther ? 3.65 : 2.75);
+      const inTargetPath = Math.abs(otherTrackLat - agent.aiLaneOffset) < (isPlayerOther ? 3.9 : 2.65);
       if (fwdDist > 0.2 && fwdDist < closestBlockDist && (inCurrentPath || inProjectedPath || inTargetPath)) {
         closestBlockDist = fwdDist;
         blockingAgent = other;
         blockingLat = otherTrackLat;
       }
 
-      // Maintain generous clean door-to-door racing room & respect occupied corner apexes
-      if (Math.abs(fwdDist) < 6.8 && Math.abs(relLat) < 3.85) {
-        const rightCandidate = otherTrackLat + 3.45;
-        const leftCandidate = otherTrackLat - 3.45;
+      // Generous keep-clear margin — extra wide for player so AI steers away instead of into you
+      const keepFwd = isPlayerOther ? 10.5 : 6.8;
+      const keepLat = isPlayerOther ? 4.9 : 3.85;
+      const passOffset = isPlayerOther ? 4.25 : 3.45;
+      if (Math.abs(fwdDist) < keepFwd && Math.abs(relLat) < keepLat) {
+        const rightCandidate = otherTrackLat + passOffset;
+        const leftCandidate = otherTrackLat - passOffset;
         const rightValid = rightCandidate <= maxSafeEdge;
         const leftValid = leftCandidate >= -maxSafeEdge;
         let safeSide = agent.aiLaneOffset;
@@ -4384,11 +4328,11 @@ export class RaceEngine {
     let trafficBlocked = false;
     let emergencyBrake = false;
     if (blockingAgent) {
-      const lateralClear = Math.abs(blockingLat - myTrackLat) >= 2.95;
+      const lateralClear = Math.abs(blockingLat - myTrackLat) >= (blockingAgent.isPlayer ? 3.85 : 2.95);
       if (!lateralClear || curSample.curvature >= 0.065) {
         const otherSpeed = Math.max(0, blockingAgent.car.velocity.dot(curSample.tangent));
         const closingSpeed = Math.max(0, speedMs - otherSpeed);
-        const safeGap = 8.4 + THREE.MathUtils.clamp(speedMs / 75, 0, 1) * 7.8;
+        const safeGap = (blockingAgent.isPlayer ? 11.2 : 8.4) + THREE.MathUtils.clamp(speedMs / 75, 0, 1) * 7.8;
         const effectiveDist = Math.max(0, closestBlockDist - safeGap);
         const followBrakeDecel = Math.max(14, brakeDecelCap * 0.96);
         const safeFollowSpeed =
@@ -4399,10 +4343,10 @@ export class RaceEngine {
         if (safeFollowSpeed < targetSpeedMs) {
           targetSpeedMs = safeFollowSpeed;
         }
-        if (closestBlockDist < safeGap + 8.5 && closingSpeed > 0.4) {
+        if (closestBlockDist < safeGap + 8.5 && closingSpeed > 0.35) {
           trafficBlocked = true;
         }
-        if (closestBlockDist < safeGap + 2.5 && closingSpeed > 0.8) {
+        if (closestBlockDist < safeGap + 3.2 && closingSpeed > 0.65) {
           emergencyBrake = true;
         }
       }
@@ -4477,11 +4421,11 @@ export class RaceEngine {
         _v1.subVectors(other.car.position, p.car.position);
         _v1.y = 0;
         const dist = _v1.length();
-        const minDist = 2.18;
+        const minDist = 2.08;
         if (dist > 0.01 && dist < minDist) {
           _v1.divideScalar(dist);
-          const overlap = Math.min(0.65, minDist - dist);
-          const push = Math.min(0.12, overlap * 0.18);
+          const overlap = Math.min(0.45, minDist - dist);
+          const push = Math.min(0.08, overlap * 0.14);
           p.car.position.addScaledVector(_v1, -push);
         }
       }
@@ -4502,7 +4446,7 @@ export class RaceEngine {
         _v1.subVectors(b.position, a.position);
         _v1.y = 0;
         const dist = _v1.length();
-        const minDist = 2.55;
+        const minDist = 2.28;
         if (dist > 0.01 && dist < minDist) {
           _v1.divideScalar(dist);
           const overlap = minDist - dist;
@@ -4515,18 +4459,18 @@ export class RaceEngine {
           _v2.subVectors(b.velocity, a.velocity);
           const relVn = _v2.dot(_v1);
           if (relVn < 0) {
-            // Mass-weighted F1 chassis impulse (firm carbon-fiber restitution e = 0.32, not bouncy)
+            // Soft, forgiving mass-weighted chassis separation (gentle bounce, never violent spinout)
             const invMassSum = 1 / a.massKg + 1 / b.massKg;
-            const restitution = 0.32;
+            const restitution = 0.14;
             const jNormal = (-(1 + restitution) * relVn) / invMassSum;
 
             a.velocity.addScaledVector(_v1, -jNormal / a.massKg);
             b.velocity.addScaledVector(_v1, jNormal / b.massKg);
 
-            // Tangential wheel-rub friction along collision plane
+            // Light tangential wheel-rub friction along collision plane
             _v3.set(-_v1.z, 0, _v1.x);
             const relVt = _v2.dot(_v3);
-            const jTang = THREE.MathUtils.clamp(-relVt / invMassSum, -jNormal * 0.24, jNormal * 0.24);
+            const jTang = THREE.MathUtils.clamp(-relVt / invMassSum, -jNormal * 0.12, jNormal * 0.12);
             a.velocity.addScaledVector(_v3, -jTang / a.massKg);
             b.velocity.addScaledVector(_v3, jTang / b.massKg);
 
@@ -4547,38 +4491,38 @@ export class RaceEngine {
             const localFrontB = _v1.x * fwdBx + _v1.z * fwdBz;
             const localSideB = _v1.x * rightBx + _v1.z * rightBz;
 
-            // Off-center yaw torque (r x J / Iz, where Iz ~ mass * 1.45 kg*m^2) + suspension weight kick
+            // Gentle yaw nudge & suspension roll on contact so players keep control
             const jVecX = _v1.x * jNormal + _v3.x * jTang;
             const jVecZ = _v1.z * jNormal + _v3.z * jTang;
 
             const rAx = -localFrontA * 2.05 * fwdAx - localSideA * 0.9 * rightAx;
             const rAz = -localFrontA * 2.05 * fwdAz - localSideA * 0.9 * rightAz;
-            const torqueImpulseA = rAz * -jVecX - rAx * -jVecZ;
+            const torqueImpulseA = (rAz * -jVecX - rAx * -jVecZ) * 0.45;
             const izA = a.massKg * 1.45;
             a.angularVel = THREE.MathUtils.clamp(
               a.angularVel + torqueImpulseA / izA,
-              -2.2,
-              2.2
+              -0.85,
+              0.85
             );
             a.suspensionRoll = THREE.MathUtils.clamp(
-              a.suspensionRoll + localSideA * (jNormal / a.massKg) * 0.004,
-              -0.08,
-              0.08
+              a.suspensionRoll + localSideA * (jNormal / a.massKg) * 0.002,
+              -0.04,
+              0.04
             );
 
             const rBx = -localFrontB * 2.05 * fwdBx - localSideB * 0.9 * rightBx;
             const rBz = -localFrontB * 2.05 * fwdBz - localSideB * 0.9 * rightBz;
-            const torqueImpulseB = rBz * jVecX - rBx * jVecZ;
+            const torqueImpulseB = (rBz * jVecX - rBx * jVecZ) * 0.45;
             const izB = b.massKg * 1.45;
             b.angularVel = THREE.MathUtils.clamp(
               b.angularVel + torqueImpulseB / izB,
-              -2.2,
-              2.2
+              -0.85,
+              0.85
             );
             b.suspensionRoll = THREE.MathUtils.clamp(
-              b.suspensionRoll + localSideB * (jNormal / b.massKg) * 0.004,
-              -0.08,
-              0.08
+              b.suspensionRoll + localSideB * (jNormal / b.massKg) * 0.002,
+              -0.04,
+              0.04
             );
 
             const impactMag = Math.abs(relVn);
@@ -5518,31 +5462,36 @@ export class RaceEngine {
       this.camera.position.copy(this.smoothCamPos);
       this.camera.lookAt(this.smoothCamLook);
     } else if (this.cameraMode === 'cockpit') {
-      // Elevated onboard halo framing matching reference screenshot: curved halo hoop, mirrors, nose aerial, front tires & wheel display
-      _v2.set(shakeX * 0.35, 1.04 + shakeY * 0.32, 0.11).applyEuler(activeAgent.rig.root.rotation);
+      const camScale = CAR_VISUAL_SCALE / 1.1;
+      const highSpeedFov = THREE.MathUtils.clamp((speedKmh - 180) / 145, 0, 1) * 5.8;
+      _v2.set(shakeX * 0.35, 1.04 * camScale + shakeY * 0.32, 0.11 * camScale).applyEuler(activeAgent.rig.root.rotation);
       _camPos.copy(visPos).add(_v2);
       _v1.set(-sinH * cosPitch, sinPitch, -cosH * cosPitch);
       _camTarget.copy(_camPos).addScaledVector(_v1, 22);
-      _camTarget.y -= 1.24;
-      this.currentCamFov = THREE.MathUtils.damp(this.currentCamFov, 72 + (speedKmh / 350) * 5, 5, dt);
+      _camTarget.y -= 1.24 * camScale;
+      this.currentCamFov = THREE.MathUtils.damp(this.currentCamFov, 72 + (speedKmh / 350) * 5 + highSpeedFov, 5.5, dt);
       this.camera.position.copy(_camPos);
       this.camera.lookAt(_camTarget);
       this.camera.rotateZ(this.smoothOnboardRoll * 0.42 + shakeRoll * 0.4);
     } else if (this.cameraMode === 'tcam') {
+      const camScale = CAR_VISUAL_SCALE / 1.1;
+      const highSpeedFov = THREE.MathUtils.clamp((speedKmh - 180) / 145, 0, 1) * 6.0;
       _v1.set(-sinH * cosPitch, sinPitch, -cosH * cosPitch);
-      _camPos.copy(visPos).add(_v2.set(sinH * 0.42 + shakeX * 0.5, 1.24 + shakeY * 0.55, cosH * 0.42));
+      _camPos.copy(visPos).add(_v2.set(sinH * 0.42 * camScale + shakeX * 0.5, 1.24 * camScale + shakeY * 0.55, cosH * 0.42 * camScale));
       _camTarget.copy(visPos).addScaledVector(_v1, 24);
-      _camTarget.y += 0.4;
-      this.currentCamFov = THREE.MathUtils.damp(this.currentCamFov, 65 + (speedKmh / 350) * 6, 5, dt);
+      _camTarget.y += 0.4 * camScale;
+      this.currentCamFov = THREE.MathUtils.damp(this.currentCamFov, 65 + (speedKmh / 350) * 6 + highSpeedFov, 5.5, dt);
       this.camera.position.copy(_camPos);
       this.camera.lookAt(_camTarget);
       this.camera.rotateZ(this.smoothOnboardRoll * 0.42 + shakeRoll * 0.5);
     } else if (this.cameraMode === 'nose') {
+      const camScale = CAR_VISUAL_SCALE / 1.1;
+      const highSpeedFov = THREE.MathUtils.clamp((speedKmh - 180) / 145, 0, 1) * 5.8;
       _v1.set(-sinH * cosPitch, sinPitch, -cosH * cosPitch);
-      _camPos.copy(visPos).add(_v2.set(-sinH * 1.9 + shakeX * 0.4, 0.44 + shakeY * 0.45, -cosH * 1.9));
+      _camPos.copy(visPos).add(_v2.set(-sinH * 1.9 * camScale + shakeX * 0.4, 0.44 * camScale + shakeY * 0.45, -cosH * 1.9 * camScale));
       _camTarget.copy(visPos).addScaledVector(_v1, 28);
-      _camTarget.y += 0.25;
-      this.currentCamFov = THREE.MathUtils.damp(this.currentCamFov, 72 + (speedKmh / 350) * 5, 5, dt);
+      _camTarget.y += 0.25 * camScale;
+      this.currentCamFov = THREE.MathUtils.damp(this.currentCamFov, 72 + (speedKmh / 350) * 5 + highSpeedFov, 5.5, dt);
       this.camera.position.copy(_camPos);
       this.camera.lookAt(_camTarget);
       this.camera.rotateZ(this.smoothOnboardRoll * 0.42 + shakeRoll * 0.5);
@@ -5559,19 +5508,20 @@ export class RaceEngine {
       this.currentCamFov = THREE.MathUtils.damp(this.currentCamFov, 44, 5, dt);
       this.camera.lookAt(visPos.x, visPos.y + 0.6, visPos.z);
     } else {
-      // Planted Chase Cam tracking heading tightly so car rides the apex instead of drifting visually
+      // Planted Chase Cam framing the +20% bigger hero car cleanly with crisp high-speed FOV punch
+      const camScale = CAR_VISUAL_SCALE / 1.1;
       _v1.set(-sinH * cosPitch, sinPitch * 0.55, -cosH * cosPitch);
       const horizSpeedSq = pCar.velocity.x * pCar.velocity.x + pCar.velocity.z * pCar.velocity.z;
       if (horizSpeedSq > 144) {
         _v2.set(pCar.velocity.x, 0, pCar.velocity.z).normalize();
         _v1.lerp(_v2, 0.1).normalize();
       }
-      const trailDist = 5.15 + (speedKmh / 350) * 0.85;
+      const trailDist = 5.45 * camScale + (speedKmh / 350) * 0.85;
       _camPos.copy(visPos).addScaledVector(_v1, -trailDist);
-      _camPos.y += 2.02;
+      _camPos.y += 2.18 * camScale;
 
       _camTarget.copy(visPos).addScaledVector(_v1, 8.8);
-      _camTarget.y += 0.78;
+      _camTarget.y += 0.88 * camScale;
 
       if (!this.camInitialized) {
         this.smoothCamPos.copy(_camPos);
@@ -5587,11 +5537,12 @@ export class RaceEngine {
         this.smoothCamLook.z = THREE.MathUtils.damp(this.smoothCamLook.z, _camTarget.z, 16, dt);
       }
 
-      const drsBoostFov = pCar.drsActive ? 1.4 : 0;
+      const drsBoostFov = pCar.drsActive ? 2.4 : 0;
+      const highSpeedFov = THREE.MathUtils.clamp((speedKmh - 180) / 145, 0, 1) * 6.2;
       this.currentCamFov = THREE.MathUtils.damp(
         this.currentCamFov,
-        60 + (speedKmh / 350) * 7 + drsBoostFov,
-        4.5,
+        60 + (speedKmh / 350) * 7 + highSpeedFov + drsBoostFov,
+        5.0,
         dt
       );
       this.currentCamRoll = THREE.MathUtils.damp(
@@ -6829,10 +6780,11 @@ export class RaceEngine {
         for (const agent of this.racers) {
           if (this.isMultiplayer && (!agent.isPlayer || this.spectateOnly)) continue;
           const hasHeavyDamage =
-            agent.car.damage.powerUnit < 68 ||
-            agent.car.damage.floor < 55 ||
-            agent.car.damage.suspension < 55;
-          if ((agent.car.retired || hasHeavyDamage) && Math.random() < (agent.car.retired ? 0.42 : 0.28)) {
+            agent.car.damage.powerUnit < 78 ||
+            agent.car.damage.floor < 68 ||
+            agent.car.damage.suspension < 68 ||
+            agent.car.damage.rearWing < 55;
+          if ((agent.car.retired || hasHeavyDamage) && Math.random() < (agent.car.retired ? 0.52 : 0.36)) {
             this.emitDamageSmoke(agent.car.position, agent.car.heading, 1);
           }
           if (
@@ -7148,8 +7100,8 @@ export class RaceEngine {
           const rFwdX = -Math.sin(rHeading);
           const rFwdZ = -Math.cos(rHeading);
           const signedFwdMs = agent.car.velocity.x * rFwdX + agent.car.velocity.z * rFwdZ;
-          const frontSpinDelta = (signedFwdMs / 0.363) * dt;
-          const rearSpinDelta = (signedFwdMs / 0.385) * dt;
+          const frontSpinDelta = (signedFwdMs / CAR_FRONT_WHEEL_RADIUS) * dt;
+          const rearSpinDelta = (signedFwdMs / CAR_REAR_WHEEL_RADIUS) * dt;
           agent.rig.setSteerAndSpin(
             agent.car.steerAngle,
             frontSpinDelta,

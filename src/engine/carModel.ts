@@ -12,6 +12,11 @@ import { attachTireWearShader, type TireWearUniforms } from './shaders';
 
 export type CarDetailLevel = 'low' | 'medium' | 'high';
 
+/** Shared +20% bigger hero car scale (upgraded from 1.1 -> 1.32) keeping tires flush at y = 0 */
+export const CAR_VISUAL_SCALE = 1.32;
+export const CAR_FRONT_WHEEL_RADIUS = 0.33 * CAR_VISUAL_SCALE;
+export const CAR_REAR_WHEEL_RADIUS = 0.35 * CAR_VISUAL_SCALE;
+
 function compoundToTreadKey(compound: TireCompound): 'slick' | 'inter' | 'wet' {
   if (compound === 'inter') return 'inter';
   if (compound === 'wet') return 'wet';
@@ -357,21 +362,21 @@ export function buildF1CarModel(
   const visorGeos: THREE.BufferGeometry[] = [];
   const suspArmGeos: THREE.BufferGeometry[] = [];
 
-  // High/Medium use clearcoat PBR paint; Low uses fast standard lighting with zero extra shader cost
+  // Subtle refined sheen reserved strictly for car bodywork (easy on eyes, zero white glare)
   const paintPrimary: THREE.MeshStandardMaterial = trackMat(
     isLow
       ? new THREE.MeshStandardMaterial({
           color: new THREE.Color(team.primaryColor),
-          metalness: 0.25,
-          roughness: 0.34,
+          metalness: 0.16,
+          roughness: 0.44,
         })
       : new THREE.MeshPhysicalMaterial({
           color: new THREE.Color(team.primaryColor),
-          metalness: isHigh ? 0.48 : 0.42,
-          roughness: isHigh ? 0.16 : 0.19,
-          clearcoat: isHigh ? 1.0 : 0.86,
-          clearcoatRoughness: isHigh ? 0.075 : 0.11,
-          envMapIntensity: isHigh ? 1.55 : 1.35,
+          metalness: isHigh ? 0.26 : 0.22,
+          roughness: isHigh ? 0.28 : 0.32,
+          clearcoat: isHigh ? 0.48 : 0.38,
+          clearcoatRoughness: isHigh ? 0.24 : 0.28,
+          envMapIntensity: isHigh ? 0.42 : 0.34,
         })
   );
 
@@ -379,16 +384,16 @@ export function buildF1CarModel(
     isLow
       ? new THREE.MeshStandardMaterial({
           color: new THREE.Color(team.secondaryColor),
-          metalness: 0.2,
-          roughness: 0.38,
+          metalness: 0.14,
+          roughness: 0.48,
         })
       : new THREE.MeshPhysicalMaterial({
           color: new THREE.Color(team.secondaryColor),
-          metalness: isHigh ? 0.4 : 0.34,
-          roughness: isHigh ? 0.19 : 0.22,
-          clearcoat: isHigh ? 0.9 : 0.78,
-          clearcoatRoughness: isHigh ? 0.1 : 0.14,
-          envMapIntensity: isHigh ? 1.38 : 1.22,
+          metalness: isHigh ? 0.22 : 0.18,
+          roughness: isHigh ? 0.32 : 0.36,
+          clearcoat: isHigh ? 0.42 : 0.32,
+          clearcoatRoughness: isHigh ? 0.26 : 0.3,
+          envMapIntensity: isHigh ? 0.36 : 0.3,
         })
   );
 
@@ -396,16 +401,16 @@ export function buildF1CarModel(
     isLow
       ? new THREE.MeshStandardMaterial({
           color: new THREE.Color(team.accentColor),
-          metalness: 0.18,
-          roughness: 0.42,
+          metalness: 0.12,
+          roughness: 0.5,
         })
       : new THREE.MeshPhysicalMaterial({
           color: new THREE.Color(team.accentColor),
-          metalness: 0.28,
-          roughness: 0.26,
-          clearcoat: isHigh ? 0.75 : 0.62,
-          clearcoatRoughness: 0.16,
-          envMapIntensity: isHigh ? 1.25 : 1.1,
+          metalness: 0.16,
+          roughness: 0.38,
+          clearcoat: isHigh ? 0.34 : 0.26,
+          clearcoatRoughness: 0.3,
+          envMapIntensity: isHigh ? 0.32 : 0.26,
         })
   );
 
@@ -414,7 +419,7 @@ export function buildF1CarModel(
       map: isLow ? undefined : textures.carbon,
       normalMap: isHigh ? textures.carbonNormal : undefined,
       normalScale: isHigh ? new THREE.Vector2(0.45, 0.45) : undefined,
-      color: 0x2f3542,
+      color: 0x424956,
       metalness: 0.2,
       roughness: 0.62,
     })
@@ -425,7 +430,7 @@ export function buildF1CarModel(
       map: isLow ? undefined : textures.carbon,
       normalMap: isHigh ? textures.carbonNormal : undefined,
       normalScale: isHigh ? new THREE.Vector2(0.32, 0.32) : undefined,
-      color: 0x1a1e26,
+      color: 0x313742,
       metalness: 0.12,
       roughness: 0.78,
     })
@@ -451,17 +456,17 @@ export function buildF1CarModel(
 
   const mirrorFaceMat = trackMat(
     new THREE.MeshStandardMaterial({
-      color: 0xe2e8f0,
-      metalness: isLow ? 0.5 : 0.96,
-      roughness: isLow ? 0.25 : 0.06,
-      envMapIntensity: isHigh ? 1.7 : 1.2,
+      color: 0xaab4c2,
+      metalness: isLow ? 0.4 : 0.65,
+      roughness: isLow ? 0.34 : 0.24,
+      envMapIntensity: isHigh ? 0.52 : 0.38,
     })
   );
 
   const initialTreadKey = compoundToTreadKey(initialCompound);
   const rubberMat = trackMat(
     new THREE.MeshStandardMaterial({
-      color: isLow ? 0x15171d : 0xffffff,
+      color: isLow ? 0x2c3038 : 0xffffff,
       map: isLow ? undefined : textures.tireTreads[initialTreadKey],
       normalMap: isLow ? undefined : textures.tireTreadNormals[initialTreadKey],
       normalScale: isLow ? undefined : new THREE.Vector2(isHigh ? 0.85 : 0.6, isHigh ? 0.85 : 0.6),
@@ -478,11 +483,11 @@ export function buildF1CarModel(
   const visorMat = trackMat(
     new THREE.MeshPhysicalMaterial({
       color: 0x09111f,
-      metalness: 0.9,
-      roughness: 0.06,
-      clearcoat: 1.0,
-      clearcoatRoughness: 0.04,
-      envMapIntensity: 1.45,
+      metalness: 0.65,
+      roughness: 0.2,
+      clearcoat: 0.45,
+      clearcoatRoughness: 0.2,
+      envMapIntensity: 0.42,
     })
   );
 
@@ -782,9 +787,9 @@ export function buildF1CarModel(
   const sponsorMat = trackMat(
     new THREE.MeshStandardMaterial({
       map: sponsorTex,
-      roughness: 0.2,
-      metalness: 0.34,
-      envMapIntensity: 1.25,
+      roughness: 0.34,
+      metalness: 0.16,
+      envMapIntensity: 0.38,
       polygonOffset: true,
       polygonOffsetFactor: -1,
       polygonOffsetUnits: -1,
@@ -1063,22 +1068,22 @@ export function buildF1CarModel(
       })
     );
   const noseScuffMat = makeScuffMat();
-  const noseScuffMesh = new THREE.Mesh(trackGeo(new THREE.PlaneGeometry(0.3, 0.85)), noseScuffMat);
-  noseScuffMesh.position.set(0, 0.465, -1.78);
+  const noseScuffMesh = new THREE.Mesh(trackGeo(new THREE.PlaneGeometry(0.46, 1.18)), noseScuffMat);
+  noseScuffMesh.position.set(0, 0.47, -1.72);
   noseScuffMesh.rotation.x = -Math.PI / 2 + 0.14;
   noseScuffMesh.visible = false;
   chassisBodyAnchor.add(noseScuffMesh);
 
   const sideLeftScuffMat = makeScuffMat();
   const sideRightScuffMat = makeScuffMat();
-  const sideLeftScuffMesh = new THREE.Mesh(trackGeo(new THREE.PlaneGeometry(1.24, 0.22)), sideLeftScuffMat);
-  sideLeftScuffMesh.position.set(-(0.72 * sidepodWidthScale + 0.08), 0.34, 0.24);
+  const sideLeftScuffMesh = new THREE.Mesh(trackGeo(new THREE.PlaneGeometry(1.58, 0.34)), sideLeftScuffMat);
+  sideLeftScuffMesh.position.set(-(0.72 * sidepodWidthScale + 0.088), 0.35, 0.22);
   sideLeftScuffMesh.rotation.y = -Math.PI / 2 + 0.095;
   sideLeftScuffMesh.visible = false;
   chassisBodyAnchor.add(sideLeftScuffMesh);
 
-  const sideRightScuffMesh = new THREE.Mesh(trackGeo(new THREE.PlaneGeometry(1.24, 0.22)), sideRightScuffMat);
-  sideRightScuffMesh.position.set(0.72 * sidepodWidthScale + 0.08, 0.34, 0.24);
+  const sideRightScuffMesh = new THREE.Mesh(trackGeo(new THREE.PlaneGeometry(1.58, 0.34)), sideRightScuffMat);
+  sideRightScuffMesh.position.set(0.72 * sidepodWidthScale + 0.088, 0.35, 0.22);
   sideRightScuffMesh.rotation.y = Math.PI / 2 - 0.095;
   sideRightScuffMesh.visible = false;
   chassisBodyAnchor.add(sideRightScuffMesh);
@@ -1086,13 +1091,55 @@ export function buildF1CarModel(
   const engineScuffMat = makeScuffMat();
   const engineScuffMeshes: THREE.Mesh[] = [];
   [-1, 1].forEach((side) => {
-    const engScuff = new THREE.Mesh(trackGeo(new THREE.PlaneGeometry(0.95, 0.32)), engineScuffMat);
-    engScuff.position.set(side * 0.16, 0.5, 0.82);
+    const engScuff = new THREE.Mesh(trackGeo(new THREE.PlaneGeometry(1.22, 0.46)), engineScuffMat);
+    engScuff.position.set(side * 0.18, 0.52, 0.85);
     engScuff.rotation.y = side > 0 ? Math.PI / 2 : -Math.PI / 2;
     engScuff.visible = false;
     chassisBodyAnchor.add(engScuff);
     engineScuffMeshes.push(engScuff);
   });
+
+  // Jagged exposed raw-carbon mounting stubs shown after full front/rear wing detachment
+  const rawStubMat = trackMat(
+    new THREE.MeshStandardMaterial({
+      color: 0x1b1d22,
+      roughness: 0.92,
+      metalness: 0.18,
+    })
+  );
+  const shardGeo = trackGeo(new THREE.ConeGeometry(0.055, 0.24, 5));
+  const fwLeftStub = new THREE.Group();
+  fwLeftStub.position.set(-0.22, 0.15, -2.05);
+  [-0.08, 0, 0.07].forEach((dx, i) => {
+    const sh = new THREE.Mesh(shardGeo, rawStubMat);
+    sh.position.set(dx, (i - 1) * 0.025, 0);
+    sh.rotation.set(0.3 + i * 0.2, 0.4, Math.PI * 0.52 + (i - 1) * 0.25);
+    fwLeftStub.add(sh);
+  });
+  fwLeftStub.visible = false;
+  chassisBodyAnchor.add(fwLeftStub);
+
+  const fwRightStub = new THREE.Group();
+  fwRightStub.position.set(0.22, 0.15, -2.05);
+  [-0.07, 0, 0.08].forEach((dx, i) => {
+    const sh = new THREE.Mesh(shardGeo, rawStubMat);
+    sh.position.set(dx, (i - 1) * 0.025, 0);
+    sh.rotation.set(-0.25 + i * 0.2, -0.4, -Math.PI * 0.52 + (i - 1) * 0.25);
+    fwRightStub.add(sh);
+  });
+  fwRightStub.visible = false;
+  chassisBodyAnchor.add(fwRightStub);
+
+  const rwStubGroup = new THREE.Group();
+  rwStubGroup.position.set(0, 0.54, 1.94);
+  [-0.05, 0.04].forEach((dx, i) => {
+    const sh = new THREE.Mesh(trackGeo(new THREE.ConeGeometry(0.05, 0.28, 5)), rawStubMat);
+    sh.position.set(dx, 0.04 * i, 0.02);
+    sh.rotation.set(-0.4 + i * 0.35, 0, (i === 0 ? 1 : -1) * 0.38);
+    rwStubGroup.add(sh);
+  });
+  rwStubGroup.visible = false;
+  chassisBodyAnchor.add(rwStubGroup);
 
   // 5. High-Resolution Smooth Curved Halo Safety Bar (visible & framed in onboard cockpit view)
   const haloGroup = new THREE.Group();
@@ -1688,13 +1735,19 @@ export function buildF1CarModel(
   const suspArmsMesh = new THREE.Mesh(mergeNormalized(suspArmGeos), carbonMat);
   root.add(suspArmsMesh);
 
-  // Subtle +10% visual car presence boost while keeping tire bottoms flush at y = 0
-  root.scale.setScalar(1.1);
+  // +20% bigger hero visual car presence (1.1 -> 1.32) keeping tire bottoms flush at y = 0
+  root.scale.setScalar(CAR_VISUAL_SCALE);
 
   let currentDrsAngle = closedDrsAngle;
   let currentJackLift = 0;
   let flToeOffset = 0;
   let frToeOffset = 0;
+  let rlToeOffset = 0;
+  let rrToeOffset = 0;
+  let damageChassisTiltZ = 0;
+  let damageChassisTiltX = 0;
+  let flDropOffset = 0;
+  let frDropOffset = 0;
 
   return {
     root,
@@ -1758,70 +1811,83 @@ export function buildF1CarModel(
       }
     },
     applyDamageVisuals: (damage: DamageState, timeSec: number) => {
-      // Staged front wing break-off: endplate (<82) -> cascade (<62) -> flap (<42) -> mainplane (<20)
+      // Staged heavy front wing break-off: endplate (<86) -> cascade (<70) -> flap (<52) -> mainplane (<28)
       const fwl = damage.frontWingLeft;
-      fwLeft.endplateGroup.visible = fwl >= 82;
-      fwLeft.upperCascade.visible = fwl >= 62;
-      fwLeft.upperFlap.visible = fwl >= 42;
-      fwLeft.mainPlane.visible = fwl >= 20;
-      if (fwl < 20) {
+      fwLeft.endplateGroup.visible = fwl >= 86;
+      fwLeft.upperCascade.visible = fwl >= 70;
+      fwLeft.upperFlap.visible = fwl >= 52;
+      fwLeft.mainPlane.visible = fwl >= 28;
+      fwLeftStub.visible = fwl < 52;
+      if (fwl < 28) {
         frontWingLeft.visible = false;
       } else {
         frontWingLeft.visible = true;
         const dmgRatio = 1 - fwl / 100;
-        const flutter = dmgRatio > 0.35 ? Math.sin(timeSec * 16) * dmgRatio * 0.018 : 0;
-        frontWingLeft.rotation.z = dmgRatio * 0.28 + flutter;
-        frontWingLeft.rotation.x = dmgRatio * -0.18;
-        frontWingLeft.rotation.y = dmgRatio * 0.14;
-        frontWingLeft.position.y = 0.135 - dmgRatio * 0.055;
+        const flutter = dmgRatio > 0.22 ? Math.sin(timeSec * 18) * dmgRatio * 0.034 : 0;
+        frontWingLeft.rotation.z = dmgRatio * 0.42 + flutter;
+        frontWingLeft.rotation.x = dmgRatio * -0.28;
+        frontWingLeft.rotation.y = dmgRatio * 0.24;
+        frontWingLeft.position.y = 0.135 - dmgRatio * 0.082;
       }
 
       const fwr = damage.frontWingRight;
-      fwRight.endplateGroup.visible = fwr >= 82;
-      fwRight.upperCascade.visible = fwr >= 62;
-      fwRight.upperFlap.visible = fwr >= 42;
-      fwRight.mainPlane.visible = fwr >= 20;
-      if (fwr < 20) {
+      fwRight.endplateGroup.visible = fwr >= 86;
+      fwRight.upperCascade.visible = fwr >= 70;
+      fwRight.upperFlap.visible = fwr >= 52;
+      fwRight.mainPlane.visible = fwr >= 28;
+      fwRightStub.visible = fwr < 52;
+      if (fwr < 28) {
         frontWingRight.visible = false;
       } else {
         frontWingRight.visible = true;
         const dmgRatio = 1 - fwr / 100;
-        const flutter = dmgRatio > 0.35 ? Math.cos(timeSec * 15) * dmgRatio * 0.018 : 0;
-        frontWingRight.rotation.z = -dmgRatio * 0.28 - flutter;
-        frontWingRight.rotation.x = dmgRatio * -0.18;
-        frontWingRight.rotation.y = -dmgRatio * 0.14;
-        frontWingRight.position.y = 0.135 - dmgRatio * 0.055;
+        const flutter = dmgRatio > 0.22 ? Math.cos(timeSec * 17) * dmgRatio * 0.034 : 0;
+        frontWingRight.rotation.z = -dmgRatio * 0.42 - flutter;
+        frontWingRight.rotation.x = dmgRatio * -0.28;
+        frontWingRight.rotation.y = -dmgRatio * 0.24;
+        frontWingRight.position.y = 0.135 - dmgRatio * 0.082;
       }
 
-      // Staged rear wing break-off: endplates (<74) -> DRS flap (<48) -> mainplane (<20, leaves pylon stub)
+      // Staged heavy rear wing break-off: endplates (<78/<74) -> DRS flap (<56) -> mainplane (<30, exposes jagged pylon stub)
       const rw = damage.rearWing;
-      rwEndGroupL.visible = rw >= 74;
-      rwEndGroupR.visible = rw >= 70;
-      drsPivot.visible = rw >= 48;
-      drsActuatorPod.visible = rw >= 48;
-      mainRearPlane.visible = rw >= 20;
-      if (rw < 20) {
+      rwEndGroupL.visible = rw >= 78;
+      rwEndGroupR.visible = rw >= 74;
+      drsPivot.visible = rw >= 56;
+      drsActuatorPod.visible = rw >= 56;
+      mainRearPlane.visible = rw >= 30;
+      rwStubGroup.visible = rw < 42;
+      if (rw < 30) {
+        rearWingGroup.position.y = 0.67;
         rearWingGroup.rotation.set(0, 0, 0);
       } else {
         const rDmg = 1 - rw / 100;
-        rearWingGroup.rotation.z = rDmg * (0.06 + 0.04 * Math.sin(timeSec * 12));
-        rearWingGroup.rotation.x = rDmg * 0.2;
-        rearWingGroup.rotation.y = rDmg * 0.09;
+        rearWingGroup.position.y = 0.67 - rDmg * 0.16;
+        rearWingGroup.rotation.z = rDmg * (0.24 + 0.065 * Math.sin(timeSec * 14));
+        rearWingGroup.rotation.x = rDmg * 0.34;
+        rearWingGroup.rotation.y = rDmg * 0.16;
       }
 
+      // Stark crooked front & rear wheels (camber + toe splay + suspension drop)
       const suspDmg = 1 - damage.suspension / 100;
-      if (suspDmg > 0.12) {
-        const wobble = Math.sin(timeSec * 14) * suspDmg * 0.022;
-        fl.pivot.rotation.z = suspDmg * 0.22 + wobble;
-        fr.pivot.rotation.z = -suspDmg * 0.16 - wobble * 0.7;
-        flToeOffset = suspDmg * 0.14;
-        frToeOffset = -suspDmg * 0.11;
-        if (suspDmg > 0.35) {
-          rl.pivot.rotation.z = (suspDmg - 0.35) * 0.14;
-          rr.pivot.rotation.z = -(suspDmg - 0.35) * 0.12;
+      if (suspDmg > 0.08) {
+        const wobble = Math.sin(timeSec * 16) * suspDmg * 0.042;
+        fl.pivot.rotation.z = suspDmg * 0.38 + wobble;
+        fr.pivot.rotation.z = -suspDmg * 0.3 - wobble * 0.78;
+        flToeOffset = suspDmg * 0.26;
+        frToeOffset = -suspDmg * 0.21;
+        flDropOffset = suspDmg * 0.055;
+        frDropOffset = suspDmg * 0.038;
+        if (suspDmg > 0.18) {
+          const rearRatio = (suspDmg - 0.18) / 0.82;
+          rl.pivot.rotation.z = rearRatio * 0.28 + wobble * 0.55;
+          rr.pivot.rotation.z = -rearRatio * 0.24 - wobble * 0.45;
+          rlToeOffset = rearRatio * -0.17;
+          rrToeOffset = rearRatio * 0.15;
         } else {
           rl.pivot.rotation.z = 0;
           rr.pivot.rotation.z = 0;
+          rlToeOffset = 0;
+          rrToeOffset = 0;
         }
       } else {
         fl.pivot.rotation.z = 0;
@@ -1830,21 +1896,28 @@ export function buildF1CarModel(
         rr.pivot.rotation.z = 0;
         flToeOffset = 0;
         frToeOffset = 0;
+        rlToeOffset = 0;
+        rrToeOffset = 0;
+        flDropOffset = 0;
+        frDropOffset = 0;
       }
 
       const fwAvgDmg = 1 - (damage.frontWingLeft + damage.frontWingRight) * 0.005;
       const sideDmg = 1 - Math.min(damage.floor, damage.suspension) / 100;
       const puDmg = 1 - damage.powerUnit / 100;
+      const fwImbalance = (damage.frontWingRight - damage.frontWingLeft) / 100;
+      damageChassisTiltZ = THREE.MathUtils.clamp(sideDmg * 0.042 + fwImbalance * 0.025, -0.06, 0.06);
+      damageChassisTiltX = THREE.MathUtils.clamp(fwAvgDmg * 0.026, 0, 0.035);
 
-      if (fwAvgDmg > 0.05) {
+      if (fwAvgDmg > 0.03) {
         noseScuffMesh.visible = true;
-        noseScuffMat.opacity = THREE.MathUtils.clamp(fwAvgDmg * 1.15, 0, 0.92);
+        noseScuffMat.opacity = THREE.MathUtils.clamp(fwAvgDmg * 1.45, 0, 0.98);
       } else {
         noseScuffMesh.visible = false;
       }
 
-      if (sideDmg > 0.05) {
-        const sideOp = THREE.MathUtils.clamp(sideDmg * 1.15, 0, 0.9);
+      if (sideDmg > 0.03) {
+        const sideOp = THREE.MathUtils.clamp(sideDmg * 1.45, 0, 0.98);
         sideLeftScuffMesh.visible = true;
         sideRightScuffMesh.visible = true;
         sideLeftScuffMat.opacity = sideOp;
@@ -1854,8 +1927,8 @@ export function buildF1CarModel(
         sideRightScuffMesh.visible = false;
       }
 
-      if (puDmg > 0.08) {
-        engineScuffMat.opacity = THREE.MathUtils.clamp(puDmg * 1.2, 0, 0.92);
+      if (puDmg > 0.04) {
+        engineScuffMat.opacity = THREE.MathUtils.clamp(puDmg * 1.45, 0, 0.98);
         engineScuffMeshes.forEach((m) => {
           m.visible = true;
         });
@@ -1866,7 +1939,8 @@ export function buildF1CarModel(
       }
 
       const overallDmg = Math.max(fwAvgDmg, sideDmg, puDmg);
-      paintPrimary.roughness = 0.18 + overallDmg * 0.28;
+      paintPrimary.roughness = 0.18 + overallDmg * 0.42;
+      paintPrimary.metalness = Math.max(0.18, 0.52 - overallDmg * 0.28);
     },
     setDrsOpen: (open: boolean, dt: number) => {
       const targetAngle = open ? -0.34 : closedDrsAngle;
@@ -1910,9 +1984,9 @@ export function buildF1CarModel(
       }
       currentJackLift = THREE.MathUtils.damp(currentJackLift, targetLift, 16, dt);
       const liftY = currentJackLift * 0.18;
-      chassisGroup.position.y = baseChassisY + liftY;
-      fl.pivot.position.y = fl.baseY + liftY;
-      fr.pivot.position.y = fr.baseY + liftY;
+      chassisGroup.position.y = baseChassisY + liftY - Math.max(flDropOffset, frDropOffset) * 0.55;
+      fl.pivot.position.y = fl.baseY + liftY - flDropOffset;
+      fr.pivot.position.y = fr.baseY + liftY - frDropOffset;
       rl.pivot.position.y = rl.baseY + liftY;
       rr.pivot.position.y = rr.baseY + liftY;
       suspArmsMesh.position.y = liftY * 0.9;
@@ -1933,6 +2007,8 @@ export function buildF1CarModel(
     ) => {
       fl.pivot.rotation.y = steerAngle + flToeOffset;
       fr.pivot.rotation.y = steerAngle + frToeOffset;
+      rl.pivot.rotation.y = rlToeOffset;
+      rr.pivot.rotation.y = rrToeOffset;
       // Positive steerAngle turns nose left (-X); counter-clockwise +Z rotation turns wheel top left
       steeringWheelMesh.rotation.z = steerAngle * 1.65;
 
@@ -1943,8 +2019,8 @@ export function buildF1CarModel(
       rl.spin.rotation.x -= rearDelta;
       rr.spin.rotation.x -= rearDelta;
 
-      chassisGroup.rotation.z = THREE.MathUtils.clamp(suspensionRoll, -0.065, 0.065);
-      chassisGroup.rotation.x = THREE.MathUtils.clamp(baseRakePitch + suspensionPitch, -0.065, 0.065);
+      chassisGroup.rotation.z = THREE.MathUtils.clamp(suspensionRoll + damageChassisTiltZ, -0.095, 0.095);
+      chassisGroup.rotation.x = THREE.MathUtils.clamp(baseRakePitch + suspensionPitch + damageChassisTiltX, -0.095, 0.095);
     },
     dispose: () => {
       extraTextures.forEach((t) => t.dispose());

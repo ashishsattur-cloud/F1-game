@@ -20,6 +20,8 @@ export interface TrackSample {
   pitOffset: number;
   halfWidth: number;
   wallDist: number;
+  wallDistLeft: number;
+  wallDistRight: number;
   bankAngle: number;
 }
 
@@ -385,6 +387,8 @@ export function buildTrackSpline(circuit: CircuitDefinition): TrackSplineData {
       pitOffset,
       halfWidth: localHalfWidth,
       wallDist: localWallDist,
+      wallDistLeft: localWallDist,
+      wallDistRight: localWallDist,
       bankAngle,
     });
   }
@@ -415,10 +419,10 @@ export function buildTrackSpline(circuit: CircuitDefinition): TrackSplineData {
       }
     }
     // Outside gravel traps on medium/heavy braking corners (skip pit-lane side so bays stay clear)
-    if (c.peakCurvature >= 0.048 || c.isHeavyBraking) {
+    if (c.peakCurvature >= 0.044 || c.isHeavyBraking) {
       const apexSpan = (c.apexIdx - c.entryIdx + sampleCount) % sampleCount;
-      const startK = Math.max(1, Math.floor(apexSpan * 0.35));
-      const endK = span + (c.isHeavyBraking ? 14 : 9);
+      const startK = Math.max(-2, Math.floor(apexSpan * 0.2));
+      const endK = span + (c.isHeavyBraking ? 18 : 12);
       const outsideIsLeft = c.turnDir > 0;
       for (let k = startK; k <= endK; k++) {
         const sp = samples[(c.entryIdx + k + sampleCount) % sampleCount];
@@ -428,6 +432,150 @@ export function buildTrackSpline(circuit: CircuitDefinition): TrackSplineData {
           if (!(sp.inPitZone && sp.pitOffset > 0.3)) sp.gravelRight = true;
         }
       }
+      // On non-city steep/tight hairpins, also carve a wide curved infield gravel pocket inside the apex
+      if (circuit.barrierStyle !== 'street_wall' && c.peakCurvature >= 0.082) {
+        const inStart = Math.max(0, Math.floor(apexSpan * 0.15));
+        const inEnd = Math.min(span + 2, apexSpan + Math.max(6, Math.floor((span - apexSpan) * 0.9)));
+        for (let k = inStart; k <= inEnd; k++) {
+          const sp = samples[(c.entryIdx + k + sampleCount) % sampleCount];
+          if (outsideIsLeft) {
+            if (!(sp.inPitZone && sp.pitOffset > 0.3)) sp.gravelRight = true;
+          } else {
+            if (!(sp.inPitZone && sp.pitOffset < -0.3)) sp.gravelLeft = true;
+          }
+        }
+      }
+    }
+  }
+
+  // Expand per-side gravel traps & outer fence line around steep corners on non-city circuits
+  // (smoothly tapered + mathematically clamped against all non-adjacent track segments)
+  if (circuit.barrierStyle !== 'street_wall') {
+    const extraLeft = new Float32Array(sampleCount);
+    const extraRight = new Float32Array(sampleCount);
+
+    for (const c of corners) {
+      if (c.peakCurvature < 0.044 && !c.isHeavyBraking) continue;
+      const span = (c.exitIdx - c.entryIdx + sampleCount) % sampleCount;
+      const apexSpan = (c.apexIdx - c.entryIdx + sampleCount) % sampleCount;
+      const outsideIsLeft = c.turnDir > 0;
+      const startK = Math.max(-4, Math.floor(apexSpan * 0.1));
+      const endK = span + (c.isHeavyBraking ? 20 : 14);
+      const totalK = Math.max(1, endK - startK);
+      const outerBoost = THREE.MathUtils.clamp(
+        7.5 + c.peakCurvature * 95 + (c.isHeavyBraking ? 6.5 : 0),
+        8.5,
+        22.0
+      );
+
+      for (let k = startK; k <= endK; k++) {
+        const idx = (c.entryIdx + k + sampleCount) % sampleCount;
+        const sp = samples[idx];
+        const u = (k - startK) / totalK;
+        const bell = Math.pow(Math.sin(Math.PI * THREE.MathUtils.clamp(u, 0, 1)), 0.78);
+        const addW = outerBoost * bell;
+        if (outsideIsLeft) {
+          if (!(sp.inPitZone && sp.pitOffset < -0.25)) {
+            extraLeft[idx] = Math.max(extraLeft[idx], addW);
+          }
+        } else {
+          if (!(sp.inPitZone && sp.pitOffset > 0.25)) {
+            extraRight[idx] = Math.max(extraRight[idx], addW);
+          }
+        }
+      }
+
+      if (c.peakCurvature >= 0.082) {
+        const inStart = Math.max(-2, Math.floor(apexSpan * 0.1));
+        const inEnd = Math.min(span + 4, apexSpan + Math.max(8, Math.floor((span - apexSpan) * 0.95)));
+        const inTotal = Math.max(1, inEnd - inStart);
+        const innerBoost = THREE.MathUtils.clamp(4.0 + c.peakCurvature * 40, 4.5, 11.5);
+        for (let k = inStart; k <= inEnd; k++) {
+          const idx = (c.entryIdx + k + sampleCount) % sampleCount;
+          const sp = samples[idx];
+          const u = (k - inStart) / inTotal;
+          const bell = Math.pow(Math.sin(Math.PI * THREE.MathUtils.clamp(u, 0, 1)), 0.82);
+          const addW = innerBoost * bell;
+          if (outsideIsLeft) {
+            if (!(sp.inPitZone && sp.pitOffset > 0.25)) {
+              extraRight[idx] = Math.max(extraRight[idx], addW);
+            }
+          } else {
+            if (!(sp.inPitZone && sp.pitOffset < -0.25)) {
+              extraLeft[idx] = Math.max(extraLeft[idx], addW);
+            }
+          }
+        }
+      }
+    }
+
+    // 3 smooth neighbor passes so gravel trap edges & fences sweep organically
+    const smoothBuf = new Float32Array(sampleCount);
+    const smoothArray = (arr: Float32Array) => {
+      for (let pass = 0; pass < 3; pass++) {
+        for (let i = 0; i < sampleCount; i++) {
+          const p2 = arr[(i - 2 + sampleCount) % sampleCount];
+          const p1 = arr[(i - 1 + sampleCount) % sampleCount];
+          const c0 = arr[i];
+          const n1 = arr[(i + 1) % sampleCount];
+          const n2 = arr[(i + 2) % sampleCount];
+          smoothBuf[i] = (p2 + 2 * p1 + 3 * c0 + 2 * n1 + n2) / 9;
+        }
+        arr.set(smoothBuf);
+      }
+    };
+    smoothArray(extraLeft);
+    smoothArray(extraRight);
+
+    // Clamp every expanded sample strictly clear of all non-adjacent track segments so gravel/fences never overlap
+    const clampSideExtra = (idx: number, side: -1 | 1, rawExtra: number): number => {
+      if (rawExtra <= 0.1) return 0;
+      const s = samples[idx];
+      if (s.inPitZone && Math.sign(s.pitOffset) === side && Math.abs(s.pitOffset) > 0.2) return 0;
+      const baseD = s.wallDist;
+      const maxSteps = Math.ceil(rawExtra / 1.5);
+      let allowed = rawExtra;
+      for (let step = maxSteps; step >= 1; step--) {
+        const testExtra = Math.min(rawExtra, step * 1.5);
+        const px = s.point.x + s.right.x * side * (baseD + testExtra);
+        const pz = s.point.z + s.right.z * side * (baseD + testExtra);
+        let clear = true;
+        for (let j = 0; j < sampleCount; j++) {
+          const wd = Math.min(Math.abs(j - idx), sampleCount - Math.abs(j - idx));
+          if (wd <= 36) continue;
+          const sj = samples[j];
+          const minGap = sj.halfWidth + 5.8 + (sj.inPitZone ? Math.abs(sj.pitOffset) + 4.5 : 0);
+          const dx = sj.point.x - px;
+          const dz = sj.point.z - pz;
+          if (dx * dx + dz * dz < minGap * minGap) {
+            clear = false;
+            break;
+          }
+        }
+        if (clear) {
+          allowed = testExtra;
+          break;
+        }
+        allowed = 0;
+      }
+      return allowed;
+    };
+
+    for (let i = 0; i < sampleCount; i++) {
+      extraLeft[i] = clampSideExtra(i, -1, extraLeft[i]);
+      extraRight[i] = clampSideExtra(i, 1, extraRight[i]);
+    }
+    smoothArray(extraLeft);
+    smoothArray(extraRight);
+
+    for (let i = 0; i < sampleCount; i++) {
+      const s = samples[i];
+      // Prevent pit sides from bulging back out after smoothing
+      const eL = s.inPitZone && s.pitOffset < -0.25 ? 0 : Math.max(0, extraLeft[i]);
+      const eR = s.inPitZone && s.pitOffset > 0.25 ? 0 : Math.max(0, extraRight[i]);
+      s.wallDistLeft = s.wallDist + eL;
+      s.wallDistRight = s.wallDist + eR;
+      s.wallDist = Math.max(s.wallDistLeft, s.wallDistRight);
     }
   }
 

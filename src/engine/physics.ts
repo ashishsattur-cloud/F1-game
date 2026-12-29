@@ -431,10 +431,11 @@ export function stepVehiclePhysics(
   car.pitLimiter = inPitBypass;
 
   const absLat = Math.abs(lateralOffset);
-  car.onCurb = !inPitBypass && absLat >= localHalfWidth - 0.5 && absLat <= localHalfWidth + 1.5;
-  car.offTrack = !inPitBypass && absLat > localHalfWidth + 1.5;
-  const onLeftShoulder = lateralOffset < -(localHalfWidth + 1.5);
-  const onRightShoulder = lateralOffset > localHalfWidth + 1.5;
+  const runoffEdge = localHalfWidth + 1.85;
+  car.onCurb = !inPitBypass && absLat >= localHalfWidth - 0.5 && absLat <= runoffEdge;
+  car.offTrack = !inPitBypass && absLat > runoffEdge;
+  const onLeftShoulder = lateralOffset < -runoffEdge;
+  const onRightShoulder = lateralOffset > runoffEdge;
   car.inGravel =
     !inPitBypass &&
     ((onLeftShoulder && sample.gravelLeft) || (onRightShoulder && sample.gravelRight));
@@ -516,7 +517,8 @@ export function stepVehiclePhysics(
       car.position.y = THREE.MathUtils.damp(car.position.y, retiredTargetY, 28, dt);
     }
     const rSign = Math.sign(postRetiredSample.lateralOffset) || 1;
-    const rMaxLat = postRetiredSample.sample.wallDist - 0.92;
+    const rWallDist = rSign < 0 ? postRetiredSample.sample.wallDistLeft : postRetiredSample.sample.wallDistRight;
+    const rMaxLat = rWallDist - 1.68;
     if (Math.abs(postRetiredSample.lateralOffset) > rMaxLat) {
       const pen = Math.abs(postRetiredSample.lateralOffset) - rMaxLat;
       car.position.addScaledVector(postRetiredSample.sample.right, -rSign * (pen + 0.08));
@@ -871,15 +873,20 @@ export function stepVehiclePhysics(
   const speedSteeringDamp = 1 / (1 + speedMs * 0.044);
   const hairpinLockBoost = 1 + 0.36 * THREE.MathUtils.clamp(1 - speedKmh / 90, 0, 1);
   const maxSteerAngle = 0.44 * speedSteeringDamp * hairpinLockBoost;
-  const damagePull =
-    ((car.damage.frontWingLeft - car.damage.frontWingRight) * 0.00055 +
-      suspDamageRatio * 0.045) *
-    THREE.MathUtils.clamp(speedMs / 35, 0, 1);
-
-  const targetSteerAngle =
-    -inputs.steer * maxSteerAngle * assists.steeringSensitivity + damagePull;
-  const steerSlewRate = THREE.MathUtils.lerp(8.4, 3.8, THREE.MathUtils.clamp(speedKmh / 310, 0, 1));
+  // Dead-straight stability with zero unintended pull + smooth progressive steering & crisp self-centering
+  const steerInput =
+    Math.abs(inputs.steer) < 0.02
+      ? 0
+      : Math.sign(inputs.steer) * Math.pow(Math.abs(inputs.steer), 1.22);
+  const targetSteerAngle = -steerInput * maxSteerAngle * assists.steeringSensitivity;
+  const isReturningToCenter = Math.abs(inputs.steer) < 0.04;
+  const steerSlewRate = isReturningToCenter
+    ? 13.5
+    : THREE.MathUtils.lerp(7.6, 3.8, THREE.MathUtils.clamp(speedKmh / 310, 0, 1));
   car.steerAngle = THREE.MathUtils.damp(car.steerAngle, targetSteerAngle, steerSlewRate, dt);
+  if (isReturningToCenter && Math.abs(car.steerAngle) < 0.0015) {
+    car.steerAngle = 0;
+  }
 
   // Desired yaw rate from bicycle kinematics modulated by front axle load transfer, lockup wash-out & diff
   const wheelbase = 3.24;
@@ -949,21 +956,21 @@ export function stepVehiclePhysics(
     car.angularVel += Math.sign(car.steerAngle) * trailOversteerFactor * 1.15 * dt;
   }
 
-  // Oversteer snap if rear wing heavily damaged under fast cornering
-  if (car.damage.rearWing < 50 && Math.abs(car.steerAngle) > 0.08 && speedKmh > 170) {
-    car.angularVel += Math.sign(car.steerAngle) * 0.45 * dt;
+  // Subtle oversteer hint only while actively cornering with heavy rear wing damage
+  if (car.damage.rearWing < 50 && Math.abs(inputs.steer) > 0.08 && Math.abs(car.steerAngle) > 0.08 && speedKmh > 170) {
+    car.angularVel += Math.sign(car.steerAngle) * 0.16 * dt;
   }
 
-  // Real asymmetric puddle hydroplane tug (pulls gently toward whichever wheel hits deeper water)
+  // Gentle puddle hydroplane tug (never yanks the wheel sharply)
   if (puddleDepth > 0.08 && speedKmh > 65) {
     const puddleSpeedFactor = THREE.MathUtils.clamp((speedKmh - 65) / 170, 0, 1);
-    const tugYaw = -puddleDiff * puddleTireSensitivity * puddleSpeedFactor * 0.85;
+    const tugYaw = -puddleDiff * puddleTireSensitivity * puddleSpeedFactor * 0.16;
     car.angularVel += tugYaw * dt;
   }
 
-  // Deep gravel pebble tug / slight steering wander
-  if (car.inGravel && speedKmh > 14) {
-    const gravelWander = Math.sin(car.position.x * 0.45 + car.position.z * 0.45) * 0.72;
+  // Mild gravel feel without fighting straight-line recovery
+  if (car.inGravel && speedKmh > 18) {
+    const gravelWander = Math.sin(car.position.x * 0.45 + car.position.z * 0.45) * 0.16;
     car.angularVel += gravelWander * speedFactor * dt;
   }
 
@@ -1126,7 +1133,10 @@ export function stepVehiclePhysics(
     Math.sign(postSample.sample.pitOffset) === sign
       ? absPitOffset + PIT_BARRIER_EXTRA * Math.min(1, absPitOffset / 3.5)
       : 0;
-  const maxAllowedLat = postSample.sample.wallDist + pitExtra - 0.92;
+  const sideWallDist =
+    sign < 0 ? postSample.sample.wallDistLeft : postSample.sample.wallDistRight;
+  // Keep the entire 1.32x scaled car width (outer rear tire ~1.54m) cleanly outside barrier faces
+  const maxAllowedLat = sideWallDist + pitExtra - 1.68;
 
   if (Math.abs(postSample.lateralOffset) > maxAllowedLat) {
     // 1. Clamp strictly inside barrier face
@@ -1145,7 +1155,7 @@ export function stepVehiclePhysics(
     if (vn < -1.8) {
       const impactMag = Math.abs(vn);
       events.wallImpactSpeed = impactMag;
-      _impactPos.set(car.position.x - nX * 0.9, car.position.y + 0.35, car.position.z - nZ * 0.9);
+      _impactPos.set(car.position.x - nX * 1.48, car.position.y + 0.35, car.position.z - nZ * 1.48);
       events.impactWorldPos = _impactPos;
 
       // Component damage proportional to inward normal impact velocity; protect slow pit-corridor brushes from spurious DNFs
@@ -1164,18 +1174,17 @@ export function stepVehiclePhysics(
       }
     }
 
-    // 2. Strip ANY velocity moving into the wall and preserve smooth tangential scrape momentum
-    const bounceVn = vn < 0 ? Math.max(1.1, Math.min(8.5, -vn * 0.24)) : vn;
-    const scrapeVt = vt * (vn < -6 ? 0.89 : 0.95);
+    // 2. Strip velocity into the wall with a gentle, controllable glance-off
+    const bounceVn = vn < 0 ? Math.max(0.55, Math.min(2.6, -vn * 0.12)) : vn;
+    const scrapeVt = vt * (vn < -6 ? 0.92 : 0.96);
     car.velocity.x = tX * scrapeVt + nX * bounceVn;
     car.velocity.z = tZ * scrapeVt + nZ * bounceVn;
 
-    // 3. Deflect nose heading away from the barrier so cars glance off instead of wedging
+    // 3. Softly guide nose away from the barrier without jerking the car sideways
     const fwdDotN = _fwd.x * nX + _fwd.z * nZ;
     if (fwdDotN < 0.08) {
-      // Target heading slightly angled inward from the wall tangent (+-8 deg)
       const trackHeading = Math.atan2(-tX, -tZ);
-      const escapeBias = sign * 0.12;
+      const escapeBias = sign * 0.08;
       const desiredHeading = trackHeading + escapeBias;
       let diff = desiredHeading - car.heading;
       if (Number.isFinite(diff)) {
@@ -1185,9 +1194,9 @@ export function stepVehiclePhysics(
       } else {
         diff = 0;
       }
-      const alignRate = fwdDotN < -0.35 ? 0.38 : 0.22;
+      const alignRate = fwdDotN < -0.35 ? 0.24 : 0.14;
       car.heading += diff * alignRate;
-      car.angularVel *= 0.25;
+      car.angularVel *= 0.15;
     }
   }
 

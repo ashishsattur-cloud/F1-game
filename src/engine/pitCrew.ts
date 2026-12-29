@@ -60,24 +60,24 @@ export function buildPitCrewRig(
     new THREE.MeshStandardMaterial({ color: new THREE.Color(suitHex), roughness: 0.55, metalness: 0.1 })
   );
   const trimMat = trackMat(
-    new THREE.MeshStandardMaterial({ color: 0x0f172a, roughness: 0.65, metalness: 0.15 })
+    new THREE.MeshStandardMaterial({ color: 0x2a3340, roughness: 0.68, metalness: 0.12 })
   );
   const helmetMat = trackMat(
     new THREE.MeshStandardMaterial({
       color: new THREE.Color(accentHex),
-      roughness: 0.2,
-      metalness: 0.4,
-      envMapIntensity: 1.25,
+      roughness: 0.38,
+      metalness: 0.2,
+      envMapIntensity: 0.28,
     })
   );
   const visorMat = trackMat(
-    new THREE.MeshStandardMaterial({ color: 0x090d16, roughness: 0.1, metalness: 0.85 })
+    new THREE.MeshStandardMaterial({ color: 0x232b38, roughness: 0.24, metalness: 0.45, envMapIntensity: 0.25 })
   );
   const metalMat = trackMat(
-    new THREE.MeshStandardMaterial({ color: 0xcbd5e1, roughness: 0.28, metalness: 0.88 })
+    new THREE.MeshStandardMaterial({ color: 0x9ea7b3, roughness: 0.52, metalness: 0.45, envMapIntensity: 0.25 })
   );
   const tireMat = trackMat(
-    new THREE.MeshStandardMaterial({ color: 0x16181d, roughness: 0.85 })
+    new THREE.MeshStandardMaterial({ color: 0x2e323a, roughness: 0.86 })
   );
   const oldSideMat = trackMat(
     new THREE.MeshStandardMaterial({

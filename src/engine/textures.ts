@@ -56,18 +56,18 @@ function finishTexture(
 export function createProceduralTextures(maxAnisotropy: number): TextureBundle {
   const aniso = Math.min(maxAnisotropy || 4, 16);
 
-  // 1. Asphalt with dark racing groove and subtle aggregate speckle
+  // 1. Asphalt with natural charcoal racing groove and subtle aggregate speckle
   const [asphC, asphCtx] = makeCanvas(512, 512);
-  asphCtx.fillStyle = '#23262d';
+  asphCtx.fillStyle = '#3c4149';
   asphCtx.fillRect(0, 0, 512, 512);
 
-  // Racing line rubber darkening in the middle
+  // Racing line rubber darkening in the middle (gentle so it never crushes to black)
   const grooveGrad = asphCtx.createLinearGradient(0, 0, 512, 0);
-  grooveGrad.addColorStop(0, 'rgba(18, 20, 24, 0.05)');
-  grooveGrad.addColorStop(0.2, 'rgba(14, 16, 20, 0.35)');
-  grooveGrad.addColorStop(0.5, 'rgba(10, 11, 14, 0.55)');
-  grooveGrad.addColorStop(0.8, 'rgba(14, 16, 20, 0.35)');
-  grooveGrad.addColorStop(1, 'rgba(18, 20, 24, 0.05)');
+  grooveGrad.addColorStop(0, 'rgba(34, 38, 44, 0.04)');
+  grooveGrad.addColorStop(0.2, 'rgba(30, 34, 40, 0.22)');
+  grooveGrad.addColorStop(0.5, 'rgba(26, 29, 35, 0.36)');
+  grooveGrad.addColorStop(0.8, 'rgba(30, 34, 40, 0.22)');
+  grooveGrad.addColorStop(1, 'rgba(34, 38, 44, 0.04)');
   asphCtx.fillStyle = grooveGrad;
   asphCtx.fillRect(0, 0, 512, 512);
 
@@ -75,13 +75,13 @@ export function createProceduralTextures(maxAnisotropy: number): TextureBundle {
   for (let i = 0; i < 16000; i++) {
     const x = Math.random() * 512;
     const y = Math.random() * 512;
-    const shade = 26 + Math.floor(Math.random() * 34);
-    asphCtx.fillStyle = `rgb(${shade},${shade + 1},${shade + 4})`;
+    const shade = 48 + Math.floor(Math.random() * 38);
+    asphCtx.fillStyle = `rgb(${shade},${shade + 2},${shade + 5})`;
     asphCtx.fillRect(x, y, 2, 2);
   }
 
-  // Crisp white track edge lines
-  asphCtx.fillStyle = '#e2e8f0';
+  // Soft off-white track edge lines
+  asphCtx.fillStyle = '#c8c6bf';
   asphCtx.fillRect(14, 0, 12, 512);
   asphCtx.fillRect(486, 0, 12, 512);
 
@@ -174,7 +174,7 @@ export function createProceduralTextures(maxAnisotropy: number): TextureBundle {
 
   // 3. 2x2 Diagonal Carbon-Fiber Twill Weave
   const [carbC, carbCtx] = makeCanvas(128, 128);
-  carbCtx.fillStyle = '#11141a';
+  carbCtx.fillStyle = '#292f39';
   carbCtx.fillRect(0, 0, 128, 128);
   for (let y = 0; y < 128; y += 8) {
     for (let x = 0; x < 128; x += 8) {
@@ -211,12 +211,12 @@ export function createProceduralTextures(maxAnisotropy: number): TextureBundle {
 
   // 4. Start/Finish Checkered Line & Grid Boxes
   const [sfC, sfCtx] = makeCanvas(512, 128);
-  sfCtx.fillStyle = '#1b1e25';
+  sfCtx.fillStyle = '#2e343e';
   sfCtx.fillRect(0, 0, 512, 128);
   const cell = 32;
   for (let row = 0; row < 4; row++) {
     for (let col = 0; col < 16; col++) {
-      sfCtx.fillStyle = (row + col) % 2 === 0 ? '#f8fafc' : '#0f172a';
+      sfCtx.fillStyle = (row + col) % 2 === 0 ? '#d2cfc8' : '#2c3442';
       sfCtx.fillRect(col * cell, row * cell, cell, cell);
     }
   }
@@ -304,7 +304,7 @@ export function createProceduralTextures(maxAnisotropy: number): TextureBundle {
 
   // 9. Sculpted F1 Aero Wheel Cover Texture (carbon disc + radial aero vanes)
   const [wcC, wcCtx] = makeCanvas(256, 256);
-  wcCtx.fillStyle = '#141820';
+  wcCtx.fillStyle = '#2a303b';
   wcCtx.fillRect(0, 0, 256, 256);
   const wGrad = wcCtx.createRadialGradient(128, 128, 16, 128, 128, 124);
   wGrad.addColorStop(0, '#2a303d');
@@ -337,7 +337,7 @@ export function createProceduralTextures(maxAnisotropy: number): TextureBundle {
   (Object.keys(TIRE_COMPOUND_SPECS) as TireCompound[]).forEach((comp) => {
     const spec = TIRE_COMPOUND_SPECS[comp];
     const [tc, tctx] = makeCanvas(256, 256);
-    tctx.fillStyle = '#121316';
+    tctx.fillStyle = '#282b32';
     tctx.fillRect(0, 0, 256, 256);
 
     // Outer compound stripe ring (dual F1 Pirelli-style arcs)
@@ -351,7 +351,7 @@ export function createProceduralTextures(maxAnisotropy: number): TextureBundle {
     tctx.stroke();
 
     // Inner aero rim ring
-    tctx.fillStyle = '#1a1e26';
+    tctx.fillStyle = '#2d333d';
     tctx.beginPath();
     tctx.arc(128, 128, 72, 0, Math.PI * 2);
     tctx.fill();
@@ -413,7 +413,7 @@ export function createProceduralTextures(maxAnisotropy: number): TextureBundle {
     const w = 256;
     const h = 256;
     const [tc, tctx] = makeCanvas(w, h);
-    tctx.fillStyle = '#14161b';
+    tctx.fillStyle = '#2a2e36';
     tctx.fillRect(0, 0, w, h);
 
     // Subtle matte center contact sheen & fine circumferential grain bands

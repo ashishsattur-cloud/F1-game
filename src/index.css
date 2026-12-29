@@ -10,6 +10,7 @@
   --color-card: #1B202C;
   --color-primary: #E10600;
   --color-cyan-accent: #06B6D4;
+  --color-white: #dcd9d2;
 }
 
 @layer base {
@@ -22,7 +23,7 @@
     padding: 0;
     background-color: #0B0D11;
     font-family: var(--font-sans);
-    color: #f1f5f9;
+    color: #d6d3cc;
     overscroll-behavior: none;
     -webkit-tap-highlight-color: transparent;
   }
