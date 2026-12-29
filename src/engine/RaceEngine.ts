@@ -633,13 +633,13 @@ export class RaceEngine {
       skyMood === 'night'
         ? new THREE.HemisphereLight(0xc8e1ff, 0x4f6482, 1.78)
         : skyMood === 'golden'
-          ? new THREE.HemisphereLight(0x9cb9eb, 0x876043, 1.28)
+          ? new THREE.HemisphereLight(0xc5dcf2, 0x727880, 1.22)
           : new THREE.HemisphereLight(0xd4ebff, 0x627082, 1.15);
     this.scene.add(this.hemiLight);
 
     this.sunLight = new THREE.DirectionalLight(
-      skyMood === 'night' ? 0xf4f8ff : skyMood === 'golden' ? 0xffcb88 : 0xfff6e2,
-      skyMood === 'night' ? 2.75 : skyMood === 'golden' ? 2.85 : 2.65
+      skyMood === 'night' ? 0xf4f8ff : skyMood === 'golden' ? 0xfff0d4 : 0xfff6e2,
+      skyMood === 'night' ? 2.75 : skyMood === 'golden' ? 2.72 : 2.65
     );
     this.sunLight.position.copy(this.sunDirVec).multiplyScalar(280);
     if (!this.isSoftwareGl) {
@@ -844,6 +844,9 @@ export class RaceEngine {
     }
     if (this.track?.setVolumetricQualityTier) {
       this.track.setVolumetricQualityTier(this.isSoftwareGl ? 0 : tier);
+    }
+    if (this.track?.setSceneryQualityTier) {
+      this.track.setSceneryQualityTier(this.isSoftwareGl ? 0 : tier);
     }
 
     const dprChanged = Math.abs(this.renderer.getPixelRatio() - targetDpr) > 0.01;
@@ -1086,7 +1089,7 @@ export class RaceEngine {
             (skyMood === 'night'
               ? base * 0.36
               : skyMood === 'golden'
-                ? base * 0.78 * (1 - this.rainIntensity * 0.7)
+                ? base * 0.64 * (1 - this.rainIntensity * 0.72)
                 : base * 0.68 * (1 - this.rainIntensity * 0.72)) * trimScale;
         }
 
@@ -1096,7 +1099,7 @@ export class RaceEngine {
         );
         this.postPass.uniforms.uGodRayStrength.value = godStrength;
         this.postPass.uniforms.uGodRayColor.value.setHex(
-          skyMood === 'night' ? 0xdbeafe : skyMood === 'golden' ? 0xffcf87 : 0xfff1cc
+          skyMood === 'night' ? 0xdbeafe : skyMood === 'golden' ? 0xfff5e3 : 0xfff1cc
         );
 
         const speedKmh = this.playerAgent?.car ? this.playerAgent.car.velocity.length() * 3.6 : 0;

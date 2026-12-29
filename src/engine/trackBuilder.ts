@@ -95,6 +95,7 @@ export interface BuiltTrack {
   ) => void;
   setPlanarCaptureHidden: (hidden: boolean) => void;
   setVolumetricQualityTier: (tier: 0 | 1 | 2) => void;
+  setSceneryQualityTier: (tier: 0 | 1 | 2) => void;
   dispose: () => void;
 }
 
@@ -117,12 +118,23 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
   const volumetricTimeUniforms: Array<{ value: number }> = [];
   const volumetricMidObjects: THREE.Object3D[] = [];
   const volumetricHighObjects: THREE.Object3D[] = [];
+  const tierScaledScenery: Array<{ mesh: THREE.InstancedMesh; maxCount: number }> = [];
+  const registerTierScenery = (mesh: THREE.InstancedMesh, maxCount: number) => {
+    tierScaledScenery.push({ mesh, maxCount });
+  };
   const setVolumetricQualityTier = (tier: 0 | 1 | 2) => {
     for (let i = 0; i < volumetricMidObjects.length; i++) {
       volumetricMidObjects[i].visible = tier >= 1;
     }
     for (let i = 0; i < volumetricHighObjects.length; i++) {
       volumetricHighObjects[i].visible = tier === 2;
+    }
+  };
+  const setSceneryQualityTier = (tier: 0 | 1 | 2) => {
+    const ratio = tier === 2 ? 1.0 : tier === 1 ? 0.65 : 0.4;
+    for (let i = 0; i < tierScaledScenery.length; i++) {
+      const entry = tierScaledScenery[i];
+      entry.mesh.count = entry.maxCount > 0 ? Math.max(1, Math.round(entry.maxCount * ratio)) : 0;
     }
   };
 
@@ -1821,10 +1833,10 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
 
   // Soft volumetric gantry light-haze curtain beneath start/finish gantry
   const gantryHazeColor =
-    circuitMood === 'night' ? 0xdbeafe : circuitMood === 'golden' ? 0xffd194 : 0xfff7e6;
+    circuitMood === 'night' ? 0xdbeafe : circuitMood === 'golden' ? 0xfff7ea : 0xfff9ef;
   const gantryHazeCtrl = createVolumetricBeamMaterial(
     gantryHazeColor,
-    circuitMood === 'night' ? 0.16 : 0.11,
+    circuitMood === 'night' ? 0.16 : 0.1,
     1.6
   );
   trackMat(gantryHazeCtrl.material);
@@ -1840,10 +1852,10 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
 
   // Angled volumetric sun-beam shafts sweeping through start/finish gantry (High tier only)
   const shaftColor =
-    circuitMood === 'night' ? 0xcfe3ff : circuitMood === 'golden' ? 0xffb866 : 0xfff2cc;
+    circuitMood === 'night' ? 0xcfe3ff : circuitMood === 'golden' ? 0xfff2dc : 0xfff6e0;
   const shaftCtrl = createVolumetricBeamMaterial(
     shaftColor,
-    circuitMood === 'night' ? 0.13 : circuitMood === 'golden' ? 0.17 : 0.11,
+    circuitMood === 'night' ? 0.13 : circuitMood === 'golden' ? 0.13 : 0.11,
     1.35
   );
   trackMat(shaftCtrl.material);
@@ -2314,8 +2326,9 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
     length: number,
     tiers: number
   ): { pos: THREE.Vector3; yaw: number } | null => {
-    // Never place a straight grandstand across the tight inside apex of a corner or tunnel/castle corridor
-    if (inSignatureCorridor(sp.t) || sp.signedCurvature * side > 0.028) return null;
+    // Never place a straight grandstand across the tight inside apex of a corner, tunnel/castle corridor, or bridge span
+    const inBridge = sig?.bridgeArchRanges?.some((br) => isTInWrappedRange(sp.t, br.startT, br.endT));
+    if (inSignatureCorridor(sp.t) || inBridge || sp.signedCurvature * side > 0.028) return null;
 
     const dist = sp.wallDist + 5.2;
     const pos = sp.point.clone().addScaledVector(sp.right, side * dist);
@@ -2336,7 +2349,7 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
       for (let zi = 0; zi <= zSteps; zi++) {
         const lz = -halfZLocal + ((halfZLocal * 2) * zi) / zSteps;
         const testPt = new THREE.Vector3(lx, 0, lz).applyAxisAngle(worldUp, yaw).add(pos);
-        if (isNearTrack(testPt.x, testPt.z, wallDist + 2.8, 8.8)) {
+        if (isNearTrack(testPt.x, testPt.z, Math.max(wallDist, sp.wallDist) + 2.8, 14.5)) {
           return null;
         }
       }
@@ -2519,7 +2532,80 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
     specUniforms.uSpecExcitement.value = excitement;
   };
 
-  // 12. Instanced Trackside Scenery (City Towers / Pine Trees with strict bounding-radius clearance)
+  // 12. Instanced Trackside Scenery (City Towers / Pine Trees with strict segment-level bounding-radius clearance)
+  const inProtectedCorridor = (tVal: number) =>
+    inSignatureCorridor(tVal) ||
+    (sig?.bridgeArchRanges?.some((br) => isTInWrappedRange(tVal, br.startT, br.endT)) ?? false);
+
+  const distToSegSqXZ = (
+    px: number,
+    pz: number,
+    ax: number,
+    az: number,
+    bx: number,
+    bz: number
+  ) => {
+    const abx = bx - ax;
+    const abz = bz - az;
+    const abLenSq = abx * abx + abz * abz;
+    if (abLenSq < 1e-6) {
+      const dx = px - ax;
+      const dz = pz - az;
+      return dx * dx + dz * dz;
+    }
+    const t = Math.max(0, Math.min(1, ((px - ax) * abx + (pz - az) * abz) / abLenSq));
+    const cx = ax + abx * t;
+    const cz = az + abz * t;
+    const dx = px - cx;
+    const dz = pz - cz;
+    return dx * dx + dz * dz;
+  };
+
+  // Strict segment-to-point clearance against EVERY road segment, outer wallDist, pit lane, pit garages, and main grandstands
+  const isScenerySpotClear = (
+    px: number,
+    pz: number,
+    footprintR: number,
+    wallPad = 7.0,
+    pitPad = 20.0,
+    checkStands = true
+  ) => {
+    for (let i = 0; i < sampleCount; i++) {
+      const s0 = samples[i];
+      const s1 = samples[(i + 1) % sampleCount];
+      const clear = Math.max(s0.wallDist, s1.wallDist) + footprintR + wallPad;
+      if (
+        distToSegSqXZ(px, pz, s0.point.x, s0.point.z, s1.point.x, s1.point.z) <
+        clear * clear
+      ) {
+        return false;
+      }
+      if (s0.inPitZone && Math.abs(s0.pitOffset) > 0.45) {
+        const pitClear = footprintR + pitPad;
+        const pitClearSq = pitClear * pitClear;
+        const p0x = s0.point.x + s0.right.x * s0.pitOffset;
+        const p0z = s0.point.z + s0.right.z * s0.pitOffset;
+        const pdx = p0x - px;
+        const pdz = p0z - pz;
+        if (pdx * pdx + pdz * pdz < pitClearSq) return false;
+        const pSign = Math.sign(s0.pitOffset);
+        const bx = s0.point.x + s0.right.x * (s0.pitOffset + pSign * PIT_BAY_OFFSET) - px;
+        const bz = s0.point.z + s0.right.z * (s0.pitOffset + pSign * PIT_BAY_OFFSET) - pz;
+        if (bx * bx + bz * bz < pitClearSq) return false;
+      }
+    }
+    if (checkStands) {
+      for (let i = 0; i < placedStandBounds.length; i++) {
+        const st = placedStandBounds[i];
+        const stClear = st.radius + footprintR + 5.0;
+        const dx = st.cx - px;
+        const dz = st.cz - pz;
+        if (dx * dx + dz * dz < stClear * stClear) return false;
+      }
+    }
+    return true;
+  };
+
   if (circuit.barrierStyle === 'street_wall') {
     let nightFacadeTex: THREE.CanvasTexture | null = null;
     if (circuit.isNightRace) {
@@ -2561,39 +2647,73 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
           })
         : new THREE.MeshStandardMaterial({ color: 0xd1d5db, roughness: 0.72, metalness: 0.12 })
     );
-    const count = 75;
+    const count = 190;
     const buildings = new THREE.InstancedMesh(buildingGeo, buildingMat, count);
     const dummy = new THREE.Object3D();
     const bColor = new THREE.Color();
     let placed = 0;
     let attempts = 0;
-    while (placed < count && attempts < 1800) {
+    while (placed < count && attempts < 4800) {
       attempts++;
       const s = samples[Math.floor(Math.random() * sampleCount)];
-      if (inSignatureCorridor(s.t)) continue;
+      if (inProtectedCorridor(s.t)) continue;
       const side = Math.random() > 0.5 ? 1 : -1;
-      const w = 10 + Math.random() * 14;
-      const h = 14 + Math.random() * 34;
-      const d = 10 + Math.random() * 14;
+      const w = 10 + Math.random() * 16;
+      const h = 14 + Math.random() * 38;
+      const d = 10 + Math.random() * 16;
       const halfDiag = 0.5 * Math.hypot(w, d);
 
-      const dist = s.wallDist + halfDiag + 10 + Math.random() * 55;
+      const dist = s.wallDist + halfDiag + 10 + Math.random() * 78;
       const px = s.point.x + s.right.x * side * dist;
       const pz = s.point.z + s.right.z * side * dist;
-      if (isNearTrack(px, pz, wallDist + halfDiag + 6.5)) continue;
+      if (!isScenerySpotClear(px, pz, halfDiag, 8.5, 22.0, true)) continue;
 
       dummy.position.set(px, h * 0.5 - 0.6, pz);
       dummy.rotation.set(0, Math.random() * Math.PI, 0);
       dummy.scale.set(w, h, d);
       dummy.updateMatrix();
       buildings.setMatrixAt(placed, dummy.matrix);
-      bColor.setHSL(0.58, 0.12, circuit.isNightRace ? 0.85 : 0.38 + Math.random() * 0.25);
+      bColor.setHSL(0.58, 0.1, circuit.isNightRace ? 0.85 : 0.44 + Math.random() * 0.24);
       buildings.setColorAt(placed, bColor);
       placed++;
     }
     buildings.count = placed;
     buildings.computeBoundingSphere();
+    staticInstancedMeshes.push(buildings);
+    registerTierScenery(buildings, placed);
     group.add(buildings);
+
+    // Outer distant high-rise skyline ring so city horizons never feel flat or empty
+    const skyTowerCount = 120;
+    const skyTowers = new THREE.InstancedMesh(buildingGeo, buildingMat, skyTowerCount);
+    let skyPlaced = 0;
+    const trackCx = (minX + maxX) * 0.5;
+    const trackCz = (minZ + maxZ) * 0.5;
+    const baseRingR = Math.max(maxX - minX, maxZ - minZ) * 0.62 + 125;
+    for (let i = 0; i < skyTowerCount; i++) {
+      const ang = (i / skyTowerCount) * Math.PI * 2 + (Math.random() - 0.5) * 0.05;
+      const r = baseRingR + Math.random() * 170;
+      const w = 18 + Math.random() * 28;
+      const h = 42 + Math.random() * 78;
+      const d = 18 + Math.random() * 28;
+      const halfDiag = 0.5 * Math.hypot(w, d);
+      const px = trackCx + Math.cos(ang) * r;
+      const pz = trackCz + Math.sin(ang) * r;
+      if (!isScenerySpotClear(px, pz, halfDiag, 24.0, 32.0, true)) continue;
+      dummy.position.set(px, h * 0.5 - 1.5, pz);
+      dummy.rotation.set(0, ang + Math.random() * 0.6, 0);
+      dummy.scale.set(w, h, d);
+      dummy.updateMatrix();
+      skyTowers.setMatrixAt(skyPlaced, dummy.matrix);
+      bColor.setHSL(0.59, 0.12, circuit.isNightRace ? 0.72 : 0.56 + Math.random() * 0.18);
+      skyTowers.setColorAt(skyPlaced, bColor);
+      skyPlaced++;
+    }
+    skyTowers.count = skyPlaced;
+    skyTowers.computeBoundingSphere();
+    staticInstancedMeshes.push(skyTowers);
+    registerTierScenery(skyTowers, skyPlaced);
+    group.add(skyTowers);
 
     // Bright night stadium floodlight gantries + soft additive light cones + radial asphalt light pools
     if (circuit.isNightRace) {
@@ -2704,26 +2824,27 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
     const trunkGeo = trackGeo(new THREE.CylinderGeometry(0.4, 0.7, 4, 6));
     const canopyGeo = trackGeo(new THREE.ConeGeometry(3.8, 10, 7));
     const trunkMat = trackMat(new THREE.MeshStandardMaterial({ color: 0x4b3621, roughness: 0.95 }));
-    const canopyMat = trackMat(new THREE.MeshStandardMaterial({ color: 0x2d5a27, roughness: 0.88 }));
+    const canopyMat = trackMat(new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.88 }));
 
-    const treeCount = 180;
+    const treeCount = 460;
     const trunks = new THREE.InstancedMesh(trunkGeo, trunkMat, treeCount);
     const canopies = new THREE.InstancedMesh(canopyGeo, canopyMat, treeCount);
     const dummy = new THREE.Object3D();
     const tColor = new THREE.Color();
     let placed = 0;
     let attempts = 0;
-    while (placed < treeCount && attempts < 2400) {
+    while (placed < treeCount && attempts < 7200) {
       attempts++;
       const s = samples[Math.floor(Math.random() * sampleCount)];
+      if (inProtectedCorridor(s.t)) continue;
       const side = Math.random() > 0.5 ? 1 : -1;
-      const scale = 0.75 + Math.random() * 0.85;
+      const scale = 0.75 + Math.random() * 1.15;
       const canopyR = 3.8 * scale;
 
-      const dist = wallDist + canopyR + 8 + Math.random() * 110;
+      const dist = s.wallDist + canopyR + 8.5 + Math.random() * 145;
       const px = s.point.x + s.right.x * side * dist;
       const pz = s.point.z + s.right.z * side * dist;
-      if (isNearTrack(px, pz, wallDist + canopyR + 5.0)) continue;
+      if (!isScenerySpotClear(px, pz, canopyR, 7.0, 20.0, true)) continue;
 
       dummy.position.set(px, 2 * scale - 0.6, pz);
       dummy.rotation.set(0, Math.random() * Math.PI * 2, 0);
@@ -2735,7 +2856,7 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
       dummy.updateMatrix();
       canopies.setMatrixAt(placed, dummy.matrix);
 
-      tColor.setHSL(0.28 + (Math.random() - 0.5) * 0.06, 0.42, 0.26 + Math.random() * 0.14);
+      tColor.setHSL(0.28 + (Math.random() - 0.5) * 0.08, 0.36, 0.24 + Math.random() * 0.16);
       canopies.setColorAt(placed, tColor);
       placed++;
     }
@@ -2743,8 +2864,351 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
     canopies.count = placed;
     trunks.computeBoundingSphere();
     canopies.computeBoundingSphere();
+    staticInstancedMeshes.push(trunks, canopies);
+    registerTierScenery(trunks, placed);
+    registerTierScenery(canopies, placed);
     group.add(trunks, canopies);
+
+    // Distant rolling hills ridge ring around permanent circuits for deep layered horizons
+    const hillGeo = trackGeo(new THREE.SphereGeometry(1, 14, 10, 0, Math.PI * 2, 0, Math.PI * 0.55));
+    const hillMat = trackMat(
+      new THREE.MeshStandardMaterial({
+        color: 0xffffff,
+        roughness: 0.96,
+        metalness: 0.0,
+      })
+    );
+    const hillCount = 90;
+    const hills = new THREE.InstancedMesh(hillGeo, hillMat, hillCount);
+    const trackCx = (minX + maxX) * 0.5;
+    const trackCz = (minZ + maxZ) * 0.5;
+    const baseHillR = Math.max(maxX - minX, maxZ - minZ) * 0.62 + 165;
+    let hPlaced = 0;
+    for (let i = 0; i < hillCount; i++) {
+      const ang = (i / hillCount) * Math.PI * 2 + (Math.random() - 0.5) * 0.08;
+      const r = baseHillR + Math.random() * 210;
+      const sx = 48 + Math.random() * 64;
+      const sy = 22 + Math.random() * 44;
+      const sz = 42 + Math.random() * 58;
+      const hillR = Math.max(sx, sz);
+      const px = trackCx + Math.cos(ang) * r;
+      const pz = trackCz + Math.sin(ang) * r;
+      if (!isScenerySpotClear(px, pz, hillR, 48.0, 55.0, true)) continue;
+      dummy.position.set(px, -3.5, pz);
+      dummy.rotation.set(0, ang + Math.random() * 1.2, 0);
+      dummy.scale.set(sx, sy, sz);
+      dummy.updateMatrix();
+      hills.setMatrixAt(hPlaced, dummy.matrix);
+      tColor.setHSL(0.28 + (Math.random() - 0.5) * 0.05, 0.2, 0.34 + Math.random() * 0.12);
+      hills.setColorAt(hPlaced, tColor);
+      hPlaced++;
+    }
+    hills.count = hPlaced;
+    hills.computeBoundingSphere();
+    staticInstancedMeshes.push(hills);
+    registerTierScenery(hills, hPlaced);
+    group.add(hills);
   }
+
+  // 12b. Dense Shared Instanced Foliage, Hospitality Pavilions, Festival Tents, Extra Stands & Race-Day Props
+  {
+    const isStreet = circuit.barrierStyle === 'street_wall';
+    const sDummy = new THREE.Object3D();
+    const sColor = new THREE.Color();
+
+    // Broadleaf deciduous trees (avenue greenery on street circuits & rich forest mix on permanent tracks)
+    const broadCount = isStreet ? 240 : 420;
+    const bTrunkGeo = trackGeo(new THREE.CylinderGeometry(0.28, 0.45, 3.6, 6));
+    const bCrownGeo = trackGeo(new THREE.IcosahedronGeometry(3.4, 1));
+    const bTrunkMat = trackMat(new THREE.MeshStandardMaterial({ color: 0x52402b, roughness: 0.94 }));
+    const bCrownMat = trackMat(new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.9 }));
+    const bTrunks = new THREE.InstancedMesh(bTrunkGeo, bTrunkMat, broadCount);
+    const bCrowns = new THREE.InstancedMesh(bCrownGeo, bCrownMat, broadCount);
+    let bPlaced = 0;
+    for (let att = 0; att < broadCount * 16 && bPlaced < broadCount; att++) {
+      const s = samples[Math.floor(Math.random() * sampleCount)];
+      if (inProtectedCorridor(s.t)) continue;
+      const side = Math.random() > 0.5 ? 1 : -1;
+      const sc = 0.65 + Math.random() * 0.95;
+      const rad = 3.4 * sc * 1.15;
+      const dist = s.wallDist + rad + (isStreet ? 8 + Math.random() * 52 : 9 + Math.random() * 130);
+      const px = s.point.x + s.right.x * side * dist;
+      const pz = s.point.z + s.right.z * side * dist;
+      if (!isScenerySpotClear(px, pz, rad, 6.5, 20.0, true)) continue;
+      sDummy.position.set(px, 1.8 * sc - 0.4, pz);
+      sDummy.rotation.set(0, Math.random() * Math.PI * 2, 0);
+      sDummy.scale.set(sc, sc, sc);
+      sDummy.updateMatrix();
+      bTrunks.setMatrixAt(bPlaced, sDummy.matrix);
+      sDummy.position.set(px, 5.1 * sc - 0.4, pz);
+      sDummy.scale.set(sc * 1.15, sc * 0.88, sc * 1.05);
+      sDummy.updateMatrix();
+      bCrowns.setMatrixAt(bPlaced, sDummy.matrix);
+      sColor.setHSL(0.24 + (Math.random() - 0.5) * 0.08, 0.34, 0.28 + Math.random() * 0.16);
+      bCrowns.setColorAt(bPlaced, sColor);
+      bPlaced++;
+    }
+    bTrunks.count = bPlaced;
+    bCrowns.count = bPlaced;
+    bTrunks.computeBoundingSphere();
+    bCrowns.computeBoundingSphere();
+    staticInstancedMeshes.push(bTrunks, bCrowns);
+    registerTierScenery(bTrunks, bPlaced);
+    registerTierScenery(bCrowns, bPlaced);
+    group.add(bTrunks, bCrowns);
+
+    // Dense trackside low shrubs & hedges hugging outer verges for rich speed cues
+    const shrubCount = isStreet ? 220 : 480;
+    const shrubGeo = trackGeo(new THREE.DodecahedronGeometry(1.5, 0));
+    const shrubMat = trackMat(new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.94 }));
+    const shrubs = new THREE.InstancedMesh(shrubGeo, shrubMat, shrubCount);
+    let shPlaced = 0;
+    for (let att = 0; att < shrubCount * 12 && shPlaced < shrubCount; att++) {
+      const s = samples[Math.floor(Math.random() * sampleCount)];
+      if (inProtectedCorridor(s.t)) continue;
+      const side = Math.random() > 0.5 ? 1 : -1;
+      const sx = 0.9 + Math.random() * 1.4;
+      const sy = 0.55 + Math.random() * 0.65;
+      const sz = 0.9 + Math.random() * 1.6;
+      const rad = Math.max(sx, sz) * 1.5;
+      const dist = s.wallDist + rad + 4.5 + Math.random() * 34;
+      const px = s.point.x + s.right.x * side * dist;
+      const pz = s.point.z + s.right.z * side * dist;
+      if (!isScenerySpotClear(px, pz, rad, 4.2, 18.0, true)) continue;
+      sDummy.position.set(px, sy * 0.55 - 0.15, pz);
+      sDummy.rotation.set(0, Math.random() * Math.PI, 0);
+      sDummy.scale.set(sx, sy, sz);
+      sDummy.updateMatrix();
+      shrubs.setMatrixAt(shPlaced, sDummy.matrix);
+      sColor.setHSL(0.26 + (Math.random() - 0.5) * 0.08, 0.34, 0.25 + Math.random() * 0.14);
+      shrubs.setColorAt(shPlaced, sColor);
+      shPlaced++;
+    }
+    shrubs.count = shPlaced;
+    shrubs.computeBoundingSphere();
+    staticInstancedMeshes.push(shrubs);
+    registerTierScenery(shrubs, shPlaced);
+    group.add(shrubs);
+
+    // Paddock & festival canopy tents (peaked pyramid roofs on white bases)
+    const tentCount = 95;
+    const tentBaseGeo = trackGeo(new THREE.BoxGeometry(5.6, 2.8, 5.6));
+    const tentRoofGeo = trackGeo(new THREE.ConeGeometry(4.5, 2.1, 4));
+    tentRoofGeo.rotateY(Math.PI / 4);
+    const tentBaseMat = trackMat(new THREE.MeshStandardMaterial({ color: 0xe2e8f0, roughness: 0.72 }));
+    const tentRoofMat = trackMat(new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.58 }));
+    const tentBases = new THREE.InstancedMesh(tentBaseGeo, tentBaseMat, tentCount);
+    const tentRoofs = new THREE.InstancedMesh(tentRoofGeo, tentRoofMat, tentCount);
+    const tentPalette = [0xf8fafc, 0x0ea5e9, 0xef4444, 0x10b981, 0xf59e0b, 0x334155];
+    let tPlaced = 0;
+    for (let att = 0; att < tentCount * 16 && tPlaced < tentCount; att++) {
+      const s = samples[Math.floor(Math.random() * sampleCount)];
+      if (inProtectedCorridor(s.t)) continue;
+      const side = Math.random() > 0.5 ? 1 : -1;
+      const sc = 0.8 + Math.random() * 0.55;
+      const tentR = 4.6 * sc;
+      const dist = s.wallDist + tentR + 10 + Math.random() * 58;
+      const px = s.point.x + s.right.x * side * dist;
+      const pz = s.point.z + s.right.z * side * dist;
+      if (!isScenerySpotClear(px, pz, tentR, 8.0, 20.0, true)) continue;
+      const yaw = Math.atan2(-s.tangent.x, -s.tangent.z) + (Math.random() - 0.5) * 0.35;
+      sDummy.position.set(px, 1.4 * sc - 0.25, pz);
+      sDummy.rotation.set(0, yaw, 0);
+      sDummy.scale.set(sc, sc, sc);
+      sDummy.updateMatrix();
+      tentBases.setMatrixAt(tPlaced, sDummy.matrix);
+      sDummy.position.set(px, 3.85 * sc - 0.25, pz);
+      sDummy.updateMatrix();
+      tentRoofs.setMatrixAt(tPlaced, sDummy.matrix);
+      sColor.setHex(tentPalette[tPlaced % tentPalette.length]);
+      tentRoofs.setColorAt(tPlaced, sColor);
+      tPlaced++;
+    }
+    tentBases.count = tPlaced;
+    tentRoofs.count = tPlaced;
+    tentBases.computeBoundingSphere();
+    tentRoofs.computeBoundingSphere();
+    staticInstancedMeshes.push(tentBases, tentRoofs);
+    registerTierScenery(tentBases, tPlaced);
+    registerTierScenery(tentRoofs, tPlaced);
+    group.add(tentBases, tentRoofs);
+
+    // Modern VIP Hospitality Pavilions (modular concrete/glass two-story suites)
+    const pavCount = 55;
+    const pavBodyGeo = trackGeo(new THREE.BoxGeometry(16, 7.6, 8.5));
+    const pavRoofGeo = trackGeo(new THREE.BoxGeometry(17.4, 0.9, 9.8));
+    const pavBodyMat = trackMat(
+      new THREE.MeshStandardMaterial({ color: 0xf1f5f9, roughness: 0.45, metalness: 0.2 })
+    );
+    const pavRoofMat = trackMat(
+      new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.42, metalness: 0.55 })
+    );
+    const pavBodies = new THREE.InstancedMesh(pavBodyGeo, pavBodyMat, pavCount);
+    const pavRoofs = new THREE.InstancedMesh(pavRoofGeo, pavRoofMat, pavCount);
+    let pPlaced = 0;
+    for (let att = 0; att < pavCount * 18 && pPlaced < pavCount; att++) {
+      const s = samples[Math.floor(Math.random() * sampleCount)];
+      if (inProtectedCorridor(s.t)) continue;
+      const side = Math.random() > 0.5 ? 1 : -1;
+      const sc = 0.85 + Math.random() * 0.45;
+      const pavR = 10.0 * sc;
+      const dist = s.wallDist + pavR + 12 + Math.random() * 68;
+      const px = s.point.x + s.right.x * side * dist;
+      const pz = s.point.z + s.right.z * side * dist;
+      if (!isScenerySpotClear(px, pz, pavR, 9.0, 22.0, true)) continue;
+      const yaw = Math.atan2(-s.tangent.x, -s.tangent.z);
+      sDummy.position.set(px, 3.8 * sc - 0.35, pz);
+      sDummy.rotation.set(0, yaw, 0);
+      sDummy.scale.set(sc, sc, sc);
+      sDummy.updateMatrix();
+      pavBodies.setMatrixAt(pPlaced, sDummy.matrix);
+      sDummy.position.set(px, 7.8 * sc - 0.35, pz);
+      sDummy.updateMatrix();
+      pavRoofs.setMatrixAt(pPlaced, sDummy.matrix);
+      pPlaced++;
+    }
+    pavBodies.count = pPlaced;
+    pavRoofs.count = pPlaced;
+    pavBodies.computeBoundingSphere();
+    pavRoofs.computeBoundingSphere();
+    staticInstancedMeshes.push(pavBodies, pavRoofs);
+    registerTierScenery(pavBodies, pPlaced);
+    registerTierScenery(pavRoofs, pPlaced);
+    group.add(pavBodies, pavRoofs);
+
+    // Extra open-air bleacher grandstands scattered cleanly around corner outer banks
+    const extraStandCount = 42;
+    const bleacherShape = new THREE.Shape();
+    bleacherShape.moveTo(0, 0);
+    bleacherShape.lineTo(10, 0);
+    bleacherShape.lineTo(10, 6.2);
+    bleacherShape.lineTo(7.5, 6.2);
+    bleacherShape.lineTo(7.5, 4.6);
+    bleacherShape.lineTo(5.0, 4.6);
+    bleacherShape.lineTo(5.0, 3.0);
+    bleacherShape.lineTo(2.5, 3.0);
+    bleacherShape.lineTo(2.5, 1.4);
+    bleacherShape.lineTo(0, 1.4);
+    bleacherShape.closePath();
+    const bleacherGeo = trackGeo(
+      new THREE.ExtrudeGeometry(bleacherShape, { depth: 22, bevelEnabled: false })
+    );
+    bleacherGeo.translate(-5, 0, -11);
+    const bleacherMat = trackMat(
+      new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.72, metalness: 0.14 })
+    );
+    const extraStands = new THREE.InstancedMesh(bleacherGeo, bleacherMat, extraStandCount);
+    const standHues = [0x94a3b8, 0x64748b, 0x3b82f6, 0xef4444, 0xcbd5e1];
+    let esPlaced = 0;
+    for (let att = 0; att < extraStandCount * 18 && esPlaced < extraStandCount; att++) {
+      const s = samples[Math.floor(Math.random() * sampleCount)];
+      if (inProtectedCorridor(s.t)) continue;
+      const side = Math.random() > 0.5 ? 1 : -1;
+      const sySc = 0.95 + Math.random() * 0.25;
+      const szSc = 0.95 + Math.random() * 0.35;
+      const halfDiag = 0.5 * Math.hypot(10 * 0.95, 22 * szSc);
+      const dist = s.wallDist + halfDiag + 10 + Math.random() * 44;
+      const px = s.point.x + s.right.x * side * dist;
+      const pz = s.point.z + s.right.z * side * dist;
+      if (!isScenerySpotClear(px, pz, halfDiag, 9.0, 22.0, true)) continue;
+      const yaw = Math.atan2(-s.tangent.x, -s.tangent.z) + (side === 1 ? 0 : Math.PI);
+      sDummy.position.set(px, s.point.y - 0.35, pz);
+      sDummy.rotation.set(0, yaw, 0);
+      sDummy.scale.set(0.95, sySc, szSc);
+      sDummy.updateMatrix();
+      extraStands.setMatrixAt(esPlaced, sDummy.matrix);
+      sColor.setHex(standHues[esPlaced % standHues.length]);
+      extraStands.setColorAt(esPlaced, sColor);
+      esPlaced++;
+    }
+    extraStands.count = esPlaced;
+    extraStands.computeBoundingSphere();
+    staticInstancedMeshes.push(extraStands);
+    registerTierScenery(extraStands, esPlaced);
+    group.add(extraStands);
+
+    // Trackside race-day props: marshal huts, parked broadcast/support trucks, TV towers
+    const hutCount = 90;
+    const hutGeo = trackGeo(new THREE.BoxGeometry(2.6, 2.5, 3.2));
+    const hutMat = trackMat(new THREE.MeshStandardMaterial({ color: 0xf8fafc, roughness: 0.6 }));
+    const huts = new THREE.InstancedMesh(hutGeo, hutMat, hutCount);
+    let hutPlaced = 0;
+    for (let i = 0; i < sampleCount && hutPlaced < hutCount; i += Math.max(4, Math.floor(sampleCount / hutCount))) {
+      const s = samples[i];
+      if (inProtectedCorridor(s.t)) continue;
+      const side = hutPlaced % 2 === 0 ? 1 : -1;
+      const px = s.point.x + s.right.x * side * (s.wallDist + 6.5);
+      const pz = s.point.z + s.right.z * side * (s.wallDist + 6.5);
+      if (!isScenerySpotClear(px, pz, 2.1, 4.0, 18.0, true)) continue;
+      sDummy.position.set(px, s.point.y + 1.15, pz);
+      sDummy.rotation.set(0, Math.atan2(-s.tangent.x, -s.tangent.z), 0);
+      sDummy.scale.set(1, 1, 1);
+      sDummy.updateMatrix();
+      huts.setMatrixAt(hutPlaced, sDummy.matrix);
+      hutPlaced++;
+    }
+    huts.count = hutPlaced;
+    huts.computeBoundingSphere();
+    staticInstancedMeshes.push(huts);
+    registerTierScenery(huts, hutPlaced);
+    group.add(huts);
+
+    const truckCount = 52;
+    const truckGeo = trackGeo(new THREE.BoxGeometry(2.6, 3.3, 8.8));
+    const truckMat = trackMat(new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.48, metalness: 0.3 }));
+    const trucks = new THREE.InstancedMesh(truckGeo, truckMat, truckCount);
+    const truckPalette = [0xf8fafc, 0x1e293b, 0xef4444, 0x0284c7, 0x16a34a, 0xd97706];
+    let trPlaced = 0;
+    for (let att = 0; att < truckCount * 16 && trPlaced < truckCount; att++) {
+      const s = samples[Math.floor(Math.random() * sampleCount)];
+      if (inProtectedCorridor(s.t)) continue;
+      const side = Math.random() > 0.5 ? 1 : -1;
+      const truckR = 4.6;
+      const dist = s.wallDist + truckR + 8.5 + Math.random() * 38;
+      const px = s.point.x + s.right.x * side * dist;
+      const pz = s.point.z + s.right.z * side * dist;
+      if (!isScenerySpotClear(px, pz, truckR, 7.5, 20.0, true)) continue;
+      sDummy.position.set(px, s.point.y + 1.45, pz);
+      sDummy.rotation.set(0, Math.atan2(-s.tangent.x, -s.tangent.z) + (Math.random() - 0.5) * 0.4, 0);
+      sDummy.scale.set(1, 1, 1);
+      sDummy.updateMatrix();
+      trucks.setMatrixAt(trPlaced, sDummy.matrix);
+      sColor.setHex(truckPalette[trPlaced % truckPalette.length]);
+      trucks.setColorAt(trPlaced, sColor);
+      trPlaced++;
+    }
+    trucks.count = trPlaced;
+    trucks.computeBoundingSphere();
+    staticInstancedMeshes.push(trucks);
+    registerTierScenery(trucks, trPlaced);
+    group.add(trucks);
+
+    const towerCount = 36;
+    const towerGeo = trackGeo(new THREE.BoxGeometry(1.1, 14.5, 1.1));
+    const towerMat = trackMat(new THREE.MeshStandardMaterial({ color: 0x334155, roughness: 0.45, metalness: 0.65 }));
+    const towers = new THREE.InstancedMesh(towerGeo, towerMat, towerCount);
+    let twPlaced = 0;
+    for (let i = 0; i < sampleCount && twPlaced < towerCount; i += Math.max(8, Math.floor(sampleCount / towerCount))) {
+      const s = samples[i];
+      if (inProtectedCorridor(s.t)) continue;
+      const side = twPlaced % 2 === 0 ? -1 : 1;
+      const px = s.point.x + s.right.x * side * (s.wallDist + 8.0);
+      const pz = s.point.z + s.right.z * side * (s.wallDist + 8.0);
+      if (!isScenerySpotClear(px, pz, 1.6, 5.2, 18.0, true)) continue;
+      sDummy.position.set(px, s.point.y + 7.1, pz);
+      sDummy.rotation.set(0, Math.atan2(-s.tangent.x, -s.tangent.z), 0);
+      sDummy.scale.set(1, 1, 1);
+      sDummy.updateMatrix();
+      towers.setMatrixAt(twPlaced, sDummy.matrix);
+      twPlaced++;
+    }
+    towers.count = twPlaced;
+    towers.computeBoundingSphere();
+    staticInstancedMeshes.push(towers);
+    registerTierScenery(towers, twPlaced);
+    group.add(towers);
+  }
+
 
   // 13. Suzuka Crossover Bridge Support Piers (strictly clear of ALL crossing/adjacent roads)
   if (circuit.id === 'suzuka') {
@@ -3112,7 +3576,12 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
     for (let i = 0; i < relicCount; i++) {
       const p0 = relicCurve.getPoint(i / relicCount);
       const p1 = relicCurve.getPoint((i + 1) / relicCount);
-      if (isNearTrack(p0.x, p0.z, wallDist + 8.5)) continue;
+      if (
+        !isScenerySpotClear(p0.x, p0.z, 13.0, 6.0, 16.0, false) ||
+        !isScenerySpotClear(p1.x, p1.z, 13.0, 6.0, 16.0, false)
+      ) {
+        continue;
+      }
       const tan0 = relicCurve.getTangent(i / relicCount).normalize();
       const tan1 = relicCurve.getTangent((i + 1) / relicCount).normalize();
       const right0 = new THREE.Vector3().crossVectors(tan0, worldUp).normalize();
@@ -3542,20 +4011,23 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
     const hDummy = new THREE.Object3D();
     let hPlaced = 0;
     let hTries = 0;
-    while (hPlaced < hillCount && hTries < 600) {
+    while (hPlaced < hillCount && hTries < 700) {
       hTries++;
       const s = samples[Math.floor(Math.random() * sampleCount)];
+      if (inProtectedCorridor(s.t)) continue;
       const side = Math.random() > 0.5 ? 1 : -1;
       const rad = 32 + Math.random() * 58;
+      const zStretch = 0.75 + Math.random() * 0.45;
+      const hillR = rad * Math.max(1, zStretch);
       const height = 10 + Math.random() * 24;
-      const dist = wallDist + rad + 26 + Math.random() * 145;
+      const dist = s.wallDist + hillR + 38 + Math.random() * 145;
       const px = s.point.x + s.right.x * side * dist;
       const pz = s.point.z + s.right.z * side * dist;
-      if (isNearTrack(px, pz, wallDist + rad + 16)) continue;
+      if (!isScenerySpotClear(px, pz, hillR, 28.0, 36.0, true)) continue;
 
       hDummy.position.set(px, height * 0.35 - 1.2, pz);
       hDummy.rotation.set(0, Math.random() * Math.PI * 2, 0);
-      hDummy.scale.set(rad, height, rad * (0.75 + Math.random() * 0.45));
+      hDummy.scale.set(rad, height, rad * zStretch);
       hDummy.updateMatrix();
       hills.setMatrixAt(hPlaced++, hDummy.matrix);
     }
@@ -3572,7 +4044,7 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
   ): { x: number; z: number } => {
     const cx = (minX + maxX) * 0.5;
     const cz = (minZ + maxZ) * 0.5;
-    if (!isNearTrack(prefX, prefZ, clearanceRadius)) {
+    if (isScenerySpotClear(prefX, prefZ, clearanceRadius, 8.0, 18.0, false)) {
       return { x: prefX, z: prefZ };
     }
     const dirX = prefX - cx || 1;
@@ -3580,14 +4052,14 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
     const len = Math.hypot(dirX, dirZ) || 1;
     const nx = dirX / len;
     const nz = dirZ / len;
-    for (let step = 1; step <= 14; step++) {
+    for (let step = 1; step <= 18; step++) {
       const tx = prefX + nx * step * 24;
       const tz = prefZ + nz * step * 24;
-      if (!isNearTrack(tx, tz, clearanceRadius)) {
+      if (isScenerySpotClear(tx, tz, clearanceRadius, 8.0, 18.0, false)) {
         return { x: tx, z: tz };
       }
     }
-    return { x: maxX + clearanceRadius + 30, z: cz };
+    return { x: maxX + clearanceRadius + 40, z: cz };
   };
 
   // Shared Ferris Wheel builder for Marina Bay & Suzuka
@@ -4137,6 +4609,7 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
     setPlanarReflection,
     setPlanarCaptureHidden,
     setVolumetricQualityTier,
+    setSceneryQualityTier,
     racingLineMesh,
     startLights,
     pitChevronMats,

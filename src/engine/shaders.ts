@@ -92,24 +92,28 @@ const SKY_FRAG = /* glsl */ `
     // Bright subtle ground bounce so lower HDR reflections stay lifted and never black
     if (dir.y < 0.0) {
       float under = clamp(-dir.y * 3.0, 0.0, 1.0);
-      vec3 dayBounce = mix(vec3(0.28, 0.30, 0.34), vec3(0.32, 0.23, 0.17), uGoldenMix);
+      vec3 dayBounce = mix(vec3(0.28, 0.30, 0.34), vec3(0.30, 0.32, 0.35), uGoldenMix);
       vec3 groundBounce = mix(
-        uHorizonColor * 0.72,
+        uHorizonColor * 0.78,
         mix(dayBounce, vec3(0.11, 0.15, 0.24), uNightMix),
         under
       );
       col = mix(col, groundBounce, clamp(-dir.y * 4.0, 0.0, 1.0));
     }
 
-    // Horizon atmospheric Mie forward scattering band (lush golden hour & crisp day haze)
+    // Subtle atmospheric horizon Mie forward scattering (whitish-gold near sun, crisp blue away from sun)
     float sunAmt = clamp(dot(dir, normalize(uSunDir)), 0.0, 1.0);
-    float horizonBand = exp(-abs(dir.y) * mix(6.5, 4.2, uGoldenMix));
-    float mieGlow = pow(max(sunAmt, 0.0001), mix(4.5, 2.8, uGoldenMix)) * horizonBand;
-    col += uSunColor * mieGlow * (0.48 + 0.65 * uGoldenMix) * (1.0 - uNightMix * 0.8) * (1.0 - uRainIntensity * 0.65);
+    float horizonBand = exp(-abs(dir.y) * mix(6.5, 5.4, uGoldenMix));
+    float mieGlow = pow(max(sunAmt, 0.0001), mix(4.5, 4.0, uGoldenMix)) * horizonBand;
+    col += uSunColor * mieGlow * (0.42 + 0.24 * uGoldenMix) * (1.0 - uNightMix * 0.8) * (1.0 - uRainIntensity * 0.65);
+
+    // Subtle whitish horizon mist band for photographic atmospheric depth
+    float mistBand = exp(-abs(dir.y) * 9.0) * (0.14 + 0.10 * uGoldenMix) * (1.0 - uNightMix * 0.85);
+    col = mix(col, mix(uHorizonColor, vec3(0.92, 0.94, 0.96), 0.45), mistBand);
 
     // High-dynamic-range solar halo & sharp disc for realistic clearcoat / puddle speculars
     float sunVis = (1.0 - smoothstep(0.42, 0.96, uCloudCoverage) * 0.78) * (1.0 - uNightMix * 0.75);
-    float halo = pow(max(sunAmt, 0.0001), mix(10.0, 6.5, uGoldenMix)) * (0.55 + 0.35 * uGoldenMix) * sunVis;
+    float halo = pow(max(sunAmt, 0.0001), mix(10.0, 9.0, uGoldenMix)) * (0.50 + 0.18 * uGoldenMix) * sunVis;
     float disc = smoothstep(0.9982, 0.9994, sunAmt) * uSunDiscPeak * sunVis;
     col += uSunColor * (halo + disc);
 
@@ -125,29 +129,38 @@ const SKY_FRAG = /* glsl */ `
       }
     }
 
-    // Drifting multi-layer volumetric-style clouds above horizon
+    // Drifting dual-layer realistic clouds: high wispy cirrus + soft puffy cumulus
     if (dir.y > 0.015) {
-      vec2 cloudUv = dir.xz / (dir.y + 0.18) * 1.45;
+      vec2 cirrusUv = dir.xz / (dir.y + 0.24) * vec2(2.6, 0.95);
+      vec2 cirrusDrift = vec2(uTime * 0.0045, uTime * 0.0018);
+      float cStreak = fbm(cirrusUv + cirrusDrift);
+      float cAlpha = smoothstep(0.56, 0.84, cStreak) * smoothstep(0.03, 0.22, dir.y);
+      cAlpha *= mix(0.42, 0.15, clamp(uCloudCoverage, 0.0, 1.0)) * (1.0 - uNightMix * 0.6);
+      vec3 cirrusCol = mix(vec3(0.92, 0.95, 0.98), uSunColor, sunAmt * 0.18 * uGoldenMix);
+      col = mix(col, cirrusCol, cAlpha);
+
+      vec2 cloudUv = dir.xz / (dir.y + 0.18) * 1.48;
       vec2 driftA = vec2(uTime * 0.0085, uTime * 0.0032);
       vec2 driftB = vec2(-uTime * 0.0042, uTime * 0.0064);
       float n1 = fbm(cloudUv + driftA);
-      float n2 = fbm(cloudUv * 2.15 + driftB + vec2(3.7, 9.2));
-      float cloudField = mix(n1, n2, 0.38);
+      float n2 = fbm(cloudUv * 2.2 + driftB + vec2(3.7, 9.2));
+      float cloudField = mix(n1, n2, 0.40);
 
-      float thresh = mix(0.55, 0.25, clamp(uCloudCoverage, 0.0, 1.0));
-      float cloudAlpha = smoothstep(thresh, thresh + 0.26, cloudField);
-      cloudAlpha *= smoothstep(0.015, 0.16, dir.y) * (0.64 + 0.32 * clamp(uCloudCoverage, 0.0, 1.0));
+      float thresh = mix(0.52, 0.25, clamp(uCloudCoverage, 0.0, 1.0));
+      float cloudAlpha = smoothstep(thresh, thresh + 0.24, cloudField);
+      cloudAlpha *= smoothstep(0.015, 0.16, dir.y) * (0.68 + 0.28 * clamp(uCloudCoverage, 0.0, 1.0));
 
-      float litSide = smoothstep(0.32, 0.84, n1 - n2 * 0.24 + sunAmt * 0.32);
-      vec3 darkBase = uCloudColor * mix(0.86, 0.64, uRainIntensity);
+      float litSide = smoothstep(0.28, 0.82, n1 - n2 * 0.22 + sunAmt * 0.30);
+      vec3 coolBelly = mix(uCloudColor * 0.86, vec3(0.68, 0.74, 0.82), mix(0.32, 0.48, uGoldenMix));
+      vec3 darkBase = mix(coolBelly, uCloudColor * 0.62, uRainIntensity);
       vec3 brightTop = mix(
-        uCloudColor * 1.24,
-        uSunColor * 1.08,
-        sunAmt * 0.38 * (1.0 - uRainIntensity * 0.65)
+        mix(uCloudColor * 1.18, vec3(0.97, 0.98, 0.99), 0.35),
+        uSunColor * 1.04,
+        sunAmt * (0.20 + 0.14 * uGoldenMix) * (1.0 - uRainIntensity * 0.65)
       );
       vec3 cloudCol = mix(darkBase, brightTop, litSide * (1.0 - uNightMix * 0.35));
 
-      col = mix(col, cloudCol, cloudAlpha * 0.86);
+      col = mix(col, cloudCol, cloudAlpha * 0.88);
     }
 
     // Guarantee finite linear HDR radiance values (safe for HalfFloat PMREMGenerator!)
@@ -165,9 +178,9 @@ const _tmpNightZenithTarget = new THREE.Color(0x1f314d);
 const _tmpNightCloudTarget = new THREE.Color(0x3a4d68);
 const _tmpDayZenithRain = new THREE.Color(0x6d7f94);
 const _tmpDayCloudRain = new THREE.Color(0x9aa8b8);
-const _tmpGoldenZenith = new THREE.Color(0x3c4f82);
-const _tmpGoldenCloud = new THREE.Color(0xffcfa0);
-const _tmpGoldenHorizonMix = new THREE.Color(0xffb36b);
+const _tmpGoldenZenith = new THREE.Color(0x5b90cc);
+const _tmpGoldenCloud = new THREE.Color(0xf2f1ed);
+const _tmpGoldenHorizonMix = new THREE.Color(0xeae3d6);
 
 export function createSkyDome(
   isNightRace: boolean,
@@ -181,29 +194,29 @@ export function createSkyDome(
     uSunDir: { value: new THREE.Vector3(0.45, 0.72, 0.36).normalize() },
     uZenithColor: {
       value: new THREE.Color(
-        startMood === 'night' ? 0x162945 : startMood === 'golden' ? 0x3c4f82 : 0x3a82c9
+        startMood === 'night' ? 0x162945 : startMood === 'golden' ? 0x5b90cc : 0x3a82c9
       ),
     },
     uHorizonColor: {
       value: new THREE.Color(
-        startMood === 'night' ? 0x354d70 : startMood === 'golden' ? 0xf2a666 : 0xc4ddf2
+        startMood === 'night' ? 0x354d70 : startMood === 'golden' ? 0xd9e1e8 : 0xc4ddf2
       ),
     },
     uCloudColor: {
       value: new THREE.Color(
-        startMood === 'night' ? 0x4b6280 : startMood === 'golden' ? 0xffcfa0 : 0xf4f8fc
+        startMood === 'night' ? 0x4b6280 : startMood === 'golden' ? 0xf2f1ed : 0xf4f8fc
       ),
     },
     uSunColor: {
       value: new THREE.Color(
-        startMood === 'night' ? 0xe6f0ff : startMood === 'golden' ? 0xffbe73 : 0xfff5de
+        startMood === 'night' ? 0xe6f0ff : startMood === 'golden' ? 0xfff1d4 : 0xfff5de
       ),
     },
-    uCloudCoverage: { value: 0.32 },
+    uCloudCoverage: { value: 0.36 },
     uRainIntensity: { value: 0 },
     uNightMix: { value: startMood === 'night' ? 1 : 0 },
     uGoldenMix: { value: startMood === 'golden' ? 1 : 0 },
-    uSunDiscPeak: { value: startMood === 'night' ? 3.2 : startMood === 'golden' ? 7.2 : 8.0 },
+    uSunDiscPeak: { value: startMood === 'night' ? 3.2 : startMood === 'golden' ? 6.8 : 8.0 },
   };
   const mat = new THREE.ShaderMaterial({
     uniforms,
@@ -243,11 +256,11 @@ export function createSkyDome(
       uniforms.uNightMix.value = 1;
       uniforms.uGoldenMix.value = 0;
     } else if (resolvedMood === 'golden') {
-      _tmpZenith.copy(_tmpGoldenZenith).lerp(_tmpDayZenithRain, mixAmt * 0.72);
-      _tmpHorizon.copy(_tmpClear).lerp(_tmpGoldenHorizonMix, 0.35).lerp(_tmpRain, mixAmt * 0.72);
-      _tmpCloud.copy(_tmpGoldenCloud).lerp(_tmpDayCloudRain, mixAmt * 0.75);
-      uniforms.uSunColor.value.setHex(0xffc070);
-      uniforms.uSunDiscPeak.value = 7.2;
+      _tmpZenith.copy(_tmpGoldenZenith).lerp(_tmpDayZenithRain, mixAmt * 0.78);
+      _tmpHorizon.copy(_tmpClear).lerp(_tmpGoldenHorizonMix, 0.38).lerp(_tmpRain, mixAmt * 0.76);
+      _tmpCloud.copy(_tmpGoldenCloud).lerp(_tmpDayCloudRain, mixAmt * 0.78);
+      uniforms.uSunColor.value.setHex(0xfff1d4);
+      uniforms.uSunDiscPeak.value = 6.8;
       uniforms.uNightMix.value = 0;
       uniforms.uGoldenMix.value = 1;
     } else {
