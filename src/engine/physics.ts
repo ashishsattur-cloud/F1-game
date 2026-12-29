@@ -518,7 +518,7 @@ export function stepVehiclePhysics(
     }
     const rSign = Math.sign(postRetiredSample.lateralOffset) || 1;
     const rWallDist = rSign < 0 ? postRetiredSample.sample.wallDistLeft : postRetiredSample.sample.wallDistRight;
-    const rMaxLat = rWallDist - 1.68;
+    const rMaxLat = rWallDist - 1.74;
     if (Math.abs(postRetiredSample.lateralOffset) > rMaxLat) {
       const pen = Math.abs(postRetiredSample.lateralOffset) - rMaxLat;
       car.position.addScaledVector(postRetiredSample.sample.right, -rSign * (pen + 0.08));
@@ -1135,8 +1135,8 @@ export function stepVehiclePhysics(
       : 0;
   const sideWallDist =
     sign < 0 ? postSample.sample.wallDistLeft : postSample.sample.wallDistRight;
-  // Keep the entire 1.32x scaled car width (outer rear tire ~1.54m) cleanly outside barrier faces
-  const maxAllowedLat = sideWallDist + pitExtra - 1.68;
+  // Keep the entire 1.32x scaled car width with widened rear tires (~1.56m outer edge) cleanly outside barrier faces
+  const maxAllowedLat = sideWallDist + pitExtra - 1.74;
 
   if (Math.abs(postSample.lateralOffset) > maxAllowedLat) {
     // 1. Clamp strictly inside barrier face
@@ -1155,7 +1155,7 @@ export function stepVehiclePhysics(
     if (vn < -1.8) {
       const impactMag = Math.abs(vn);
       events.wallImpactSpeed = impactMag;
-      _impactPos.set(car.position.x - nX * 1.48, car.position.y + 0.35, car.position.z - nZ * 1.48);
+      _impactPos.set(car.position.x - nX * 1.54, car.position.y + 0.35, car.position.z - nZ * 1.54);
       events.impactWorldPos = _impactPos;
 
       // Component damage proportional to inward normal impact velocity; protect slow pit-corridor brushes from spurious DNFs

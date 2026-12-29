@@ -56,34 +56,37 @@ function finishTexture(
 export function createProceduralTextures(maxAnisotropy: number): TextureBundle {
   const aniso = Math.min(maxAnisotropy || 4, 16);
 
-  // 1. Asphalt with natural charcoal racing groove and subtle aggregate speckle
+  // 1. Asphalt with warm-neutral broadcast tarmac tone and subtle charcoal racing groove
   const [asphC, asphCtx] = makeCanvas(512, 512);
-  asphCtx.fillStyle = '#3c4149';
+  asphCtx.fillStyle = '#5a5b57';
   asphCtx.fillRect(0, 0, 512, 512);
 
-  // Racing line rubber darkening in the middle (gentle so it never crushes to black)
+  // Gentle rubbered racing groove down the center
   const grooveGrad = asphCtx.createLinearGradient(0, 0, 512, 0);
-  grooveGrad.addColorStop(0, 'rgba(34, 38, 44, 0.04)');
-  grooveGrad.addColorStop(0.2, 'rgba(30, 34, 40, 0.22)');
-  grooveGrad.addColorStop(0.5, 'rgba(26, 29, 35, 0.36)');
-  grooveGrad.addColorStop(0.8, 'rgba(30, 34, 40, 0.22)');
-  grooveGrad.addColorStop(1, 'rgba(34, 38, 44, 0.04)');
+  grooveGrad.addColorStop(0, 'rgba(64, 63, 58, 0.05)');
+  grooveGrad.addColorStop(0.22, 'rgba(54, 53, 49, 0.20)');
+  grooveGrad.addColorStop(0.5, 'rgba(44, 43, 40, 0.32)');
+  grooveGrad.addColorStop(0.78, 'rgba(54, 53, 49, 0.20)');
+  grooveGrad.addColorStop(1, 'rgba(64, 63, 58, 0.05)');
   asphCtx.fillStyle = grooveGrad;
   asphCtx.fillRect(0, 0, 512, 512);
 
-  // Aggregate grain
+  // Subtle warm-neutral mineral aggregate grain
   for (let i = 0; i < 16000; i++) {
     const x = Math.random() * 512;
     const y = Math.random() * 512;
-    const shade = 48 + Math.floor(Math.random() * 38);
-    asphCtx.fillStyle = `rgb(${shade},${shade + 2},${shade + 5})`;
+    const shade = 74 + Math.floor(Math.random() * 38);
+    asphCtx.fillStyle = `rgb(${shade + 2},${shade + 1},${shade - 2})`;
     asphCtx.fillRect(x, y, 2, 2);
   }
 
-  // Soft off-white track edge lines
-  asphCtx.fillStyle = '#c8c6bf';
-  asphCtx.fillRect(14, 0, 12, 512);
-  asphCtx.fillRect(486, 0, 12, 512);
+  // Crisp muted cream outer track edge lines + subtle warm ochre inner border line
+  asphCtx.fillStyle = '#d4cfc4';
+  asphCtx.fillRect(14, 0, 11, 512);
+  asphCtx.fillRect(487, 0, 11, 512);
+  asphCtx.fillStyle = 'rgba(202, 174, 108, 0.72)';
+  asphCtx.fillRect(30, 0, 4, 512);
+  asphCtx.fillRect(478, 0, 4, 512);
 
   const asphalt = finishTexture(asphC, aniso, 1, 1);
 
@@ -172,15 +175,15 @@ export function createProceduralTextures(maxAnisotropy: number): TextureBundle {
   curbCtx.fillRect(0, 0, 18, 256);
   const curb = finishTexture(curbC, aniso, 1, 1);
 
-  // 3. 2x2 Diagonal Carbon-Fiber Twill Weave
+  // 3. Crisp 2x2 Diagonal Carbon-Fiber Twill Weave (sharp readability on halo & aero)
   const [carbC, carbCtx] = makeCanvas(128, 128);
-  carbCtx.fillStyle = '#292f39';
+  carbCtx.fillStyle = '#323842';
   carbCtx.fillRect(0, 0, 128, 128);
   for (let y = 0; y < 128; y += 8) {
     for (let x = 0; x < 128; x += 8) {
       const phase = ((x + y) >> 3) % 4;
       carbCtx.fillStyle =
-        phase === 0 ? '#2b3240' : phase === 1 ? '#1e232e' : phase === 2 ? '#12151c' : '#181c25';
+        phase === 0 ? '#4d5564' : phase === 1 ? '#323845' : phase === 2 ? '#1a1f28' : '#252b35';
       carbCtx.fillRect(x, y, 7, 7);
     }
   }
@@ -196,8 +199,8 @@ export function createProceduralTextures(maxAnisotropy: number): TextureBundle {
       const localX = (x & 7) / 7;
       const localY = (y & 7) / 7;
       const diag = (cellX + cellY) % 4 < 2;
-      const dx = diag ? (localX - 0.5) * 0.65 : (localY - 0.5) * 0.25;
-      const dy = diag ? (localY - 0.5) * 0.25 : (localX - 0.5) * 0.65;
+      const dx = diag ? (localX - 0.5) * 0.82 : (localY - 0.5) * 0.34;
+      const dy = diag ? (localY - 0.5) * 0.34 : (localX - 0.5) * 0.82;
       const invLen = 1 / Math.sqrt(dx * dx + dy * dy + 1);
       const p = (y * 128 + x) * 4;
       cnImg.data[p] = Math.round((dx * invLen * 0.5 + 0.5) * 255);
@@ -337,17 +340,17 @@ export function createProceduralTextures(maxAnisotropy: number): TextureBundle {
   (Object.keys(TIRE_COMPOUND_SPECS) as TireCompound[]).forEach((comp) => {
     const spec = TIRE_COMPOUND_SPECS[comp];
     const [tc, tctx] = makeCanvas(256, 256);
-    tctx.fillStyle = '#282b32';
+    tctx.fillStyle = '#282b30';
     tctx.fillRect(0, 0, 256, 256);
 
-    // Outer compound stripe ring (dual F1 Pirelli-style arcs)
+    // Outer compound stripe ring (sleek thin F1 broadcast arcs)
     tctx.strokeStyle = spec.color;
-    tctx.lineWidth = 14;
+    tctx.lineWidth = 10;
     tctx.beginPath();
-    tctx.arc(128, 128, 100, 0.18, Math.PI - 0.18);
+    tctx.arc(128, 128, 103, 0.16, Math.PI - 0.16);
     tctx.stroke();
     tctx.beginPath();
-    tctx.arc(128, 128, 100, Math.PI + 0.18, Math.PI * 2 - 0.18);
+    tctx.arc(128, 128, 103, Math.PI + 0.16, Math.PI * 2 - 0.16);
     tctx.stroke();
 
     // Inner aero rim ring
@@ -413,15 +416,15 @@ export function createProceduralTextures(maxAnisotropy: number): TextureBundle {
     const w = 256;
     const h = 256;
     const [tc, tctx] = makeCanvas(w, h);
-    tctx.fillStyle = '#2a2e36';
+    tctx.fillStyle = '#2d3035';
     tctx.fillRect(0, 0, w, h);
 
     // Subtle matte center contact sheen & fine circumferential grain bands
     for (let y = 0; y < h; y++) {
       const band = Math.sin(y * 0.45) * 3 + Math.sin(y * 1.9) * 1.5;
       const crown = Math.sin((y / h) * Math.PI);
-      const shade = Math.round(19 + crown * 5 + band);
-      tctx.fillStyle = `rgb(${shade},${shade + 1},${shade + 3})`;
+      const shade = Math.round(30 + crown * 8 + band);
+      tctx.fillStyle = `rgb(${shade},${shade + 1},${shade + 2})`;
       tctx.fillRect(0, y, w, 1);
     }
 
@@ -429,8 +432,8 @@ export function createProceduralTextures(maxAnisotropy: number): TextureBundle {
     for (let i = 0; i < 8200; i++) {
       const gx = Math.random() * w;
       const gy = Math.random() * h;
-      const v = 14 + Math.floor(Math.random() * 24);
-      tctx.fillStyle = `rgba(${v},${v + 1},${v + 2},0.48)`;
+      const v = 22 + Math.floor(Math.random() * 24);
+      tctx.fillStyle = `rgba(${v},${v + 1},${v + 1},0.42)`;
       tctx.fillRect(gx, gy, Math.random() < 0.72 ? 2 : 4, 1.2);
     }
     // Faint Pirelli factory circumferential mold lines on slicks

@@ -873,11 +873,16 @@ export function buildWorldLife(ctx: WorldLifeContext): WorldLifeController {
   // ============================================================================
   // PER-FRAME LIVING-WORLD UPDATE (ZERO REACT RE-RENDERS)
   // ============================================================================
+  let lastWorldTick = -1;
   const update = (
     timeSec: number,
     racePhase: 'countdown' | 'racing' | 'pitting' | 'finished' | 'dnf'
   ) => {
     uTime.value = timeSec;
+    if (lastWorldTick >= 0 && Math.abs(timeSec - lastWorldTick) < 0.032) {
+      return;
+    }
+    lastWorldTick = timeSec;
 
     if (blimpGroup) {
       const bAng = timeSec * 0.032 + 1.2;

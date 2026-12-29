@@ -602,15 +602,26 @@ export class RaceEngine {
     });
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 0.98;
+    this.renderer.toneMappingExposure = 1.04;
     this.renderer.shadowMap.type = THREE.PCFShadowMap;
     this.renderer.setSize(container.clientWidth, container.clientHeight);
     container.appendChild(this.renderer.domElement);
 
     this.scene = new THREE.Scene();
     const circuitDef = CIRCUITS[config.circuitId];
-    this.scene.background = new THREE.Color(circuitDef.skyColorClear);
-    this.fog = new THREE.FogExp2(circuitDef.skyColorClear, 0.0012);
+    const isNightInit = Boolean(circuitDef.isNightRace);
+    const skyMoodInit: SkyMood = circuitDef.timeOfDay ?? (isNightInit ? 'night' : 'day');
+    const initSkyBg = new THREE.Color(circuitDef.skyColorClear);
+    if (skyMoodInit === 'day') {
+      initSkyBg.lerp(new THREE.Color(0xc8c7c1), 0.56);
+    } else if (skyMoodInit === 'golden') {
+      initSkyBg.lerp(new THREE.Color(0xc6beb0), 0.58);
+    }
+    this.scene.background = initSkyBg.clone();
+    this.fog = new THREE.FogExp2(
+      initSkyBg.getHex(),
+      skyMoodInit === 'night' ? 0.00072 : skyMoodInit === 'golden' ? 0.00118 : 0.00125
+    );
     this.scene.fog = this.fog;
 
     // Studio environment map (shared by Low & Medium, and fallback for High) + dynamic sky dome (High)
@@ -627,8 +638,8 @@ export class RaceEngine {
     );
 
     // Bright, crisp daylight, warm golden hour & floodlit night stadium lighting rig
-    const isNight = Boolean(circuitDef.isNightRace);
-    const skyMood: SkyMood = circuitDef.timeOfDay ?? (isNight ? 'night' : 'day');
+    const isNight = isNightInit;
+    const skyMood: SkyMood = skyMoodInit;
     if (skyMood === 'golden') {
       this.sunDirVec.set(0.78, 0.24, 0.56).normalize();
     } else {
@@ -636,18 +647,18 @@ export class RaceEngine {
     }
 
     this.renderer.toneMappingExposure =
-      skyMood === 'night' ? 1.08 : skyMood === 'golden' ? 1.0 : 0.98;
+      skyMood === 'night' ? 1.14 : skyMood === 'golden' ? 1.08 : 1.07;
     this.hemiLight =
       skyMood === 'night'
-        ? new THREE.HemisphereLight(0xaec5de, 0x5b6c82, 1.38)
+        ? new THREE.HemisphereLight(0xb2c9e2, 0x5c6e85, 1.44)
         : skyMood === 'golden'
-          ? new THREE.HemisphereLight(0xb4c7d8, 0x7a7e82, 1.18)
-          : new THREE.HemisphereLight(0xbad0e2, 0x747d86, 1.14);
+          ? new THREE.HemisphereLight(0xc8d2dd, 0x8b867d, 1.24)
+          : new THREE.HemisphereLight(0xc8d4e0, 0x88857e, 1.22);
     this.scene.add(this.hemiLight);
 
     this.sunLight = new THREE.DirectionalLight(
-      skyMood === 'night' ? 0xd4dce6 : skyMood === 'golden' ? 0xddd3c0 : 0xe0dbd2,
-      skyMood === 'night' ? 1.85 : skyMood === 'golden' ? 1.82 : 1.78
+      skyMood === 'night' ? 0xd8e0e8 : skyMood === 'golden' ? 0xece0c8 : 0xede6da,
+      skyMood === 'night' ? 1.92 : skyMood === 'golden' ? 1.92 : 1.90
     );
     this.sunLight.position.copy(this.sunDirVec).multiplyScalar(280);
     if (!this.isSoftwareGl) {
@@ -665,10 +676,10 @@ export class RaceEngine {
     this.scene.add(this.sunLight);
     this.scene.add(this.sunLight.target);
 
-    // Rolling stadium fill PointLight cluster (night races only, zero shadow casting)
+    // Twin soft rolling stadium fill PointLights (night races on High only; zero shadow casting)
     if (isNight) {
-      for (let i = 0; i < 3; i++) {
-        const pl = new THREE.PointLight(0xeef6ff, 38, 95, 1.45);
+      for (let i = 0; i < 2; i++) {
+        const pl = new THREE.PointLight(0xdce6f2, 34, 110, 1.38);
         pl.castShadow = false;
         this.scene.add(pl);
         this.nightPoolLights.push(pl);
@@ -826,23 +837,22 @@ export class RaceEngine {
     let shadowSize = 0;
 
     if (tier === 0 || this.isSoftwareGl) {
-      // Zero custom shaders & zero shadows for lag-free Low mode, keeping bright studio ambient fill so cars stay well-lit
       targetDpr = 1;
       shadowSize = 0;
-      this.activeRainCount = 220;
+      this.activeRainCount = 200;
       this.skyDome.mesh.visible = false;
       this.scene.environment = this.studioEnvTex;
     } else if (tier === 1) {
-      targetDpr = Math.min(dpr, 1.08);
+      targetDpr = Math.min(dpr, 1.15);
       shadowSize = 512;
-      this.activeRainCount = 520;
+      this.activeRainCount = 380;
       this.skyDome.mesh.visible = true;
       this.scene.environment = this.studioEnvTex;
     } else {
-      // Crisp 1024px shadows over tight 104m frustum (~0.10m/texel, 4x fewer shadow pixels shaded!)
+      // Crisp broadcast clarity & 1024px shadows (still throttled refresh for smooth 60 FPS)
       targetDpr = Math.min(dpr, 1.35);
       shadowSize = 1024;
-      this.activeRainCount = RAIN_MAX_STREAKS;
+      this.activeRainCount = Math.min(RAIN_MAX_STREAKS, 680);
       this.skyDome.mesh.visible = true;
       this.refreshHighEnvReflection(Math.max(0, this.lastAppliedWeatherMix), this.rainIntensity);
     }
@@ -888,12 +898,12 @@ export class RaceEngine {
       this.currentSpeedBlur = 0;
     }
 
-    // Scale rolling stadium fill PointLights by quality tier on night races (0 on Low for max FPS)
+    // Soft night fill lights (2 on High, 1 gentle on Auto/Med, 0 on Low)
     if (this.nightPoolLights.length > 0) {
-      const targetInt = tier === 0 || this.isSoftwareGl ? 0 : tier === 1 ? 26 : 38;
+      const count = tier === 2 && !this.isSoftwareGl ? 2 : tier === 1 && !this.isSoftwareGl ? 1 : 0;
       for (let i = 0; i < this.nightPoolLights.length; i++) {
-        this.nightPoolLights[i].intensity = targetInt;
-        this.nightPoolLights[i].visible = targetInt > 0 && (tier === 2 || i < 2);
+        this.nightPoolLights[i].intensity = i < count ? 34 : 0;
+        this.nightPoolLights[i].visible = i < count;
       }
     }
 
@@ -919,7 +929,7 @@ export class RaceEngine {
       this.postPass = new ShaderPass(ApexPostEffectsShader);
       this.composer.addPass(this.postPass);
       this.composer.addPass(new OutputPass());
-      this.composer.setPixelRatio(this.renderer.getPixelRatio());
+      this.composer.setPixelRatio(Math.min(1.15, this.renderer.getPixelRatio()));
       this.composer.setSize(w, h);
     }
 
@@ -944,7 +954,7 @@ export class RaceEngine {
 
   private resizeHighPostAndPlanar(w: number, h: number) {
     if (this.composer && w > 0 && h > 0) {
-      this.composer.setPixelRatio(this.renderer.getPixelRatio());
+      this.composer.setPixelRatio(Math.min(1.15, this.renderer.getPixelRatio()));
       this.composer.setSize(w, h);
     }
     if (this.planarReflTarget) {
@@ -1017,47 +1027,33 @@ export class RaceEngine {
     }
 
     const allowPostBlur = this.resolvedQuality >= 1 && !this.isSoftwareGl;
-    const allowHighVisuals = this.resolvedQuality === 2 && !this.isSoftwareGl && this.trafficTrimLevel < 2;
-    if (allowPostBlur && this.ensureHighPostAndPlanar()) {
-      this.renderer.getDrawingBufferSize(this.postDrawBufSize);
+    const playerCar = this.playerAgent?.car;
+    const speedKmh = playerCar ? playerCar.velocity.length() * 3.6 : 0;
+    const drsBoost = playerCar?.drsActive ? 0.12 : 0;
+    const targetBlur =
+      !allowPostBlur || isReplay || this.paused || this.racePhase !== 'racing' || playerCar?.inPitLane
+        ? 0
+        : THREE.MathUtils.clamp((speedKmh - 180) / 145, 0, 1) + (speedKmh > 180 ? drsBoost : 0);
+    this.currentSpeedBlur = THREE.MathUtils.damp(
+      this.currentSpeedBlur,
+      Math.min(1.05, targetBlur),
+      7,
+      dt
+    );
+    this.track.setPlanarReflection(null, 0);
 
-      // 1. Planar mirror reflection pass disabled for completely matte eye-comfortable asphalt
-      this.track.setPlanarReflection(null, 0);
-
-      // 2. Crisp 180+ km/h radial edge speed motion blur (strong god rays/bloom glare disabled)
+    // Direct fast single-pass render whenever speed blur is inactive (huge win below 180 km/h)
+    if (allowPostBlur && this.currentSpeedBlur > 0.015 && this.ensureHighPostAndPlanar()) {
       if (this.postPass && this.composer) {
-        const cDef = CIRCUITS[this.config.circuitId];
-        const isNight = Boolean(cDef.isNightRace);
-        const skyMood: SkyMood = cDef.timeOfDay ?? (isNight ? 'night' : 'day');
         this.postPass.uniforms.uGodRayStrength.value = 0;
-        this.postPass.uniforms.uGodRayColor.value.setHex(
-          skyMood === 'night' ? 0xb9cce0 : skyMood === 'golden' ? 0xd8cdb8 : 0xdad5ca
-        );
-
-        const playerCar = this.playerAgent?.car;
-        const speedKmh = playerCar ? playerCar.velocity.length() * 3.6 : 0;
-        const drsBoost = playerCar?.drsActive ? 0.12 : 0;
-        const targetBlur =
-          isReplay || this.paused || this.racePhase !== 'racing' || playerCar?.inPitLane
-            ? 0
-            : THREE.MathUtils.clamp((speedKmh - 180) / 145, 0, 1) + (speedKmh > 180 ? drsBoost : 0);
-        this.currentSpeedBlur = THREE.MathUtils.damp(
-          this.currentSpeedBlur,
-          Math.min(1.12, targetBlur),
-          7,
-          dt
-        );
         this.postPass.uniforms.uSpeedBlur.value = this.currentSpeedBlur;
         this.postPass.uniforms.uAspect.value = this.camera.aspect;
         this.postPass.uniforms.uTime.value = this.raceElapsed;
-
         this.composer.render();
         return;
       }
     }
 
-    this.track.setPlanarReflection(null, 0);
-    this.currentSpeedBlur = 0;
     this.renderer.render(this.scene, this.camera);
   }
 
@@ -1803,7 +1799,8 @@ export class RaceEngine {
         carNum,
         undefined,
         undefined,
-        carDetail
+        carDetail,
+        entry.isPlayer
       );
       rig.root.position.copy(startPos);
       rig.root.rotation.order = 'YXZ';
@@ -3318,26 +3315,31 @@ export class RaceEngine {
     ) {
       this.lastAppliedWeatherMix = weatherMix;
       this.lastAppliedRainIntensity = this.rainIntensity;
+      const isNightMood = Boolean(circuitDef.isNightRace);
+      const skyMood: SkyMood = circuitDef.timeOfDay ?? (isNightMood ? 'night' : 'day');
       _skyColorA.set(circuitDef.skyColorClear);
+      if (skyMood === 'day') {
+        _skyColorA.lerp(_skyColorB.setHex(0xc8c7c1), 0.56);
+      } else if (skyMood === 'golden') {
+        _skyColorA.lerp(_skyColorB.setHex(0xc6beb0), 0.58);
+      }
       _skyColorB.set(circuitDef.skyColorRain);
       _skyColorA.lerp(_skyColorB, weatherMix);
 
       (this.scene.background as THREE.Color).copy(_skyColorA);
       this.fog.color.copy(_skyColorA);
-      const isNightMood = Boolean(circuitDef.isNightRace);
-      const skyMood: SkyMood = circuitDef.timeOfDay ?? (isNightMood ? 'night' : 'day');
       if (skyMood === 'night') {
         this.fog.density = THREE.MathUtils.lerp(0.00072, 0.00185, Math.max(overcastMix * 0.4, this.rainIntensity));
         this.sunLight.intensity = THREE.MathUtils.lerp(1.85, 1.38, Math.max(overcastMix * 0.35, this.rainIntensity));
         this.hemiLight.intensity = THREE.MathUtils.lerp(1.38, 1.12, this.rainIntensity);
       } else if (skyMood === 'golden') {
-        this.fog.density = THREE.MathUtils.lerp(0.00095, 0.00235, Math.max(overcastMix * 0.45, this.rainIntensity));
-        this.sunLight.intensity = THREE.MathUtils.lerp(1.82, 1.22, Math.max(overcastMix * 0.52, this.rainIntensity));
-        this.hemiLight.intensity = THREE.MathUtils.lerp(1.18, 0.96, this.rainIntensity);
+        this.fog.density = THREE.MathUtils.lerp(0.00118, 0.00245, Math.max(overcastMix * 0.45, this.rainIntensity));
+        this.sunLight.intensity = THREE.MathUtils.lerp(1.90, 1.24, Math.max(overcastMix * 0.52, this.rainIntensity));
+        this.hemiLight.intensity = THREE.MathUtils.lerp(1.24, 0.98, this.rainIntensity);
       } else {
-        this.fog.density = THREE.MathUtils.lerp(0.00105, 0.00255, Math.max(overcastMix * 0.45, this.rainIntensity));
-        this.sunLight.intensity = THREE.MathUtils.lerp(1.78, 1.18, Math.max(overcastMix * 0.55, this.rainIntensity));
-        this.hemiLight.intensity = THREE.MathUtils.lerp(1.14, 0.92, this.rainIntensity);
+        this.fog.density = THREE.MathUtils.lerp(0.00125, 0.00265, Math.max(overcastMix * 0.45, this.rainIntensity));
+        this.sunLight.intensity = THREE.MathUtils.lerp(1.88, 1.20, Math.max(overcastMix * 0.55, this.rainIntensity));
+        this.hemiLight.intensity = THREE.MathUtils.lerp(1.22, 0.96, this.rainIntensity);
       }
       // Refresh weather-matched reflection probe on High when sky shifts meaningfully
       if (
@@ -7151,7 +7153,7 @@ export class RaceEngine {
 
       if (this.resolvedQuality > 0) {
         this.spectatorAccum += dt;
-        const spectatorInterval = this.resolvedQuality === 2 ? 0.075 : 0.12;
+        const spectatorInterval = this.resolvedQuality === 2 ? 0.1 : 0.16;
         if (this.spectatorAccum >= spectatorInterval) {
           this.spectatorAccum = 0;
           this.track.updateSpectators(sceneryTime, crowdExcitement);
@@ -7159,7 +7161,7 @@ export class RaceEngine {
       }
 
       this.sceneryAccum += dt;
-      const sceneryInterval = this.resolvedQuality === 2 ? 0 : this.resolvedQuality === 1 ? 0.04 : 0.08;
+      const sceneryInterval = this.resolvedQuality === 2 ? 0.033 : this.resolvedQuality === 1 ? 0.055 : 0.1;
       if (this.sceneryAccum >= sceneryInterval) {
         this.sceneryAccum = 0;
         this.track.updateScenery(sceneryTime, this.racePhase, hasYellowFlag);
@@ -7423,12 +7425,12 @@ export class RaceEngine {
       if (this.resolvedQuality > 0 && !this.isSoftwareGl && this.shadowSnapMoved) {
         const mod =
           this.trafficTrimLevel === 2
-            ? 10
+            ? 12
             : this.trafficTrimLevel === 1
-              ? 8
+              ? 9
               : this.resolvedQuality === 1
-                ? 6
-                : 4;
+                ? 8
+                : 6;
         this.shadowFrameParity = (this.shadowFrameParity + 1) % mod;
         if (this.shadowFrameParity === 0) {
           this.renderer.shadowMap.needsUpdate = true;

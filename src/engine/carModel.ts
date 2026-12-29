@@ -267,16 +267,18 @@ export function buildF1CarModel(
   driverNumber?: number,
   buildSpecs?: TeamAdminBuildSpecs,
   setup?: TeamAdminSetup,
-  detailLevel: CarDetailLevel = 'high'
+  detailLevel: CarDetailLevel = 'high',
+  isPlayerCar = true
 ): F1CarRig {
   const isHigh = detailLevel === 'high';
   const isLow = detailLevel === 'low';
-  const hullSegs = isHigh ? 36 : isLow ? 16 : 28;
-  const podSegs = isHigh ? 32 : isLow ? 14 : 24;
-  const tireRadialSegs = isHigh ? 48 : isLow ? 22 : 36;
-  const tireArcSteps = isHigh ? 8 : isLow ? 3 : 6;
-  const tubeSegs = isHigh ? 40 : isLow ? 18 : 28;
-  const curveSegs = isHigh ? 20 : isLow ? 8 : 14;
+  const usePhysicalPaint = isHigh && isPlayerCar;
+  const hullSegs = isHigh ? 36 : isLow ? 16 : 26;
+  const podSegs = isHigh ? 30 : isLow ? 14 : 22;
+  const tireRadialSegs = isHigh ? 44 : isLow ? 20 : 32;
+  const tireArcSteps = isHigh ? 7 : isLow ? 3 : 6;
+  const tubeSegs = isHigh ? 36 : isLow ? 16 : 26;
+  const curveSegs = isHigh ? 18 : isLow ? 8 : 14;
   const castShadows = !isLow;
   const root = new THREE.Group();
   const extraTextures: THREE.Texture[] = [];
@@ -362,55 +364,58 @@ export function buildF1CarModel(
   const visorGeos: THREE.BufferGeometry[] = [];
   const suspArmGeos: THREE.BufferGeometry[] = [];
 
-  // Subtle refined sheen reserved strictly for car bodywork (easy on eyes, zero white glare)
+  // Velvety satin F1 broadcast finish (clearcoat reserved for player High; matched satin sheen on rivals)
   const paintPrimary: THREE.MeshStandardMaterial = trackMat(
-    isLow
-      ? new THREE.MeshStandardMaterial({
+    usePhysicalPaint
+      ? new THREE.MeshPhysicalMaterial({
           color: new THREE.Color(team.primaryColor),
-          metalness: 0.16,
-          roughness: 0.44,
+          metalness: 0.24,
+          roughness: 0.36,
+          clearcoat: 0.24,
+          clearcoatRoughness: 0.36,
+          envMapIntensity: 0.38,
         })
-      : new THREE.MeshPhysicalMaterial({
+      : new THREE.MeshStandardMaterial({
           color: new THREE.Color(team.primaryColor),
-          metalness: isHigh ? 0.26 : 0.22,
-          roughness: isHigh ? 0.28 : 0.32,
-          clearcoat: isHigh ? 0.48 : 0.38,
-          clearcoatRoughness: isHigh ? 0.24 : 0.28,
-          envMapIntensity: isHigh ? 0.42 : 0.34,
+          metalness: isLow ? 0.16 : 0.24,
+          roughness: isLow ? 0.48 : 0.38,
+          envMapIntensity: isLow ? 0.24 : 0.36,
         })
   );
 
   const paintSecondary: THREE.MeshStandardMaterial = trackMat(
-    isLow
-      ? new THREE.MeshStandardMaterial({
+    usePhysicalPaint
+      ? new THREE.MeshPhysicalMaterial({
           color: new THREE.Color(team.secondaryColor),
-          metalness: 0.14,
-          roughness: 0.48,
+          metalness: 0.22,
+          roughness: 0.40,
+          clearcoat: 0.20,
+          clearcoatRoughness: 0.38,
+          envMapIntensity: 0.34,
         })
-      : new THREE.MeshPhysicalMaterial({
+      : new THREE.MeshStandardMaterial({
           color: new THREE.Color(team.secondaryColor),
-          metalness: isHigh ? 0.22 : 0.18,
-          roughness: isHigh ? 0.32 : 0.36,
-          clearcoat: isHigh ? 0.42 : 0.32,
-          clearcoatRoughness: isHigh ? 0.26 : 0.3,
-          envMapIntensity: isHigh ? 0.36 : 0.3,
+          metalness: isLow ? 0.14 : 0.22,
+          roughness: isLow ? 0.50 : 0.42,
+          envMapIntensity: isLow ? 0.22 : 0.32,
         })
   );
 
   const paintAccent: THREE.MeshStandardMaterial = trackMat(
-    isLow
-      ? new THREE.MeshStandardMaterial({
+    usePhysicalPaint
+      ? new THREE.MeshPhysicalMaterial({
           color: new THREE.Color(team.accentColor),
-          metalness: 0.12,
-          roughness: 0.5,
+          metalness: 0.18,
+          roughness: 0.44,
+          clearcoat: 0.16,
+          clearcoatRoughness: 0.42,
+          envMapIntensity: 0.30,
         })
-      : new THREE.MeshPhysicalMaterial({
+      : new THREE.MeshStandardMaterial({
           color: new THREE.Color(team.accentColor),
-          metalness: 0.16,
-          roughness: 0.38,
-          clearcoat: isHigh ? 0.34 : 0.26,
-          clearcoatRoughness: 0.3,
-          envMapIntensity: isHigh ? 0.32 : 0.26,
+          metalness: isLow ? 0.12 : 0.18,
+          roughness: isLow ? 0.52 : 0.46,
+          envMapIntensity: isLow ? 0.20 : 0.28,
         })
   );
 
@@ -418,10 +423,11 @@ export function buildF1CarModel(
     new THREE.MeshStandardMaterial({
       map: isLow ? undefined : textures.carbon,
       normalMap: isHigh ? textures.carbonNormal : undefined,
-      normalScale: isHigh ? new THREE.Vector2(0.45, 0.45) : undefined,
-      color: 0x424956,
-      metalness: 0.2,
-      roughness: 0.62,
+      normalScale: isHigh ? new THREE.Vector2(0.68, 0.68) : undefined,
+      color: 0x565e6b,
+      metalness: 0.22,
+      roughness: 0.50,
+      envMapIntensity: isLow ? 0.22 : 0.42,
     })
   );
 
@@ -429,8 +435,8 @@ export function buildF1CarModel(
     new THREE.MeshStandardMaterial({
       map: isLow ? undefined : textures.carbon,
       normalMap: isHigh ? textures.carbonNormal : undefined,
-      normalScale: isHigh ? new THREE.Vector2(0.32, 0.32) : undefined,
-      color: 0x313742,
+      normalScale: isHigh ? new THREE.Vector2(0.36, 0.36) : undefined,
+      color: 0x343a45,
       metalness: 0.12,
       roughness: 0.78,
     })
@@ -470,8 +476,8 @@ export function buildF1CarModel(
       map: isLow ? undefined : textures.tireTreads[initialTreadKey],
       normalMap: isLow ? undefined : textures.tireTreadNormals[initialTreadKey],
       normalScale: isLow ? undefined : new THREE.Vector2(isHigh ? 0.85 : 0.6, isHigh ? 0.85 : 0.6),
-      metalness: 0.04,
-      roughness: isLow ? 0.88 : 0.76,
+      metalness: 0.06,
+      roughness: isLow ? 0.86 : 0.64,
     })
   );
   const tireWearUniforms: TireWearUniforms | null = isHigh
@@ -538,15 +544,16 @@ export function buildF1CarModel(
     })
   );
 
-  // Contact Shadow Plane + 4 Tire Rubber Contact Patch Shadows grounded flush on asphalt
+  // Contact Shadow Plane + 4 Wide Tire Contact Patch Shadows (rich charcoal-slate, firmly grounded)
   const shadowPlane = new THREE.Mesh(
-    trackGeo(new THREE.PlaneGeometry(2.65, 5.75)),
+    trackGeo(new THREE.PlaneGeometry(2.85, 5.95)),
     trackMat(
       new THREE.MeshBasicMaterial({
         map: textures.contactShadow,
+        color: 0x0d1016,
         transparent: true,
         depthWrite: false,
-        opacity: 0.86,
+        opacity: 0.92,
         polygonOffset: true,
         polygonOffsetFactor: -1,
         polygonOffsetUnits: -1,
@@ -557,25 +564,25 @@ export function buildF1CarModel(
   shadowPlane.position.y = 0.014;
   root.add(shadowPlane);
 
-  const tirePatchGeo = trackGeo(new THREE.PlaneGeometry(0.62, 0.92));
+  const tirePatchGeo = trackGeo(new THREE.PlaneGeometry(0.64, 0.96));
   tirePatchGeo.rotateX(-Math.PI / 2);
   const tirePatchMat = trackMat(
     new THREE.MeshBasicMaterial({
       map: textures.contactShadow,
-      color: 0x05070a,
+      color: 0x0d1016,
       transparent: true,
       depthWrite: false,
-      opacity: 0.72,
+      opacity: 0.82,
       polygonOffset: true,
       polygonOffsetFactor: -2,
       polygonOffsetUnits: -2,
     })
   );
   [
-    [-0.92, -1.68, 0.92, 0.88],
-    [0.92, -1.68, 0.92, 0.88],
-    [-0.94, 1.56, 1.12, 0.96],
-    [0.94, 1.56, 1.12, 0.96],
+    [-0.92, -1.68, 1.04, 0.92],
+    [0.92, -1.68, 1.04, 0.92],
+    [-0.94, 1.56, 1.26, 1.0],
+    [0.94, 1.56, 1.26, 1.0],
   ].forEach(([px, pz, sx, sz]) => {
     const patch = new THREE.Mesh(tirePatchGeo, tirePatchMat);
     patch.position.set(px, 0.016, pz);
@@ -644,14 +651,22 @@ export function buildF1CarModel(
   fenceGeo.dispose();
   scrollWingGeo.dispose();
 
-  // Rear diffuser strakes + curved airfoil beam wing
-  const finGeo = new THREE.BoxGeometry(0.02, 0.15, 0.44);
+  // Pronounced stacked rear diffuser strakes + flared outer walls + curved airfoil beam wing
+  const finGeo = new THREE.BoxGeometry(0.024, 0.19, 0.52);
   for (let i = -2; i <= 2; i++) {
-    bakeInto(carbonGeos, finGeo, i * 0.21, 0.15, 1.98, -0.26, 0, 0);
+    bakeInto(carbonGeos, finGeo, i * 0.225, 0.16, 1.98, -0.28, 0, 0);
   }
+  const diffOuterGeo = new THREE.BoxGeometry(0.028, 0.22, 0.54);
+  [-0.58, 0.58].forEach((dx) => {
+    bakeInto(carbonGeos, diffOuterGeo, dx, 0.175, 1.98, -0.24, Math.sign(dx) * 0.14, 0);
+  });
+  const diffRoofGeo = new THREE.BoxGeometry(1.16, 0.026, 0.34);
+  bakeInto(matteCarbonGeos, diffRoofGeo, 0, 0.255, 2.02, -0.22, 0, 0);
   finGeo.dispose();
-  const beamGeo = buildAirfoilWing(0.96, 0.22, 0.024, 0.022, 0.02, 10);
-  bakeInto(matteCarbonGeos, beamGeo, 0, 0.34, 1.94, 0.22, 0, 0);
+  diffOuterGeo.dispose();
+  diffRoofGeo.dispose();
+  const beamGeo = buildAirfoilWing(1.02, 0.24, 0.026, 0.024, 0.02, 10);
+  bakeInto(carbonGeos, beamGeo, 0, 0.345, 1.95, 0.24, 0, 0);
   beamGeo.dispose();
   chassisBodyAnchor.add(floorGroup);
 
@@ -1141,37 +1156,37 @@ export function buildF1CarModel(
   rwStubGroup.visible = false;
   chassisBodyAnchor.add(rwStubGroup);
 
-  // 5. High-Resolution Smooth Curved Halo Safety Bar (visible & framed in onboard cockpit view)
+  // 5. Bolder Sculpted Diagonal-Weave Carbon Halo Hoop (crisp hero framing in onboard T-cam)
   const haloGroup = new THREE.Group();
   const haloCurve = new THREE.CatmullRomCurve3([
-    new THREE.Vector3(-0.295, 0.565, 0.05),
-    new THREE.Vector3(-0.275, 0.725, -0.25),
-    new THREE.Vector3(0, 0.742, -0.56),
-    new THREE.Vector3(0.275, 0.725, -0.25),
-    new THREE.Vector3(0.295, 0.565, 0.05),
+    new THREE.Vector3(-0.305, 0.568, 0.05),
+    new THREE.Vector3(-0.285, 0.735, -0.25),
+    new THREE.Vector3(0, 0.752, -0.56),
+    new THREE.Vector3(0.285, 0.735, -0.25),
+    new THREE.Vector3(0.305, 0.568, 0.05),
   ]);
-  const haloGeo = trackGeo(new THREE.TubeGeometry(haloCurve, tubeSegs, 0.025, isHigh ? 16 : 12, false));
+  const haloGeo = trackGeo(new THREE.TubeGeometry(haloCurve, tubeSegs, 0.036, isHigh ? 18 : 12, false));
   haloGroup.add(new THREE.Mesh(haloGeo, carbonMat));
 
   const haloPillarCurve = new THREE.CatmullRomCurve3([
     new THREE.Vector3(0, 0.495, -0.66),
     new THREE.Vector3(0, 0.625, -0.61),
-    new THREE.Vector3(0, 0.74, -0.56),
+    new THREE.Vector3(0, 0.748, -0.56),
   ]);
-  const haloPillarGeo = trackGeo(new THREE.TubeGeometry(haloPillarCurve, 12, 0.018, 12, false));
+  const haloPillarGeo = trackGeo(new THREE.TubeGeometry(haloPillarCurve, 12, 0.024, 12, false));
   haloGroup.add(new THREE.Mesh(haloPillarGeo, carbonMat));
 
-  // Titanium nose mounting collar + slim halo aero side fins
-  const haloCollarGeo = trackGeo(new THREE.CylinderGeometry(0.036, 0.044, 0.055, 14));
+  // Titanium nose mounting collar + sleek halo aero side fins
+  const haloCollarGeo = trackGeo(new THREE.CylinderGeometry(0.042, 0.052, 0.06, 14));
   const haloCollar = new THREE.Mesh(haloCollarGeo, metalMat);
   haloCollar.position.set(0, 0.505, -0.655);
   haloCollar.rotation.x = 0.42;
   haloGroup.add(haloCollar);
 
-  const haloSideFinGeo = trackGeo(new THREE.BoxGeometry(0.014, 0.038, 0.28));
-  [-0.285, 0.285].forEach((hx) => {
+  const haloSideFinGeo = trackGeo(new THREE.BoxGeometry(0.016, 0.042, 0.30));
+  [-0.295, 0.295].forEach((hx) => {
     const fin = new THREE.Mesh(haloSideFinGeo, carbonMat);
-    fin.position.set(hx, 0.718, -0.19);
+    fin.position.set(hx, 0.728, -0.19);
     fin.rotation.set(-0.1, hx > 0 ? 0.08 : -0.08, 0);
     haloGroup.add(fin);
   });
@@ -1326,7 +1341,7 @@ export function buildF1CarModel(
     const mainPlane = new THREE.Mesh(trackGeo(mainPlaneGeo), paintPrimary);
     mainPlane.position.set(side * 0.36, -0.01, -0.2);
     mainPlane.rotation.y = side * 0.09;
-    mainPlane.castShadow = castShadows;
+    mainPlane.castShadow = false;
     mainPlane.receiveShadow = false;
     g.add(mainPlane);
 
@@ -1488,21 +1503,21 @@ export function buildF1CarModel(
 
   chassisBodyAnchor.add(rearWingGroup);
 
-  // 9. Titanium Central Exhaust + Twin Wastegates & Rounded FIA Rear Rain Light
+  // 9. Prominent Titanium Central Exhaust Bore + Twin Wastegates & Rounded FIA Rear Rain Light
   const exhaust = new THREE.Mesh(
-    trackGeo(new THREE.CylinderGeometry(0.056, 0.062, 0.26, 18)),
+    trackGeo(new THREE.CylinderGeometry(0.066, 0.072, 0.28, 20)),
     titaniumExhaustMat
   );
   exhaust.rotation.x = Math.PI / 2;
-  exhaust.position.set(0, 0.34, 2.02);
+  exhaust.position.set(0, 0.345, 2.02);
   chassisBodyAnchor.add(exhaust);
 
-  const exhaustBoreGeo = new THREE.CylinderGeometry(0.042, 0.042, 0.04, 16);
-  bakeInto(matteCarbonGeos, exhaustBoreGeo, 0, 0.34, 2.14, Math.PI / 2, 0, 0);
+  const exhaustBoreGeo = new THREE.CylinderGeometry(0.054, 0.054, 0.05, 18);
+  bakeInto(matteCarbonGeos, exhaustBoreGeo, 0, 0.345, 2.145, Math.PI / 2, 0, 0);
   exhaustBoreGeo.dispose();
 
-  const wastegateGeo = new THREE.CylinderGeometry(0.022, 0.024, 0.2, 12);
-  [-0.075, 0.075].forEach((wx) => {
+  const wastegateGeo = new THREE.CylinderGeometry(0.025, 0.027, 0.22, 12);
+  [-0.088, 0.088].forEach((wx) => {
     bakeInto(metalGeos, wastegateGeo, wx, 0.31, 2.01, Math.PI / 2, 0, 0);
   });
   wastegateGeo.dispose();
@@ -1723,14 +1738,56 @@ export function buildF1CarModel(
     spin.add(sideInner);
     tireSidewallMeshes.push(sideInner);
 
+    // Sculpted Front Over-Wheel Aero Brow / Wake Deflector (mounted to upright pivot so it steers naturally)
+    if (isFront) {
+      const browInnerR = radius + 0.022;
+      const browOuterR = radius + 0.044;
+      const browArcStart = Math.PI * 0.28;
+      const browArcEnd = Math.PI * 0.78;
+      const browShape = new THREE.Shape();
+      browShape.absarc(0, 0, browOuterR, browArcStart, browArcEnd, false);
+      browShape.absarc(0, 0, browInnerR, browArcEnd, browArcStart, true);
+      browShape.closePath();
+
+      const browBladeWidth = 0.088;
+      const browGeo = trackGeo(
+        new THREE.ExtrudeGeometry(browShape, {
+          depth: browBladeWidth,
+          bevelEnabled: false,
+          curveSegments: isHigh ? 16 : 10,
+        })
+      );
+      // Extrude runs along +Z; rotate so arc sweeps over +Y / Z of the wheel and width extends across X
+      browGeo.translate(0, 0, -browBladeWidth * 0.5);
+      browGeo.rotateY(Math.PI / 2);
+      const browMesh = new THREE.Mesh(browGeo, carbonMat);
+      browMesh.position.set(-signX * (width * 0.36), 0.01, -0.02);
+      browMesh.rotation.z = signX * -0.14;
+      pivot.add(browMesh);
+
+      // Subtle original team-accent leading-edge trim on the upper brow crown
+      const browTrimGeo = trackGeo(new THREE.BoxGeometry(0.082, 0.014, 0.19));
+      const browTrim = new THREE.Mesh(browTrimGeo, paintAccent);
+      browTrim.position.set(-signX * (width * 0.36), radius + 0.048, -0.045);
+      browTrim.rotation.set(0.14, 0, signX * -0.14);
+      pivot.add(browTrim);
+
+      // Slim vertical mounting strut anchoring the brow cleanly into the inner brake-duct upright
+      const browStrutGeo = trackGeo(new THREE.BoxGeometry(0.022, radius * 0.68, 0.082));
+      const browStrut = new THREE.Mesh(browStrutGeo, carbonMat);
+      browStrut.position.set(-signX * (width * 0.49), radius * 0.62, -0.07);
+      browStrut.rotation.z = signX * -0.14;
+      pivot.add(browStrut);
+    }
+
     root.add(pivot);
     return { pivot, spin, baseY: radius };
   };
 
-  const fl = createWheel(-0.92, -1.68, 0.34, 0.33, true);
-  const fr = createWheel(0.92, -1.68, 0.34, 0.33, true);
-  const rl = createWheel(-0.94, 1.56, 0.42, 0.35, false);
-  const rr = createWheel(0.94, 1.56, 0.42, 0.35, false);
+  const fl = createWheel(-0.92, -1.68, 0.39, 0.33, true);
+  const fr = createWheel(0.92, -1.68, 0.39, 0.33, true);
+  const rl = createWheel(-0.94, 1.56, 0.48, 0.35, false);
+  const rr = createWheel(0.94, 1.56, 0.48, 0.35, false);
 
   const suspArmsMesh = new THREE.Mesh(mergeNormalized(suspArmGeos), carbonMat);
   root.add(suspArmsMesh);

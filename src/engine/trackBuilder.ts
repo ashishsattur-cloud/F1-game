@@ -258,15 +258,16 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
   const asphaltRoughTex = textures.asphaltRoughness.clone();
   asphaltRoughTex.needsUpdate = true;
 
-  const nightAsphaltEmissive = circuit.isNightRace ? new THREE.Color(0x16253b) : new THREE.Color(0x000000);
-  const nightAsphaltEmissiveInt = circuit.isNightRace ? 0.34 : 0;
+  const isNightAsph = Boolean(circuit.isNightRace);
+  const nightAsphaltEmissive = isNightAsph ? new THREE.Color(0x16253b) : new THREE.Color(0x000000);
+  const asphaltTintHex = isNightAsph ? 0x9aa2b0 : 0xdad7cf;
 
   const asphaltLowMat = trackMat(
     new THREE.MeshStandardMaterial({
       map: asphaltTex,
-      color: 0xd4d2cc,
+      color: asphaltTintHex,
       emissive: nightAsphaltEmissive,
-      emissiveIntensity: circuit.isNightRace ? 0.24 : 0,
+      emissiveIntensity: isNightAsph ? 0.24 : 0,
       roughness: 0.97,
       metalness: 0.0,
       envMapIntensity: 0.04,
@@ -278,9 +279,9 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
       map: asphaltTex,
       normalMap: asphaltNormalTex,
       normalScale: new THREE.Vector2(0.32, 0.32),
-      color: 0xd4d2cc,
+      color: asphaltTintHex,
       emissive: nightAsphaltEmissive,
-      emissiveIntensity: circuit.isNightRace ? 0.24 : 0,
+      emissiveIntensity: isNightAsph ? 0.24 : 0,
       roughness: 0.96,
       metalness: 0.0,
       envMapIntensity: 0.05,
@@ -292,9 +293,9 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
       map: asphaltTex,
       normalMap: asphaltNormalTex,
       normalScale: new THREE.Vector2(0.38, 0.38),
-      color: 0xd2d0ca,
+      color: asphaltTintHex,
       emissive: nightAsphaltEmissive,
-      emissiveIntensity: circuit.isNightRace ? 0.24 : 0,
+      emissiveIntensity: isNightAsph ? 0.24 : 0,
       roughness: 0.96,
       metalness: 0.0,
       envMapIntensity: 0.05,
@@ -376,10 +377,10 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
   const shoulderWidth = isCityStreet ? 1.85 : 1.85;
   const shoulderColor =
     circuit.barrierStyle === 'airfield_runoff'
-      ? 0x1e5c4e
+      ? isNightAsph ? 0x1e5c4e : 0x2f5f4e
       : isCityStreet
         ? 0x313641
-        : 0x2d7a5c;
+        : isNightAsph ? 0x2d7a5c : 0x3d684a;
   const shoulderMat = trackMat(
     new THREE.MeshStandardMaterial({
       color: shoulderColor,
@@ -415,7 +416,7 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
   // Continuous lush grass verge bridging between green runoff strip and outer safety fence on non-city tracks
   if (!isCityStreet) {
     const vergeColor = new THREE.Color(circuit.groundColor)
-      .lerp(new THREE.Color(0x4c682f), 0.55);
+      .lerp(new THREE.Color(isNightAsph ? 0x4c682f : 0x5d6e38), isNightAsph ? 0.55 : 0.62);
     const vergeMat = trackMat(
       new THREE.MeshStandardMaterial({
         color: vergeColor,
@@ -2869,8 +2870,8 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
   } else {
     const trunkGeo = trackGeo(new THREE.CylinderGeometry(0.4, 0.7, 4, 6));
     const canopyGeo = trackGeo(new THREE.ConeGeometry(3.8, 10, 7));
-    const trunkMat = trackMat(new THREE.MeshStandardMaterial({ color: 0x4b3621, roughness: 0.95 }));
-    const canopyMat = trackMat(new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.88 }));
+    const trunkMat = trackMat(new THREE.MeshLambertMaterial({ color: 0x4b3621 }));
+    const canopyMat = trackMat(new THREE.MeshLambertMaterial({ color: 0xffffff }));
 
     const treeCount = 460;
     const trunks = new THREE.InstancedMesh(trunkGeo, trunkMat, treeCount);
@@ -2918,10 +2919,8 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
     // Distant rolling hills ridge ring around permanent circuits for deep layered horizons
     const hillGeo = trackGeo(new THREE.SphereGeometry(1, 14, 10, 0, Math.PI * 2, 0, Math.PI * 0.55));
     const hillMat = trackMat(
-      new THREE.MeshStandardMaterial({
+      new THREE.MeshLambertMaterial({
         color: 0xffffff,
-        roughness: 0.96,
-        metalness: 0.0,
       })
     );
     const hillCount = 90;
@@ -2966,8 +2965,8 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
     const broadCount = isStreet ? 240 : 420;
     const bTrunkGeo = trackGeo(new THREE.CylinderGeometry(0.28, 0.45, 3.6, 6));
     const bCrownGeo = trackGeo(new THREE.IcosahedronGeometry(3.4, 1));
-    const bTrunkMat = trackMat(new THREE.MeshStandardMaterial({ color: 0x52402b, roughness: 0.94 }));
-    const bCrownMat = trackMat(new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.9 }));
+    const bTrunkMat = trackMat(new THREE.MeshLambertMaterial({ color: 0x52402b }));
+    const bCrownMat = trackMat(new THREE.MeshLambertMaterial({ color: 0xffffff }));
     const bTrunks = new THREE.InstancedMesh(bTrunkGeo, bTrunkMat, broadCount);
     const bCrowns = new THREE.InstancedMesh(bCrownGeo, bCrownMat, broadCount);
     let bPlaced = 0;
@@ -3006,7 +3005,7 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
     // Dense trackside low shrubs & hedges hugging outer verges for rich speed cues
     const shrubCount = isStreet ? 220 : 480;
     const shrubGeo = trackGeo(new THREE.DodecahedronGeometry(1.5, 0));
-    const shrubMat = trackMat(new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.94 }));
+    const shrubMat = trackMat(new THREE.MeshLambertMaterial({ color: 0xffffff }));
     const shrubs = new THREE.InstancedMesh(shrubGeo, shrubMat, shrubCount);
     let shPlaced = 0;
     for (let att = 0; att < shrubCount * 12 && shPlaced < shrubCount; att++) {
@@ -3041,8 +3040,8 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
     const tentBaseGeo = trackGeo(new THREE.BoxGeometry(5.6, 2.8, 5.6));
     const tentRoofGeo = trackGeo(new THREE.ConeGeometry(4.5, 2.1, 4));
     tentRoofGeo.rotateY(Math.PI / 4);
-    const tentBaseMat = trackMat(new THREE.MeshStandardMaterial({ color: 0xc2c0ba, roughness: 0.82 }));
-    const tentRoofMat = trackMat(new THREE.MeshStandardMaterial({ color: 0xd4d2cc, roughness: 0.78 }));
+    const tentBaseMat = trackMat(new THREE.MeshStandardMaterial({ color: 0xc2c0ba, roughness: 0.8, metalness: 0.04 }));
+    const tentRoofMat = trackMat(new THREE.MeshStandardMaterial({ color: 0xd4d2cc, roughness: 0.72, metalness: 0.06 }));
     const tentBases = new THREE.InstancedMesh(tentBaseGeo, tentBaseMat, tentCount);
     const tentRoofs = new THREE.InstancedMesh(tentRoofGeo, tentRoofMat, tentCount);
     const tentPalette = [0xc8c6c0, 0x2b7a9e, 0xb8403c, 0x2e8562, 0xb8842a, 0x334155];
@@ -3084,10 +3083,10 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
     const pavBodyGeo = trackGeo(new THREE.BoxGeometry(16, 7.6, 8.5));
     const pavRoofGeo = trackGeo(new THREE.BoxGeometry(17.4, 0.9, 9.8));
     const pavBodyMat = trackMat(
-      new THREE.MeshStandardMaterial({ color: 0xbcc0c6, roughness: 0.74, metalness: 0.1 })
+      new THREE.MeshStandardMaterial({ color: 0xbcc0c6, roughness: 0.68, metalness: 0.12 })
     );
     const pavRoofMat = trackMat(
-      new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.42, metalness: 0.55 })
+      new THREE.MeshStandardMaterial({ color: 0x263142, roughness: 0.48, metalness: 0.36 })
     );
     const pavBodies = new THREE.InstancedMesh(pavBodyGeo, pavBodyMat, pavCount);
     const pavRoofs = new THREE.InstancedMesh(pavRoofGeo, pavRoofMat, pavCount);
@@ -3141,7 +3140,7 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
     );
     bleacherGeo.translate(-5, 0, -11);
     const bleacherMat = trackMat(
-      new THREE.MeshStandardMaterial({ color: 0xcfcac2, roughness: 0.82, metalness: 0.08 })
+      new THREE.MeshStandardMaterial({ color: 0xcfcac2, roughness: 0.78, metalness: 0.08 })
     );
     const extraStands = new THREE.InstancedMesh(bleacherGeo, bleacherMat, extraStandCount);
     const standHues = [0x7e8a9a, 0x5c6776, 0x3b6ca8, 0xb53c38, 0x9aa3ae];
@@ -3679,11 +3678,15 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
   }
   const groundFloorY = Math.min(-0.65, minTrackY - 2.2);
 
+  const terrainColor = new THREE.Color(circuit.groundColor);
+  if (!isNightAsph && !isCityStreet) {
+    terrainColor.lerp(new THREE.Color(0x5c6a3c), 0.36);
+  }
   const terrainMesh = new THREE.Mesh(
     trackGeo(new THREE.PlaneGeometry(5500, 5500)),
     trackMat(
       new THREE.MeshStandardMaterial({
-        color: new THREE.Color(circuit.groundColor),
+        color: terrainColor,
         roughness: 0.96,
         metalness: 0.02,
       })
@@ -3697,7 +3700,10 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
   //      (explicitly leaves bridgeArchRanges open underneath so crossover bridges stay authentic)
   {
     const bankColor = new THREE.Color(circuit.groundColor)
-      .lerp(new THREE.Color(isCityStreet ? 0x475569 : 0x3b5228), isCityStreet ? 0.52 : 0.48);
+      .lerp(
+        new THREE.Color(isCityStreet ? 0x475569 : isNightAsph ? 0x3b5228 : 0x4e5d32),
+        isCityStreet ? 0.52 : 0.54
+      );
     const bankMat = trackMat(
       new THREE.MeshStandardMaterial({
         color: bankColor,
@@ -4151,7 +4157,10 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
   // Rolling natural terrain mounds around non-street circuits (and outer valley ridges)
   if (circuit.barrierStyle !== 'street_wall') {
     const hillGeo = trackGeo(new THREE.ConeGeometry(1, 1, 7));
-    const hillColor = new THREE.Color(circuit.groundColor).lerp(new THREE.Color(0x1e291d), 0.35);
+    const hillColor = new THREE.Color(circuit.groundColor).lerp(
+      new THREE.Color(isNightAsph ? 0x1e291d : 0x38432e),
+      0.38
+    );
     const hillMat = trackMat(
       new THREE.MeshStandardMaterial({
         color: hillColor,

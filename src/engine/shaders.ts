@@ -86,15 +86,15 @@ const SKY_FRAG = /* glsl */ `
     vec3 dir = normalize(vWorldDir);
     float h = clamp(dir.y, 0.0001, 1.0);
     // Smooth atmospheric zenith-to-horizon Rayleigh gradient (NaN-safe pow)
-    float grad = pow(h, 0.56);
+    float grad = pow(h, mix(0.52, 0.56, uNightMix));
     vec3 col = mix(uHorizonColor, uZenithColor, grad);
 
-    // Bright subtle ground bounce so lower HDR reflections stay lifted and never black
+    // Bright subtle ground bounce so lower HDR reflections stay lifted and warm-neutral
     if (dir.y < 0.0) {
       float under = clamp(-dir.y * 3.0, 0.0, 1.0);
-      vec3 dayBounce = mix(vec3(0.28, 0.30, 0.34), vec3(0.30, 0.32, 0.35), uGoldenMix);
+      vec3 dayBounce = mix(vec3(0.32, 0.32, 0.31), vec3(0.34, 0.33, 0.31), uGoldenMix);
       vec3 groundBounce = mix(
-        uHorizonColor * 0.78,
+        uHorizonColor * 0.80,
         mix(dayBounce, vec3(0.11, 0.15, 0.24), uNightMix),
         under
       );
@@ -103,18 +103,19 @@ const SKY_FRAG = /* glsl */ `
 
     // Gentle atmospheric horizon Mie forward scattering (muted, zero eye-strain glare)
     float sunAmt = clamp(dot(dir, normalize(uSunDir)), 0.0, 1.0);
-    float horizonBand = exp(-abs(dir.y) * mix(6.5, 5.4, uGoldenMix));
+    float horizonBand = exp(-abs(dir.y) * mix(6.0, 5.2, uGoldenMix));
     float mieGlow = pow(max(sunAmt, 0.0001), mix(5.0, 4.4, uGoldenMix)) * horizonBand;
-    col += uSunColor * mieGlow * (0.16 + 0.10 * uGoldenMix) * (1.0 - uNightMix * 0.8) * (1.0 - uRainIntensity * 0.65);
+    col += uSunColor * mieGlow * (0.14 + 0.10 * uGoldenMix) * (1.0 - uNightMix * 0.8) * (1.0 - uRainIntensity * 0.65);
 
-    // Subtle soft mist band for natural depth without washing out into pure white
-    float mistBand = exp(-abs(dir.y) * 9.0) * (0.10 + 0.06 * uGoldenMix) * (1.0 - uNightMix * 0.85);
-    col = mix(col, mix(uHorizonColor, vec3(0.62, 0.65, 0.68), 0.45), mistBand);
+    // Warm-neutral broadcast mist band softening distant skylines & trees into the horizon
+    float mistBand = exp(-abs(dir.y) * 7.2) * (0.28 + 0.08 * uGoldenMix) * (1.0 - uNightMix * 0.85);
+    vec3 mistTarget = mix(uHorizonColor, mix(vec3(0.76, 0.75, 0.72), vec3(0.74, 0.71, 0.65), uGoldenMix), 0.55);
+    col = mix(col, mistTarget, mistBand);
 
     // Softened solar halo & subtle disc (eliminates blinding HDR white spikes)
     float sunVis = (1.0 - smoothstep(0.42, 0.96, uCloudCoverage) * 0.78) * (1.0 - uNightMix * 0.75);
-    float halo = pow(max(sunAmt, 0.0001), mix(12.0, 10.0, uGoldenMix)) * (0.16 + 0.08 * uGoldenMix) * sunVis;
-    float disc = smoothstep(0.9982, 0.9994, sunAmt) * uSunDiscPeak * 0.28 * sunVis;
+    float halo = pow(max(sunAmt, 0.0001), mix(12.0, 10.0, uGoldenMix)) * (0.14 + 0.08 * uGoldenMix) * sunVis;
+    float disc = smoothstep(0.9982, 0.9994, sunAmt) * uSunDiscPeak * 0.24 * sunVis;
     col += uSunColor * (halo + disc);
 
     // Night starfield (dual-layer twinkling stars with gentle warm/cool tint) + soft floodlight horizon rim
@@ -140,14 +141,14 @@ const SKY_FRAG = /* glsl */ `
       }
     }
 
-    // Drifting dual-layer realistic clouds in calm off-white & muted slate tones
+    // Drifting dual-layer realistic clouds in calm off-white & muted warm-slate tones
     if (dir.y > 0.015) {
       vec2 cirrusUv = dir.xz / (dir.y + 0.24) * vec2(2.6, 0.95);
       vec2 cirrusDrift = vec2(uTime * 0.0045, uTime * 0.0018);
       float cStreak = fbm(cirrusUv + cirrusDrift);
       float cAlpha = smoothstep(0.56, 0.84, cStreak) * smoothstep(0.03, 0.22, dir.y);
-      cAlpha *= mix(0.32, 0.14, clamp(uCloudCoverage, 0.0, 1.0)) * (1.0 - uNightMix * 0.6);
-      vec3 cirrusCol = mix(vec3(0.68, 0.71, 0.74), uSunColor * 0.88, sunAmt * 0.14 * uGoldenMix);
+      cAlpha *= mix(0.28, 0.14, clamp(uCloudCoverage, 0.0, 1.0)) * (1.0 - uNightMix * 0.6);
+      vec3 cirrusCol = mix(vec3(0.76, 0.76, 0.74), uSunColor * 0.90, sunAmt * 0.16 * uGoldenMix);
       col = mix(col, cirrusCol, cAlpha);
 
       vec2 cloudUv = dir.xz / (dir.y + 0.18) * 1.48;
@@ -157,21 +158,21 @@ const SKY_FRAG = /* glsl */ `
       float n2 = fbm(cloudUv * 2.2 + driftB + vec2(3.7, 9.2));
       float cloudField = mix(n1, n2, 0.40);
 
-      float thresh = mix(0.52, 0.25, clamp(uCloudCoverage, 0.0, 1.0));
-      float cloudAlpha = smoothstep(thresh, thresh + 0.24, cloudField);
-      cloudAlpha *= smoothstep(0.015, 0.16, dir.y) * (0.64 + 0.26 * clamp(uCloudCoverage, 0.0, 1.0));
+      float thresh = mix(0.54, 0.26, clamp(uCloudCoverage, 0.0, 1.0));
+      float cloudAlpha = smoothstep(thresh, thresh + 0.25, cloudField);
+      cloudAlpha *= smoothstep(0.015, 0.16, dir.y) * (0.58 + 0.26 * clamp(uCloudCoverage, 0.0, 1.0));
 
       float litSide = smoothstep(0.28, 0.82, n1 - n2 * 0.22 + sunAmt * 0.26);
-      vec3 coolBelly = mix(uCloudColor * 0.68, vec3(0.46, 0.51, 0.58), mix(0.36, 0.48, uGoldenMix));
-      vec3 darkBase = mix(coolBelly, uCloudColor * 0.48, uRainIntensity);
+      vec3 coolBelly = mix(uCloudColor * 0.76, vec3(0.58, 0.59, 0.61), mix(0.38, 0.44, uGoldenMix));
+      vec3 darkBase = mix(coolBelly, uCloudColor * 0.52, uRainIntensity);
       vec3 brightTop = mix(
-        mix(uCloudColor * 0.90, vec3(0.76, 0.75, 0.72), 0.35),
-        uSunColor * 0.86,
+        mix(uCloudColor * 0.92, vec3(0.79, 0.78, 0.75), 0.42),
+        uSunColor * 0.88,
         sunAmt * (0.14 + 0.10 * uGoldenMix) * (1.0 - uRainIntensity * 0.65)
       );
       vec3 cloudCol = mix(darkBase, brightTop, litSide * (1.0 - uNightMix * 0.35));
 
-      col = mix(col, cloudCol, cloudAlpha * 0.84);
+      col = mix(col, cloudCol, cloudAlpha * 0.80);
     }
 
     // Clamp radiance low so PMREM car reflections stay subtle and never blow out eyes
@@ -189,9 +190,10 @@ const _tmpNightZenithTarget = new THREE.Color(0x182538);
 const _tmpNightCloudTarget = new THREE.Color(0x2e3c50);
 const _tmpDayZenithRain = new THREE.Color(0x4b5a69);
 const _tmpDayCloudRain = new THREE.Color(0x6e7882);
-const _tmpGoldenZenith = new THREE.Color(0x3f6488);
-const _tmpGoldenCloud = new THREE.Color(0xb8b5ae);
-const _tmpGoldenHorizonMix = new THREE.Color(0xa6a8a8);
+const _tmpGoldenZenith = new THREE.Color(0x56718c);
+const _tmpGoldenCloud = new THREE.Color(0xd0c9bc);
+const _tmpGoldenHorizonMix = new THREE.Color(0xc4bdb0);
+const _tmpDayHorizonMix = new THREE.Color(0xc6c3bc);
 
 export function createSkyDome(
   isNightRace: boolean,
@@ -205,22 +207,22 @@ export function createSkyDome(
     uSunDir: { value: new THREE.Vector3(0.45, 0.72, 0.36).normalize() },
     uZenithColor: {
       value: new THREE.Color(
-        startMood === 'night' ? 0x101e33 : startMood === 'golden' ? 0x3f6488 : 0x2d5882
+        startMood === 'night' ? 0x101e33 : startMood === 'golden' ? 0x56718c : 0x527599
       ),
     },
     uHorizonColor: {
       value: new THREE.Color(
-        startMood === 'night' ? 0x283952 : startMood === 'golden' ? 0x9aa3ab : 0x8ea0b2
+        startMood === 'night' ? 0x283952 : startMood === 'golden' ? 0xc4bdb0 : 0xc6c3bc
       ),
     },
     uCloudColor: {
       value: new THREE.Color(
-        startMood === 'night' ? 0x3c4d63 : startMood === 'golden' ? 0xb8b5ae : 0xc0c2c4
+        startMood === 'night' ? 0x3c4d63 : startMood === 'golden' ? 0xd0c9bc : 0xd2d0ca
       ),
     },
     uSunColor: {
       value: new THREE.Color(
-        startMood === 'night' ? 0xb8c8dc : startMood === 'golden' ? 0xd9cdb8 : 0xd9d4c9
+        startMood === 'night' ? 0xb8c8dc : startMood === 'golden' ? 0xebd8b8 : 0xeee4d2
       ),
     },
     uCloudCoverage: { value: 0.44 },
@@ -268,17 +270,17 @@ export function createSkyDome(
       uniforms.uGoldenMix.value = 0;
     } else if (resolvedMood === 'golden') {
       _tmpZenith.copy(_tmpGoldenZenith).lerp(_tmpDayZenithRain, mixAmt * 0.78);
-      _tmpHorizon.copy(_tmpClear).lerp(_tmpGoldenHorizonMix, 0.48).lerp(_tmpRain, mixAmt * 0.76);
+      _tmpHorizon.copy(_tmpClear).lerp(_tmpGoldenHorizonMix, 0.62).lerp(_tmpRain, mixAmt * 0.76);
       _tmpCloud.copy(_tmpGoldenCloud).lerp(_tmpDayCloudRain, mixAmt * 0.78);
-      uniforms.uSunColor.value.setHex(0xd9cdb8);
+      uniforms.uSunColor.value.setHex(0xebd8b8);
       uniforms.uSunDiscPeak.value = 2.0;
       uniforms.uNightMix.value = 0;
       uniforms.uGoldenMix.value = 1;
     } else {
-      _tmpZenith.setHex(0x2d5882).lerp(_tmpDayZenithRain, mixAmt * 0.85);
-      _tmpHorizon.copy(_tmpClear).lerp(_tmpRain, mixAmt * 0.78).lerp(new THREE.Color(0x909da8), 0.36);
-      _tmpCloud.setHex(0xc0c2c4).lerp(_tmpDayCloudRain, mixAmt * 0.78);
-      uniforms.uSunColor.value.setHex(0xd9d4c9);
+      _tmpZenith.setHex(0x527599).lerp(_tmpDayZenithRain, mixAmt * 0.85);
+      _tmpHorizon.copy(_tmpClear).lerp(_tmpDayHorizonMix, 0.58).lerp(_tmpRain, mixAmt * 0.78);
+      _tmpCloud.setHex(0xd2d0ca).lerp(_tmpDayCloudRain, mixAmt * 0.78);
+      uniforms.uSunColor.value.setHex(0xeee4d2);
       uniforms.uSunDiscPeak.value = 2.2;
       uniforms.uNightMix.value = 0;
       uniforms.uGoldenMix.value = 0;
@@ -611,39 +613,36 @@ export const ApexPostEffectsShader = {
     void main() {
       vec3 baseCol = texture2D(tDiffuse, vUv).rgb;
 
-      // 1. Crisp 300 km/h radial edge motion blur + subtle periphery wind-rush streaks (center apex stays razor-sharp)
+      // 1. Lean 4-tap radial edge motion blur + crisp periphery speed lines (center apex stays razor-sharp)
       if (uSpeedBlur > 0.01) {
         vec2 center = vec2(0.5, 0.45);
         vec2 rel = vUv - center;
         vec2 aspectRel = vec2(rel.x * uAspect * 0.62, rel.y);
         float dist = length(aspectRel);
         float edgeMask = smoothstep(0.18, 0.72, dist);
-        if (edgeMask > 0.005) {
+        if (edgeMask > 0.008) {
           float strength = uSpeedBlur * edgeMask;
-          vec2 dir = rel * (strength * 0.056);
-          vec3 accum = baseCol * 0.20;
-          accum += texture2D(tDiffuse, clamp(vUv - dir * 0.22, 0.002, 0.998)).rgb * 0.16;
-          accum += texture2D(tDiffuse, clamp(vUv - dir * 0.45, 0.002, 0.998)).rgb * 0.14;
-          accum += texture2D(tDiffuse, clamp(vUv - dir * 0.70, 0.002, 0.998)).rgb * 0.12;
-          accum += texture2D(tDiffuse, clamp(vUv - dir * 0.96, 0.002, 0.998)).rgb * 0.10;
-          accum += texture2D(tDiffuse, clamp(vUv - dir * 1.24, 0.002, 0.998)).rgb * 0.08;
-          accum += texture2D(tDiffuse, clamp(vUv - dir * 1.54, 0.002, 0.998)).rgb * 0.06;
-          accum += texture2D(tDiffuse, clamp(vUv - dir * 1.86, 0.002, 0.998)).rgb * 0.05;
-          accum += texture2D(tDiffuse, clamp(vUv + dir * 0.24, 0.002, 0.998)).rgb * 0.05;
-          accum += texture2D(tDiffuse, clamp(vUv + dir * 0.52, 0.002, 0.998)).rgb * 0.04;
+          vec2 dir = rel * (strength * 0.06);
+          vec3 accum = baseCol * 0.22;
+          accum += texture2D(tDiffuse, clamp(vUv - dir * 0.25, 0.002, 0.998)).rgb * 0.19;
+          accum += texture2D(tDiffuse, clamp(vUv - dir * 0.54, 0.002, 0.998)).rgb * 0.17;
+          accum += texture2D(tDiffuse, clamp(vUv - dir * 0.86, 0.002, 0.998)).rgb * 0.15;
+          accum += texture2D(tDiffuse, clamp(vUv - dir * 1.24, 0.002, 0.998)).rgb * 0.11;
+          accum += texture2D(tDiffuse, clamp(vUv - dir * 1.66, 0.002, 0.998)).rgb * 0.08;
+          accum += texture2D(tDiffuse, clamp(vUv + dir * 0.30, 0.002, 0.998)).rgb * 0.08;
           baseCol = mix(baseCol, accum, clamp(edgeMask * 0.94, 0.0, 1.0));
 
-          // Subtle high-speed radial air-rush lines along the outer 35% rim
+          // Crisp high-speed radial air-rush lines along the outer 35% rim
           float angle = atan(aspectRel.y, aspectRel.x);
           float rayBand = floor((angle + 3.14159265) * 28.0);
           float raySeed = hashSpeed(vec2(rayBand, 13.7));
           float rayPhase = fract(dist * 3.2 - uTime * (4.8 + raySeed * 3.4) + raySeed * 7.0);
-          float streak = smoothstep(0.92, 0.995, rayPhase) * smoothstep(0.46, 0.92, dist);
-          float rayMask = step(0.42, raySeed);
-          baseCol += vec3(0.76, 0.75, 0.73) * (streak * rayMask * uSpeedBlur * 0.036);
+          float streak = smoothstep(0.91, 0.995, rayPhase) * smoothstep(0.45, 0.92, dist);
+          float rayMask = step(0.40, raySeed);
+          baseCol += vec3(0.76, 0.75, 0.73) * (streak * rayMask * uSpeedBlur * 0.045);
 
           // Gentle tunnel-vision vignette darkening at extreme speed
-          baseCol *= 1.0 - edgeMask * uSpeedBlur * 0.16;
+          baseCol *= 1.0 - edgeMask * uSpeedBlur * 0.15;
         }
       }
 
@@ -755,7 +754,7 @@ export function attachTireWearShader(mat: THREE.MeshStandardMaterial): TireWearU
         /* glsl */ `
         #include <roughnessmap_fragment>
         float trCrown = smoothstep(0.16, 0.36, vTireUv.y) * smoothstep(0.84, 0.64, vTireUv.y);
-        float dryRough = mix(0.68, 0.94, clamp(uWear, 0.0, 1.0) * (0.4 + 0.6 * trCrown));
+        float dryRough = mix(0.56, 0.88, clamp(uWear, 0.0, 1.0) * (0.4 + 0.6 * trCrown));
         roughnessFactor = mix(dryRough, 0.28, clamp(uWet, 0.0, 1.0));
         `
       );
