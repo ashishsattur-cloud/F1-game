@@ -803,7 +803,8 @@ export class RaceEngine {
     let shadowSize = 0;
 
     if (tier === 0 || this.isSoftwareGl) {
-      targetDpr = 1;
+      // Render below native resolution on Low so weak GPUs have fewer pixels to fill
+      targetDpr = 0.75;
       shadowSize = 0;
       this.activeRainCount = 200;
       this.skyDome.mesh.visible = false;

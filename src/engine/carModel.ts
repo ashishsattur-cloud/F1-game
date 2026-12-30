@@ -260,6 +260,65 @@ function buildRoundedTireGeometry(
   return geo;
 }
 
+/** Merges static meshes that share a parent and material, to cut draw calls. */
+function mergeStaticMeshes(rig: object, root: THREE.Object3D, owned: THREE.BufferGeometry[]) {
+  // Anything the rig exposes (wings, wheels, lights, tyre walls) must stay separate
+  const keep = new Set<unknown>();
+  const visit = (v: unknown) => {
+    if (!v || typeof v !== 'object' || keep.has(v)) return;
+    keep.add(v);
+    if (v instanceof THREE.Object3D) return;
+    Object.values(v).forEach(visit);
+  };
+  visit(rig);
+
+  const buckets = new Map<string, THREE.Mesh[]>();
+  root.traverse((o) => {
+    if (!(o instanceof THREE.Mesh) || o instanceof THREE.InstancedMesh) return;
+    if (keep.has(o) || o.children.length > 0 || !o.visible || !o.parent) return;
+    if (Array.isArray(o.material)) return;
+    const attrs = Object.keys(o.geometry.attributes).sort().join();
+    const key = [o.parent.id, o.material.id, o.castShadow, o.receiveShadow, o.renderOrder, attrs].join('|');
+    const list = buckets.get(key);
+    if (list) list.push(o);
+    else buckets.set(key, [o]);
+  });
+
+  buckets.forEach((meshes) => {
+    if (meshes.length < 2) return;
+    const parts = meshes.map((m) => {
+      m.updateMatrix();
+      const g = m.geometry.index ? m.geometry.toNonIndexed() : m.geometry.clone();
+      g.applyMatrix4(m.matrix);
+      // Mirrored parts need their triangle winding flipped back
+      if (m.matrix.determinant() < 0) {
+        Object.values(g.attributes).forEach((a) => {
+          const attr = a as THREE.BufferAttribute;
+          for (let i = 0; i < attr.count; i += 3) {
+            for (let k = 0; k < attr.itemSize; k++) {
+              const tmp = attr.array[(i + 1) * attr.itemSize + k];
+              attr.array[(i + 1) * attr.itemSize + k] = attr.array[(i + 2) * attr.itemSize + k];
+              attr.array[(i + 2) * attr.itemSize + k] = tmp;
+            }
+          }
+        });
+      }
+      return g;
+    });
+    const merged = mergeGeometries(parts, false);
+    parts.forEach((g) => g.dispose());
+    if (!merged) return;
+    owned.push(merged);
+    const first = meshes[0];
+    const mesh = new THREE.Mesh(merged, first.material);
+    mesh.castShadow = first.castShadow;
+    mesh.receiveShadow = first.receiveShadow;
+    mesh.renderOrder = first.renderOrder;
+    first.parent!.add(mesh);
+    meshes.forEach((m) => m.removeFromParent());
+  });
+}
+
 export function buildF1CarModel(
   team: TeamSpecs,
   textures: TextureBundle,
@@ -1806,7 +1865,7 @@ export function buildF1CarModel(
   let flDropOffset = 0;
   let frDropOffset = 0;
 
-  return {
+  const rig = {
     root,
     chassisGroup,
     frontWingLeft,
@@ -2085,4 +2144,10 @@ export function buildF1CarModel(
       materials.forEach((m) => m.dispose());
     },
   };
+  mergeStaticMeshes(
+    [rig, fwLeftStub, fwRightStub, drsActuatorPod, noseScuffMesh, sideLeftScuffMesh, sideRightScuffMesh, suspArmsMesh],
+    root,
+    geometries
+  );
+  return rig;
 }
