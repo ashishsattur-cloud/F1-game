@@ -361,7 +361,7 @@ export const CIRCUITS: Record<CircuitId, CircuitDefinition> = {
     barrierStyle: 'suzuka_tecpro',
     targetLapTimeSec: 70.5,
     drsZones: [{ startT: 0.91, endT: 0.06 }],
-    pitLaneRange: { entryT: 0.89, boxT: 0.965, exitT: 0.055, side: -1 },
+    pitLaneRange: { entryT: 0.962, boxT: 0.018, exitT: 0.078, side: -1 },
     curbRanges: [
       { startT: 0.08, endT: 0.27, side: 'both' },
       { startT: 0.34, endT: 0.45, side: 'both' },
@@ -370,7 +370,7 @@ export const CIRCUITS: Record<CircuitId, CircuitDefinition> = {
     ],
     signatureFeatures: {
       signatureTrait: 'Figure-8 truss crossover bridge · Banked Spoon Curve & 130R',
-      bridgeArchRanges: [{ startT: 0.70, endT: 0.765, color: '#E10600' }],
+      bridgeArchRanges: [{ startT: 0.68, endT: 0.792, color: '#E10600' }],
     },
     points: [
       { x: 0, y: 0.5, z: 25 }, // Main straight

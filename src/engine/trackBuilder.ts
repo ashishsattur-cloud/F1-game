@@ -1141,12 +1141,27 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
   const usableEnd =
     flatPitIndices.length > 6 ? flatPitIndices.length - 3 : Math.max(0, flatPitIndices.length - 1);
   const usableSpan = Math.max(1, usableEnd - usableStart);
+  const pitArcStep = totalLength / sampleCount;
+  const targetPitStepSamples = Math.max(4, Math.ceil(13.0 / Math.max(0.5, pitArcStep)));
+  const maxFitStep = Math.floor(usableSpan / Math.max(1, TEAMS.length - 1));
+  const useTightSpacing = maxFitStep >= 3 && targetPitStepSamples <= usableSpan;
+  const compactStep = useTightSpacing ? Math.min(targetPitStepSamples, maxFitStep) : 0;
+  const compactSpan = compactStep * Math.max(1, TEAMS.length - 1);
+  const compactStart = Math.max(
+    usableStart,
+    Math.min(
+      usableEnd - compactSpan,
+      Math.floor((usableStart + usableEnd - compactSpan) * 0.5)
+    )
+  );
 
   TEAMS.forEach((team, g) => {
     const gIdx =
       flatPitIndices.length > 0
         ? flatPitIndices[
-            usableStart + Math.round((g / Math.max(1, TEAMS.length - 1)) * usableSpan)
+            useTightSpacing
+              ? compactStart + g * compactStep
+              : usableStart + Math.round((g / Math.max(1, TEAMS.length - 1)) * usableSpan)
           ]
         : (pitBoxSampleIndex - 12 + g * 5 + sampleCount) % sampleCount;
     const gs = samples[gIdx];
@@ -3605,7 +3620,7 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
           // Side vertical steel truss columns & longitudinal upper chords (kept clear of other tracks)
           for (const side of [-1, 1] as const) {
             const legPos = sp.point.clone().addScaledVector(sp.right, side * (sp.wallDist + 0.75));
-            if (isNearTrack(legPos.x, legPos.z, 2.2, 6.0, sp.index, 12)) continue;
+            if (isNearTrack(legPos.x, legPos.z, sp.wallDist + 1.0, 6.0, sp.index, 12)) continue;
             const post = new THREE.BoxGeometry(0.46, 6.2, 0.46);
             post.rotateY(yaw);
             post.translate(legPos.x, sp.point.y + 3.1, legPos.z);
@@ -3777,12 +3792,28 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
         return { topPt, toePt };
       };
 
+      const isOverLowerTrack = (s: TrackSample, sIdx: number, pad = 28) => {
+        for (let j = 0; j < sampleCount; j += 2) {
+          const wd = Math.min(Math.abs(j - sIdx), sampleCount - Math.abs(j - sIdx));
+          if (wd <= 26) continue;
+          const sj = samples[j];
+          if (s.point.y <= sj.point.y + 2.5) continue;
+          const dx = sj.point.x - s.point.x;
+          const dz = sj.point.z - s.point.z;
+          const clr = sj.wallDist + pad;
+          if (dx * dx + dz * dz < clr * clr) return true;
+        }
+        return false;
+      };
+
       for (let i = 0; i < sampleCount; i++) {
         const s0 = samples[i];
         const s1 = samples[(i + 1) % sampleCount];
         const isBridge =
           sig?.bridgeArchRanges?.some((br) => isTInWrappedRange(s0.t, br.startT, br.endT)) ?? false;
-        if (isBridge) continue;
+        if (isBridge || isOverLowerTrack(s0, i, 26) || isOverLowerTrack(s1, (i + 1) % sampleCount, 26)) {
+          continue;
+        }
 
         const a = calcToePt(s0, i);
         const b = calcToePt(s1, (i + 1) % sampleCount);
@@ -3824,7 +3855,22 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
           (s) => s.wallDistRight + 0.55,
           -0.52,
           0.08,
-          (s) => !(sig?.bridgeArchRanges?.some((br) => isTInWrappedRange(s.t, br.startT, br.endT)) ?? false)
+          (s) => {
+            if (sig?.bridgeArchRanges?.some((br) => isTInWrappedRange(s.t, br.startT, br.endT))) {
+              return false;
+            }
+            for (let j = 0; j < sampleCount; j += 2) {
+              const wd = Math.min(Math.abs(j - s.index), sampleCount - Math.abs(j - s.index));
+              if (wd <= 26) continue;
+              const sj = samples[j];
+              if (s.point.y <= sj.point.y + 2.5) continue;
+              const dx = sj.point.x - s.point.x;
+              const dz = sj.point.z - s.point.z;
+              const clr = sj.wallDist + 18;
+              if (dx * dx + dz * dz < clr * clr) return false;
+            }
+            return true;
+          }
         ),
         bankMat
       );
