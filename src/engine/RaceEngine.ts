@@ -819,9 +819,9 @@ export class RaceEngine {
       this.skyDome.mesh.visible = true;
       this.scene.environment = this.studioEnvTex;
     } else {
-      // Crisp broadcast clarity capped at 1.2x DPR & car-only 1024px shadows for steady 60 FPS
-      targetDpr = Math.min(dpr, 1.2);
-      shadowSize = 1024;
+      // Capped at 1.0x DPR with car-only 512px shadows to suit integrated GPUs
+      targetDpr = Math.min(dpr, 1);
+      shadowSize = 512;
       this.activeRainCount = Math.min(RAIN_MAX_STREAKS, 680);
       this.skyDome.mesh.visible = true;
       this.refreshHighEnvReflection(Math.max(0, this.lastAppliedWeatherMix), this.rainIntensity);
