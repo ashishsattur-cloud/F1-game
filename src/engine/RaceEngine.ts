@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import type {
   AssistSettings,
@@ -419,6 +420,8 @@ export class RaceEngine {
   private sprayActive = false;
   private skidMesh: THREE.InstancedMesh | null = null;
   private skidCursor = 0;
+  // Cheap stand-ins shown instead of the detailed model for distant AI cars
+  private carProxies = new Map<F1CarRig, { proxy: THREE.Group; hidden: THREE.Object3D[] | null }>();
   private skidMatDummy = new THREE.Object3D();
   private skidColorTmp = new THREE.Color();
   private speedBlurActive = false;
@@ -894,7 +897,68 @@ export class RaceEngine {
     this.lastEmittedSpeedLine = -1;
   }
 
+  private buildCarProxy(agent: RacerAgent): THREE.Group {
+    const { rig, team } = agent;
+    const wheels = [rig.wheelFL, rig.wheelFR, rig.wheelRL, rig.wheelRR];
+    const frontZ = rig.wheelFL.position.z;
+    const rearZ = rig.wheelRL.position.z;
+    const midZ = (frontZ + rearZ) / 2;
+    const wheelbase = Math.abs(frontZ - rearZ);
+    const forward = Math.sign(frontZ - rearZ) || 1;
+
+    const box = (w: number, h: number, l: number, y: number, z: number) =>
+      new THREE.BoxGeometry(w, h, l).translate(0, y, z);
+    const bodyParts = [
+      box(1.3, 0.38, wheelbase * 0.7, 0.45, midZ - forward * 0.2), // sidepods
+      box(0.45, 0.24, wheelbase * 0.6, 0.42, frontZ), // nose
+      box(1.8, 0.08, 0.4, 0.2, frontZ + forward * 0.65), // front wing
+      box(1.1, 0.3, 0.35, 0.9, rearZ - forward * 0.45), // rear wing
+      box(0.4, 0.4, 1.1, 0.8, midZ - forward * 0.4), // engine cover
+    ];
+    const wheelParts = wheels.map((wheel) =>
+      new THREE.CylinderGeometry(0.36, 0.36, 0.38, 10)
+        .rotateZ(Math.PI / 2)
+        .translate(wheel.position.x, 0.36, wheel.position.z)
+    );
+
+    const proxy = new THREE.Group();
+    const addMerged = (parts: THREE.BufferGeometry[], color: THREE.ColorRepresentation) => {
+      const geo = mergeGeometries(parts);
+      parts.forEach((g) => g.dispose());
+      proxy.add(new THREE.Mesh(geo, new THREE.MeshStandardMaterial({ color, roughness: 0.6 })));
+    };
+    addMerged(bodyParts, team.primaryColor);
+    addMerged(wheelParts, 0x17181b);
+    proxy.visible = false;
+    rig.root.add(proxy);
+    return proxy;
+  }
+
+  /** Swaps far-away AI cars to 2-mesh stand-ins (different in/out distances avoid flicker). */
+  private updateCarDetail() {
+    for (const agent of this.racers) {
+      if (agent.isPlayer) continue;
+      let entry = this.carProxies.get(agent.rig);
+      if (!entry) {
+        entry = { proxy: this.buildCarProxy(agent), hidden: null };
+        this.carProxies.set(agent.rig, entry);
+      }
+      const distSq = this.camera.position.distanceToSquared(agent.rig.root.position);
+      if (!entry.hidden && distSq > 70 * 70) {
+        const proxy = entry.proxy;
+        entry.hidden = agent.rig.root.children.filter((c) => c !== proxy && c.visible);
+        entry.hidden.forEach((c) => (c.visible = false));
+        proxy.visible = true;
+      } else if (entry.hidden && distSq < 60 * 60) {
+        entry.hidden.forEach((c) => (c.visible = true));
+        entry.hidden = null;
+        entry.proxy.visible = false;
+      }
+    }
+  }
+
   private renderActiveFrame(dt: number) {
+    this.updateCarDetail();
     if (this.skyDome?.mesh.visible) {
       this.skyDome.mesh.position.copy(this.camera.position);
     }
@@ -7123,6 +7187,14 @@ export class RaceEngine {
 
   public dispose() {
     this.disposed = true;
+    this.carProxies.forEach(({ proxy }) =>
+      proxy.children.forEach((c) => {
+        const mesh = c as THREE.Mesh<THREE.BufferGeometry, THREE.Material>;
+        mesh.geometry.dispose();
+        mesh.material.dispose();
+      })
+    );
+    this.carProxies.clear();
     if (this.rafId) {
       cancelAnimationFrame(this.rafId);
       this.rafId = 0;
