@@ -957,7 +957,31 @@ export class RaceEngine {
     }
   }
 
+  private resWindowStart = 0;
+  private resFrames = 0;
+
+  /** Every 2s, lowers render resolution on Medium/High if FPS is low and restores it when there is headroom. */
+  private adjustResolution() {
+    const now = performance.now();
+    const elapsed = now - this.resWindowStart;
+    this.resFrames++;
+    if (elapsed < 2000) return;
+    const frameMs = elapsed / this.resFrames;
+    this.resWindowStart = now;
+    this.resFrames = 0;
+    // A long gap means pause or a hidden tab, not slow rendering
+    if (elapsed > 3000 || this.resolvedQuality === 0 || this.isSoftwareGl) return;
+
+    const maxRatio = Math.min(window.devicePixelRatio, this.resolvedQuality === 2 ? 1 : 1.05);
+    const current = this.renderer.getPixelRatio();
+    let next = current;
+    if (frameMs > 31) next = Math.max(0.75, current - 0.1);
+    else if (frameMs < 19) next = Math.min(maxRatio, current + 0.05);
+    if (Math.abs(next - current) > 0.001) this.renderer.setPixelRatio(next);
+  }
+
   private renderActiveFrame(dt: number) {
+    this.adjustResolution();
     this.updateCarDetail();
     if (this.skyDome?.mesh.visible) {
       this.skyDome.mesh.position.copy(this.camera.position);
