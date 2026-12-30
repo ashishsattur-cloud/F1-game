@@ -859,7 +859,7 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
     group.add(mesh);
     return mesh;
   };
-  addStaticInstanced(wallPostGeo, pitWallBodyMat, wallBlockMatrices, true, true);
+  addStaticInstanced(wallPostGeo, pitWallBodyMat, wallBlockMatrices, false, true);
   addStaticInstanced(fencePostGeo, fenceMat, fencePostMatrices);
   addStaticInstanced(fenceRailGeo, fenceMat, fenceRailMatrices);
 
@@ -1287,7 +1287,7 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
   });
 
   // Flush batched pit-lane garage & boom InstancedMeshes (~60+ draw calls -> 11)
-  addStaticInstanced(garageBodyGeo, garageMat, gBodyMats, true, false);
+  addStaticInstanced(garageBodyGeo, garageMat, gBodyMats, false, false);
   addStaticInstanced(garageDoorGeo, garageDoorMat, gDoorMats);
   addStaticInstanced(garageCanopyGeo, pitGarageCanopyMat, gCanopyMats);
   addStaticInstanced(garageFasciaGeo, pitFasciaMat, gFasciaMats, false, false, gFasciaCols);
@@ -1828,12 +1828,12 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
   [-halfWidth - 1.5, halfWidth + 1.5].forEach((px) => {
     const pillar = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.46, 7.5, 0.46)), gantrySteelMat);
     pillar.position.set(px, 3.75, -0.45);
-    pillar.castShadow = true;
+    pillar.castShadow = false;
     gantryGroup.add(pillar);
 
     const rearStanchion = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.38, 7.5, 0.38)), gantrySteelMat);
     rearStanchion.position.set(px, 3.75, 0.45);
-    rearStanchion.castShadow = true;
+    rearStanchion.castShadow = false;
     gantryGroup.add(rearStanchion);
 
     // Concrete plinth base footing
@@ -4142,7 +4142,7 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
     [-legLat, legLat].forEach((px) => {
       const leg = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.6, 7.6, 0.6)), gantrySteelMat);
       leg.position.set(px, 3.8, 0);
-      leg.castShadow = true;
+      leg.castShadow = false;
       arch.add(leg);
     });
 
@@ -4166,6 +4166,20 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
     new THREE.MeshStandardMaterial({ color: 0x334155, roughness: 0.75, metalness: 0.3 })
   );
 
+  const marshalBoothGeo = trackGeo(new THREE.BoxGeometry(1.4, 1.6, 1.6));
+  const marshalBodyGeo = trackGeo(new THREE.BoxGeometry(0.42, 0.85, 0.32));
+  const marshalHeadGeo = trackGeo(new THREE.SphereGeometry(0.16, 8, 8));
+  const marshalPoleGeo = trackGeo(new THREE.CylinderGeometry(0.1, 0.12, 4.2, 8));
+  const marshalHousingGeo = trackGeo(new THREE.BoxGeometry(1.3, 1.1, 0.24));
+  const marshalLedGeo = trackGeo(new THREE.BoxGeometry(1.12, 0.92, 0.28));
+  const mBoothMats: THREE.Matrix4[] = [];
+  const mBodyMats: THREE.Matrix4[] = [];
+  const mHeadMats: THREE.Matrix4[] = [];
+  const mPoleMats: THREE.Matrix4[] = [];
+  const mHousingMats: THREE.Matrix4[] = [];
+  const mChildDummy = new THREE.Object3D();
+  const mWorldMat = new THREE.Matrix4();
+
   for (let m = 0; m < 10; m++) {
     const tTarget = (0.08 + m * 0.092) % 1;
     const sp = samples[Math.floor(tTarget * sampleCount) % sampleCount];
@@ -4176,33 +4190,30 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
     if (isNearTrack(mPos.x, mPos.z, sp.wallDist + 0.85, 8.5)) continue;
 
     const yaw = Math.atan2(-sp.tangent.x, -sp.tangent.z);
-    const kiosk = new THREE.Group();
-    kiosk.position.set(mPos.x, mPos.y, mPos.z);
-    kiosk.rotation.y = yaw;
+    instDummy.position.set(mPos.x, mPos.y, mPos.z);
+    instDummy.rotation.set(0, yaw, 0);
+    instDummy.scale.set(1, 1, 1);
+    instDummy.updateMatrix();
+    const baseMat = instDummy.matrix.clone();
 
-    const booth = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(1.4, 1.6, 1.6)), marshalBaseMat);
-    booth.position.y = 0.8;
-    kiosk.add(booth);
+    const pushLocal = (arr: THREE.Matrix4[], x: number, y: number, z: number) => {
+      mChildDummy.position.set(x, y, z);
+      mChildDummy.rotation.set(0, 0, 0);
+      mChildDummy.scale.set(1, 1, 1);
+      mChildDummy.updateMatrix();
+      mWorldMat.multiplyMatrices(baseMat, mChildDummy.matrix);
+      arr.push(mWorldMat.clone());
+    };
 
-    // Two marshal figures inside/beside kiosk
-    [-0.38, 0.38].forEach((mz) => {
-      const mBody = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.42, 0.85, 0.32)), marshalPostMat);
-      mBody.position.set(0, 1.95, mz);
-      kiosk.add(mBody);
-      const mHead = new THREE.Mesh(trackGeo(new THREE.SphereGeometry(0.16, 8, 8)), roofMat);
-      mHead.position.set(0, 2.52, mz);
-      kiosk.add(mHead);
-    });
+    pushLocal(mBoothMats, 0, 0.8, 0);
+    pushLocal(mBodyMats, 0, 1.95, -0.38);
+    pushLocal(mHeadMats, 0, 2.52, -0.38);
+    pushLocal(mBodyMats, 0, 1.95, 0.38);
+    pushLocal(mHeadMats, 0, 2.52, 0.38);
+    pushLocal(mPoleMats, -side * 0.35, 2.1, 0);
+    pushLocal(mHousingMats, -side * 0.65, 3.85, 0);
 
-    // Tall FIA LED Light Board facing oncoming cars
-    const boardPole = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(0.1, 0.12, 4.2, 8)), gantrySteelMat);
-    boardPole.position.set(-side * 0.35, 2.1, 0);
-    kiosk.add(boardPole);
-
-    const panelHousing = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(1.3, 1.1, 0.24)), gantrySteelMat);
-    panelHousing.position.set(-side * 0.65, 3.85, 0);
-    kiosk.add(panelHousing);
-
+    // Individual LED face per post so sector flags update independently
     const ledPanelMat = trackMat(
       new THREE.MeshStandardMaterial({
         color: 0x10b981,
@@ -4213,12 +4224,23 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
     );
     marshalPanelMats.push(ledPanelMat);
 
-    const ledFace = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(1.12, 0.92, 0.28)), ledPanelMat);
-    ledFace.position.set(-side * 0.65, 3.85, 0);
-    kiosk.add(ledFace);
-
-    group.add(kiosk);
+    const ledFace = new THREE.Mesh(marshalLedGeo, ledPanelMat);
+    mChildDummy.position.set(-side * 0.65, 3.85, 0);
+    mChildDummy.rotation.set(0, 0, 0);
+    mChildDummy.scale.set(1, 1, 1);
+    mChildDummy.updateMatrix();
+    mWorldMat.multiplyMatrices(baseMat, mChildDummy.matrix);
+    ledFace.applyMatrix4(mWorldMat);
+    ledFace.matrixAutoUpdate = false;
+    ledFace.updateMatrix();
+    group.add(ledFace);
   }
+
+  addStaticInstanced(marshalBoothGeo, marshalBaseMat, mBoothMats);
+  addStaticInstanced(marshalBodyGeo, marshalPostMat, mBodyMats);
+  addStaticInstanced(marshalHeadGeo, roofMat, mHeadMats);
+  addStaticInstanced(marshalPoleGeo, gantrySteelMat, mPoleMats);
+  addStaticInstanced(marshalHousingGeo, gantrySteelMat, mHousingMats);
 
   // ============================================================================
   // 18. SCULPTED SURROUNDING TERRAIN BERMS & CIRCUIT-SPECIFIC ICONIC LANDMARKS

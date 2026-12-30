@@ -162,6 +162,14 @@ export default function RaceHUD({
   const [minimapPit, setMinimapPit] = useState<ReturnType<RaceEngine['getMinimapInfo']> | null>(
     null
   );
+  const [fpsDisplayMode, setFpsDisplayMode] = useState<'compact' | 'detailed' | 'hidden'>('compact');
+  const fpsDisplayModeRef = useRef<'compact' | 'detailed' | 'hidden'>('compact');
+  fpsDisplayModeRef.current = fpsDisplayMode;
+  const fpsTextRef = useRef<HTMLSpanElement | null>(null);
+  const fpsMsRef = useRef<HTMLSpanElement | null>(null);
+  const speedLinesRef = useRef<HTMLDivElement | null>(null);
+  const speedLinesInnerRef = useRef<HTMLDivElement | null>(null);
+  const speedLineSpinRef = useRef(0);
 
   // Live Achievement Toast Queue
   const localUnlockedRef = useRef<Record<string, number>>({ ...(unlockedAchievements ?? {}) });
@@ -369,6 +377,39 @@ export default function RaceHUD({
         : undefined
     );
     engineRef.current = engine;
+    engine.setPerfCallbacks(
+      (fps, avgMs) => {
+        const el = fpsTextRef.current;
+        if (el) {
+          el.textContent = `${fps}`;
+          el.className =
+            fps >= 55
+              ? 'font-mono text-xs font-bold tabular-nums text-emerald-400'
+              : fps >= 35
+                ? 'font-mono text-xs font-bold tabular-nums text-amber-400'
+                : 'font-mono text-xs font-bold tabular-nums text-red-400';
+        }
+        const msEl = fpsMsRef.current;
+        if (msEl) {
+          msEl.textContent = `${avgMs.toFixed(1)}ms`;
+        }
+      },
+      (intensity) => {
+        const wrap = speedLinesRef.current;
+        if (!wrap) return;
+        if (intensity <= 0.015) {
+          wrap.style.opacity = '0';
+          return;
+        }
+        wrap.style.opacity = `${Math.min(0.65, intensity * 0.52).toFixed(3)}`;
+        const inner = speedLinesInnerRef.current;
+        if (inner) {
+          speedLineSpinRef.current = (speedLineSpinRef.current + 0.9 + intensity * 1.4) % 360;
+          const s = 1 + intensity * 0.08;
+          inner.style.transform = `scale(${s.toFixed(3)}) rotate(${speedLineSpinRef.current.toFixed(1)}deg)`;
+        }
+      }
+    );
     setMinimapPit(engine.getMinimapInfo());
 
     const unsubscribeMp = isMultiplayer
@@ -540,6 +581,28 @@ export default function RaceHUD({
     <div className="relative w-full h-full overflow-hidden bg-[#0B0D11]">
       {/* Isolated WebGL Viewport Container */}
       <div ref={mountRef} className="w-full h-full" />
+
+      {/* Crisp Zero-Blur Peripheral Speed Lines (GPU-composited via DOM ref, zero WebGL post-pass) */}
+      <div
+        ref={speedLinesRef}
+        aria-hidden="true"
+        className="pointer-events-none fixed inset-0 z-[2] overflow-hidden"
+        style={{ opacity: 0, willChange: 'opacity', contain: 'strict' }}
+      >
+        <div
+          ref={speedLinesInnerRef}
+          className="absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 w-[150vmax] h-[150vmax]"
+          style={{
+            willChange: 'transform',
+            background:
+              'repeating-conic-gradient(from 0deg, rgba(240,242,245,0.28) 0deg 0.45deg, transparent 0.45deg 7.5deg)',
+            WebkitMaskImage:
+              'radial-gradient(circle, transparent 0%, transparent 46%, rgba(0,0,0,0.45) 62%, rgba(0,0,0,0.95) 84%)',
+            maskImage:
+              'radial-gradient(circle, transparent 0%, transparent 46%, rgba(0,0,0,0.45) 62%, rgba(0,0,0,0.95) 84%)',
+          }}
+        />
+      </div>
 
       {/* Top-Left (Desktop Only): Compact Position/Lap/Sectors, Weather, Mandatory Pit & Left-Side F1 Broadcast Timing Tower */}
       {!deviceMode.isTouchDevice && telemetry && telemetry.podiumCeremonyMode === 'none' && (
@@ -1394,6 +1457,37 @@ export default function RaceHUD({
       {/* Top-Right (Desktop Only): Camera Mode Switcher, Pit Toggle, Mute & Pause */}
       {!deviceMode.isTouchDevice && (telemetry?.podiumCeremonyMode === 'none' || isMultiplayer) && (
         <div className="absolute top-4 right-4 z-10 flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() =>
+              setFpsDisplayMode((prev) =>
+                prev === 'compact' ? 'detailed' : prev === 'detailed' ? 'hidden' : 'compact'
+              )
+            }
+            title="FPS Counter (click: compact / frame time / hide)"
+            className="px-2.5 py-2 rounded-lg bg-[#0B0D11]/88 border border-white/12 hover:border-white/30 flex items-center gap-1.5 cursor-pointer transition-colors whitespace-nowrap"
+          >
+            {fpsDisplayMode === 'hidden' ? (
+              <span className="font-mono text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                FPS
+              </span>
+            ) : (
+              <>
+                <span ref={fpsTextRef} className="font-mono text-xs font-bold tabular-nums text-emerald-400">
+                  --
+                </span>
+                <span className="font-mono text-[10px] uppercase tracking-wider text-slate-400">
+                  FPS
+                </span>
+                {fpsDisplayMode === 'detailed' && (
+                  <span ref={fpsMsRef} className="font-mono text-[10px] tabular-nums text-slate-300 border-l border-white/15 pl-1.5">
+                    --.-ms
+                  </span>
+                )}
+              </>
+            )}
+          </button>
+
           <div className="bg-[#0B0D11]/88 border border-white/12 rounded-lg p-1 flex items-center gap-1">
             <Camera className="w-3.5 h-3.5 text-slate-400 mx-1.5" />
             {(Object.keys(CAMERA_LABELS) as CameraMode[]).map((mode) => (

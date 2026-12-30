@@ -1439,7 +1439,7 @@ export function buildF1CarModel(
     paintPrimary
   );
   mainRearPlane.position.set(0, 0.055, -0.12);
-  mainRearPlane.castShadow = castShadows;
+  mainRearPlane.castShadow = castShadows && isPlayerCar;
   mainRearPlane.receiveShadow = false;
   rearWingGroup.add(mainRearPlane);
 
@@ -1573,7 +1573,7 @@ export function buildF1CarModel(
   }
   if (secondaryGeos.length > 0) {
     const secondaryMesh = new THREE.Mesh(mergeNormalized(secondaryGeos), paintSecondary);
-    secondaryMesh.castShadow = castShadows;
+    secondaryMesh.castShadow = false;
     secondaryMesh.receiveShadow = false;
     chassisBodyAnchor.add(secondaryMesh);
   }
@@ -1692,7 +1692,7 @@ export function buildF1CarModel(
       trackGeo(buildRoundedTireGeometry(radius, width, tireRadialSegs, tireArcSteps)),
       rubberMat
     );
-    tireMesh.castShadow = castShadows;
+    tireMesh.castShadow = castShadows && isPlayerCar;
     tireMesh.receiveShadow = false;
     spin.add(tireMesh);
 

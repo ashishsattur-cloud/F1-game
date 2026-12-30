@@ -41,11 +41,7 @@ import {
   F1CarRig,
 } from './carModel';
 import { buildCircuit, BuiltTrack } from './trackBuilder';
-import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
-import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
-import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
-import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
-import { ApexPostEffectsShader, createSkyDome, type SkyDomeController, type SkyMood } from './shaders';
+import { createSkyDome, type SkyDomeController, type SkyMood } from './shaders';
 import { buildPodiumCeremonyRig, PodiumCeremonyRig, PodiumWinnerInfo } from './podiumCeremony';
 import {
   applyCollisionDamage,
@@ -268,19 +264,37 @@ export class RaceEngine {
   private dynamicEnvTex: THREE.Texture | null = null;
   private lastEnvWeatherMix = -1;
   private sunDirVec = new THREE.Vector3(0.45, 0.72, 0.36).normalize();
-  private composer: EffectComposer | null = null;
-  private postPass: ShaderPass | null = null;
-  private planarReflTarget: THREE.WebGLRenderTarget | null = null;
-  private planarCam: THREE.PerspectiveCamera | null = null;
   private currentSpeedBlur = 0;
-  private postFwdVec = new THREE.Vector3();
-  private postSunPosVec = new THREE.Vector3();
-  private postTargetVec = new THREE.Vector3();
-  private postDrawBufSize = new THREE.Vector2();
   private smoothedFrameMs = 16.6;
   private trafficTrimLevel: 0 | 1 | 2 = 0;
   private trafficTrimCooldown = 0;
-  private planarFrameParity = 0;
+  private lastResizeW = 0;
+  private lastResizeH = 0;
+  private fpsAccumMs = 0;
+  private fpsFrameCount = 0;
+  private onFpsUpdate: ((fps: number, avgMs: number) => void) | null = null;
+  private onSpeedLinesUpdate: ((intensity: number) => void) | null = null;
+  private lastEmittedSpeedLine = -1;
+  private lastQualiCacheKey = '';
+  private cachedQualifyingGrid: QualifyingGridEntry[] | undefined;
+  private cachedQualiStage: 'Q1' | 'Q2' | 'Q3' | undefined;
+  private cachedQualiCutlinePos: number | undefined;
+  private readonly idlePitStopHud: TelemetrySnapshot['pitStopHud'] = {
+    stage: 'none',
+    elapsedSec: 0,
+    estimatedTotalSec: 2.8,
+    repairQueued: false,
+    earlyHoldWarning: false,
+    releaseWindowRemainingSec: 0,
+    wheels: [
+      { id: 'FL', status: 'waiting', progress01: 0 },
+      { id: 'FR', status: 'waiting', progress01: 0 },
+      { id: 'RL', status: 'waiting', progress01: 0 },
+      { id: 'RR', status: 'waiting', progress01: 0 },
+    ],
+    gantryState: 'off',
+    lastStopSummary: null,
+  };
   private nightPoolLights: THREE.PointLight[] = [];
   private detachedPiecePool: DetachedAeroPiece[] = [];
   private sortedRacersBuf: RacerAgent[] = [];
@@ -627,7 +641,7 @@ export class RaceEngine {
       this.sunLight.shadow.mapSize.set(1024, 1024);
       this.sunLight.shadow.camera.near = 20;
       this.sunLight.shadow.camera.far = 310;
-      const d = 52;
+      const d = 38;
       this.sunLight.shadow.camera.left = -d;
       this.sunLight.shadow.camera.right = d;
       this.sunLight.shadow.camera.top = d;
@@ -795,14 +809,14 @@ export class RaceEngine {
       this.skyDome.mesh.visible = false;
       this.scene.environment = this.studioEnvTex;
     } else if (tier === 1) {
-      targetDpr = Math.min(dpr, 1.15);
+      targetDpr = Math.min(dpr, 1.05);
       shadowSize = 512;
       this.activeRainCount = 380;
       this.skyDome.mesh.visible = true;
       this.scene.environment = this.studioEnvTex;
     } else {
-      // Crisp broadcast clarity & 1024px shadows (still throttled refresh for smooth 60 FPS)
-      targetDpr = Math.min(dpr, 1.35);
+      // Crisp broadcast clarity capped at 1.2x DPR & car-only 1024px shadows for steady 60 FPS
+      targetDpr = Math.min(dpr, 1.2);
       shadowSize = 1024;
       this.activeRainCount = Math.min(RAIN_MAX_STREAKS, 680);
       this.skyDome.mesh.visible = true;
@@ -863,60 +877,20 @@ export class RaceEngine {
       const w = this.container.clientWidth;
       const h = Math.max(1, this.container.clientHeight);
       if (w > 0 && h > 0) {
+        this.lastResizeW = w;
+        this.lastResizeH = h;
         this.renderer.setSize(w, h);
-        this.resizeHighPostAndPlanar(w, h);
       }
     }
   }
 
-  private ensureHighPostAndPlanar(): boolean {
-    if (this.isSoftwareGl || this.disposed) return false;
-    const w = this.container.clientWidth;
-    const h = Math.max(1, this.container.clientHeight);
-    if (w <= 0 || h <= 0) return false;
-
-    if (!this.composer) {
-      this.composer = new EffectComposer(this.renderer);
-      this.composer.addPass(new RenderPass(this.scene, this.camera));
-      this.postPass = new ShaderPass(ApexPostEffectsShader);
-      this.composer.addPass(this.postPass);
-      this.composer.addPass(new OutputPass());
-      this.composer.setPixelRatio(Math.min(1.15, this.renderer.getPixelRatio()));
-      this.composer.setSize(w, h);
-    }
-
-    if (!this.planarCam) {
-      this.planarCam = new THREE.PerspectiveCamera();
-    }
-
-    if (!this.planarReflTarget) {
-      this.renderer.getDrawingBufferSize(this.postDrawBufSize);
-      const pw = Math.max(256, Math.floor(this.postDrawBufSize.x * 0.5));
-      const ph = Math.max(144, Math.floor(this.postDrawBufSize.y * 0.5));
-      this.planarReflTarget = new THREE.WebGLRenderTarget(pw, ph, {
-        minFilter: THREE.LinearFilter,
-        magFilter: THREE.LinearFilter,
-        format: THREE.RGBAFormat,
-        depthBuffer: true,
-        stencilBuffer: false,
-      });
-    }
-    return true;
-  }
-
-  private resizeHighPostAndPlanar(w: number, h: number) {
-    if (this.composer && w > 0 && h > 0) {
-      this.composer.setPixelRatio(Math.min(1.15, this.renderer.getPixelRatio()));
-      this.composer.setSize(w, h);
-    }
-    if (this.planarReflTarget) {
-      this.renderer.getDrawingBufferSize(this.postDrawBufSize);
-      const pw = Math.max(256, Math.floor(this.postDrawBufSize.x * 0.5));
-      const ph = Math.max(144, Math.floor(this.postDrawBufSize.y * 0.5));
-      if (this.planarReflTarget.width !== pw || this.planarReflTarget.height !== ph) {
-        this.planarReflTarget.setSize(pw, ph);
-      }
-    }
+  public setPerfCallbacks(
+    onFpsUpdate: ((fps: number, avgMs: number) => void) | null,
+    onSpeedLinesUpdate: ((intensity: number) => void) | null
+  ) {
+    this.onFpsUpdate = onFpsUpdate;
+    this.onSpeedLinesUpdate = onSpeedLinesUpdate;
+    this.lastEmittedSpeedLine = -1;
   }
 
   private renderActiveFrame(dt: number) {
@@ -998,20 +972,13 @@ export class RaceEngine {
       7,
       dt
     );
-    this.track.setPlanarReflection(null, 0);
-
-    // Direct fast single-pass render whenever speed blur is inactive (with hysteresis so it never flickers)
-    if (allowPostBlur && this.currentSpeedBlur > 0.02 && this.ensureHighPostAndPlanar()) {
-      if (this.postPass && this.composer) {
-        this.postPass.uniforms.uGodRayStrength.value = 0;
-        this.postPass.uniforms.uSpeedBlur.value = this.currentSpeedBlur;
-        this.postPass.uniforms.uAspect.value = this.camera.aspect;
-        this.postPass.uniforms.uTime.value = this.raceElapsed;
-        this.composer.render();
-        return;
-      }
+    const lineVal = this.currentSpeedBlur > 0.02 ? this.currentSpeedBlur : 0;
+    if (this.onSpeedLinesUpdate && Math.abs(lineVal - this.lastEmittedSpeedLine) > 0.015) {
+      this.lastEmittedSpeedLine = lineVal;
+      this.onSpeedLinesUpdate(lineVal);
     }
 
+    // Always render in a single direct WebGL pass (no EffectComposer / radial blur roundtrip)
     this.renderer.render(this.scene, this.camera);
   }
 
@@ -1023,10 +990,12 @@ export class RaceEngine {
     if (this.disposed) return;
     const w = this.container.clientWidth;
     const h = Math.max(1, this.container.clientHeight);
+    if (w <= 0 || h <= 0 || (w === this.lastResizeW && h === this.lastResizeH)) return;
+    this.lastResizeW = w;
+    this.lastResizeH = h;
     this.camera.aspect = w / h;
     this.camera.updateProjectionMatrix();
     this.renderer.setSize(w, h);
-    this.resizeHighPostAndPlanar(w, h);
   };
 
   private buildDynamicWeatherPlan(): WeatherPlanSegment[] {
@@ -2820,6 +2789,7 @@ export class RaceEngine {
     const axleZ = isFront ? -1.62 : 1.56;
     const total = this.skidMesh.count;
     this.skidColorTmp.setHex(isWet ? 0x161c26 : 0x1e2024);
+    const startSlot = this.skidCursor;
     for (let s = -1; s <= 1; s += 2) {
       const sideX = s * 0.89;
       this.skidMatDummy.position.set(
@@ -2833,6 +2803,20 @@ export class RaceEngine {
       this.skidMesh.setMatrixAt(this.skidCursor, this.skidMatDummy.matrix);
       this.skidMesh.setColorAt(this.skidCursor, this.skidColorTmp);
       this.skidCursor = (this.skidCursor + 1) % total;
+    }
+    // Upload only the newly stamped slice instead of the entire 380-quad buffer
+    if (startSlot <= total - 2) {
+      this.skidMesh.instanceMatrix.addUpdateRange(startSlot * 16, 32);
+      if (this.skidMesh.instanceColor) {
+        this.skidMesh.instanceColor.addUpdateRange(startSlot * 3, 6);
+      }
+    } else {
+      this.skidMesh.instanceMatrix.addUpdateRange(startSlot * 16, 16);
+      this.skidMesh.instanceMatrix.addUpdateRange(0, 16);
+      if (this.skidMesh.instanceColor) {
+        this.skidMesh.instanceColor.addUpdateRange(startSlot * 3, 3);
+        this.skidMesh.instanceColor.addUpdateRange(0, 3);
+      }
     }
     this.skidMesh.instanceMatrix.needsUpdate = true;
     if (this.skidMesh.instanceColor) this.skidMesh.instanceColor.needsUpdate = true;
@@ -4111,39 +4095,62 @@ export class RaceEngine {
       if (this.mpCollisionGraceTimer > 0) return;
       const p = this.playerAgent;
       if (!p || p.car.inPitLane || this.pitGuidedStage !== 'none' || p.finished) return;
+      const minDistMp = 2.08;
+      const minDistMpSq = minDistMp * minDistMp;
       for (const other of this.racers) {
-        if (other === p || other.car.inPitLane || other.pitStage !== 'none' || other.finished) continue;
-        _v1.subVectors(other.car.position, p.car.position);
-        _v1.y = 0;
-        const dist = _v1.length();
-        const minDist = 2.08;
-        if (dist > 0.01 && dist < minDist) {
-          _v1.divideScalar(dist);
-          const overlap = Math.min(0.45, minDist - dist);
-          const push = Math.min(0.08, overlap * 0.14);
-          p.car.position.addScaledVector(_v1, -push);
+        if (
+          other === p ||
+          other.car.retired ||
+          other.car.inPitLane ||
+          other.pitStage !== 'none' ||
+          other.finished
+        ) {
+          continue;
         }
+        const dx = other.car.position.x - p.car.position.x;
+        const dz = other.car.position.z - p.car.position.z;
+        const distSq = dx * dx + dz * dz;
+        if (distSq <= 0.0001 || distSq >= minDistMpSq) continue;
+        const dist = Math.sqrt(distSq);
+        _v1.set(dx / dist, 0, dz / dist);
+        const overlap = Math.min(0.45, minDistMp - dist);
+        const push = Math.min(0.08, overlap * 0.14);
+        p.car.position.addScaledVector(_v1, -push);
       }
       return;
     }
 
+    const minDist = 2.28;
+    const minDistSq = minDist * minDist;
     for (let i = 0; i < this.racers.length; i++) {
+      const ra = this.racers[i];
+      const a = ra.car;
+      if (
+        a.retired ||
+        ra.finished ||
+        a.inPitLane ||
+        (ra.isPlayer ? this.pitGuidedStage !== 'none' : ra.pitStage !== 'none')
+      ) {
+        continue;
+      }
       for (let j = i + 1; j < this.racers.length; j++) {
-        const ra = this.racers[i];
         const rb = this.racers[j];
-        const a = ra.car;
         const b = rb.car;
-        const aProtectedPit =
-          a.inPitLane || (ra.isPlayer ? this.pitGuidedStage !== 'none' : ra.pitStage !== 'none');
-        const bProtectedPit =
-          b.inPitLane || (rb.isPlayer ? this.pitGuidedStage !== 'none' : rb.pitStage !== 'none');
-        if (aProtectedPit || bProtectedPit || ra.finished || rb.finished) continue;
-        _v1.subVectors(b.position, a.position);
-        _v1.y = 0;
-        const dist = _v1.length();
-        const minDist = 2.28;
-        if (dist > 0.01 && dist < minDist) {
-          _v1.divideScalar(dist);
+        if (
+          b.retired ||
+          rb.finished ||
+          b.inPitLane ||
+          (rb.isPlayer ? this.pitGuidedStage !== 'none' : rb.pitStage !== 'none')
+        ) {
+          continue;
+        }
+        const dx = b.position.x - a.position.x;
+        const dz = b.position.z - a.position.z;
+        const distSq = dx * dx + dz * dz;
+        if (distSq <= 0.0001 || distSq >= minDistSq) continue;
+        const dist = Math.sqrt(distSq);
+        _v1.set(dx / dist, 0, dz / dist);
+        {
           const overlap = minDist - dist;
           const totalMass = a.massKg + b.massKg;
           const shareA = b.massKg / totalMass;
@@ -5237,9 +5244,9 @@ export class RaceEngine {
       this.camera.updateProjectionMatrix();
     }
 
-    // Texel-snapped directional shadow frustum (104m matches d=52) stops shadows shimmering across asphalt and bodywork
+    // Texel-snapped directional shadow frustum (76m matches d=38) keeps car-only shadows crisp & cheap
     const shadowMapSize = this.sunLight.shadow.mapSize.x || 512;
-    const texelWorldSize = 104 / shadowMapSize;
+    const texelWorldSize = 76 / shadowMapSize;
     const snapX = Math.round(visPos.x / texelWorldSize) * texelWorldSize;
     const snapY = Math.round(visPos.y / texelWorldSize) * texelWorldSize;
     const snapZ = Math.round(visPos.z / texelWorldSize) * texelWorldSize;
@@ -5400,51 +5407,59 @@ export class RaceEngine {
     let qualiCutlinePos: number | undefined;
     if (this.config.mode === 'qualifying') {
       const clampedLap = Math.min(Math.max(1, this.playerAgent.lap), Math.max(1, this.config.laps));
-      qualiStage =
-        this.config.laps >= 3
-          ? clampedLap === 1
-            ? 'Q1'
-            : clampedLap === 2
-              ? 'Q2'
-              : 'Q3'
-          : clampedLap === 1
-            ? 'Q1'
-            : 'Q3';
-      const playerQualiEntry: QualifyingGridEntry = {
-        id: 'player',
-        name: this.playerAgent.name,
-        code: this.playerAgent.code,
-        teamId: this.playerAgent.team.id,
-        teamName: this.playerAgent.team.name,
-        teamColor: this.playerAgent.team.primaryColor,
-        lapTimeSec: this.playerAgent.bestLapTime,
-        position: 1,
-        isPlayer: true,
-      };
-      const combined = [...this.qualiAiBenchmarks, playerQualiEntry].sort((a, b) => {
-        if (a.lapTimeSec === null && b.lapTimeSec === null) return 0;
-        if (a.lapTimeSec === null) return 1;
-        if (b.lapTimeSec === null) return -1;
-        return a.lapTimeSec - b.lapTimeSec;
-      });
-      const fieldSize = combined.length;
-      const q1Cut = Math.max(2, Math.round(fieldSize * 0.75));
-      const q2Cut = Math.max(2, Math.round(fieldSize * 0.5));
-      qualiCutlinePos = qualiStage === 'Q1' ? q1Cut : qualiStage === 'Q2' ? q2Cut : 1;
-      qualifyingGrid = combined.map((entry, idx) => {
-        const pos = idx + 1;
-        const eliminated =
-          qualiStage === 'Q2'
-            ? pos > q1Cut
-            : qualiStage === 'Q3'
-              ? pos > q2Cut
-              : false;
-        return {
-          ...entry,
-          position: pos,
-          eliminated,
+      const qualiKey = `${clampedLap}|${this.playerAgent.bestLapTime ?? -1}|${this.qualiAiBenchmarks.length}`;
+      if (qualiKey !== this.lastQualiCacheKey || !this.cachedQualifyingGrid) {
+        this.lastQualiCacheKey = qualiKey;
+        const stage: 'Q1' | 'Q2' | 'Q3' =
+          this.config.laps >= 3
+            ? clampedLap === 1
+              ? 'Q1'
+              : clampedLap === 2
+                ? 'Q2'
+                : 'Q3'
+            : clampedLap === 1
+              ? 'Q1'
+              : 'Q3';
+        const playerQualiEntry: QualifyingGridEntry = {
+          id: 'player',
+          name: this.playerAgent.name,
+          code: this.playerAgent.code,
+          teamId: this.playerAgent.team.id,
+          teamName: this.playerAgent.team.name,
+          teamColor: this.playerAgent.team.primaryColor,
+          lapTimeSec: this.playerAgent.bestLapTime,
+          position: 1,
+          isPlayer: true,
         };
-      });
+        const combined = [...this.qualiAiBenchmarks, playerQualiEntry].sort((a, b) => {
+          if (a.lapTimeSec === null && b.lapTimeSec === null) return 0;
+          if (a.lapTimeSec === null) return 1;
+          if (b.lapTimeSec === null) return -1;
+          return a.lapTimeSec - b.lapTimeSec;
+        });
+        const fieldSize = combined.length;
+        const q1Cut = Math.max(2, Math.round(fieldSize * 0.75));
+        const q2Cut = Math.max(2, Math.round(fieldSize * 0.5));
+        this.cachedQualiStage = stage;
+        this.cachedQualiCutlinePos = stage === 'Q1' ? q1Cut : stage === 'Q2' ? q2Cut : 1;
+        this.cachedQualifyingGrid = combined.map((entry, idx) => {
+          const pos = idx + 1;
+          const eliminated =
+            stage === 'Q2'
+              ? pos > q1Cut
+              : stage === 'Q3'
+                ? pos > q2Cut
+                : false;
+          return {
+            ...entry,
+            position: pos,
+            eliminated,
+          };
+        });
+      }
+      qualiStage = this.cachedQualiStage;
+      qualiCutlinePos = this.cachedQualiCutlinePos;
+      qualifyingGrid = this.cachedQualifyingGrid;
     }
 
     const playerStandingPos =
@@ -5557,42 +5572,47 @@ export class RaceEngine {
       inPitLane: pCar.inPitLane || this.pitGuidedStage !== 'none',
       pitServingTimer: this.pitServingTimer,
       pitTotalTime: this.pitTotalTime,
-      pitStopHud: (() => {
-        const boxProg =
-          this.pitGuidedStage === 'ready_release'
-            ? 1
-            : this.pitGuidedStage === 'box'
-              ? THREE.MathUtils.clamp(
-                  1 - this.pitServingTimer / Math.max(0.1, this.pitTotalTime),
-                  0,
-                  1
-                )
-              : 0;
-        const gantryState: 'off' | 'red' | 'amber' | 'green' =
-          this.pitGuidedStage === 'ready_release' || this.pitGuidedStage === 'exit'
-            ? 'green'
-            : this.pitGuidedStage === 'box'
-              ? boxProg >= 0.78
-                ? 'amber'
-                : 'red'
-              : 'off';
-        return {
-          stage: this.pitGuidedStage,
-          elapsedSec: Number(this.pitElapsedTimer.toFixed(2)),
-          estimatedTotalSec: Number(this.pitTotalTime.toFixed(2)),
-          repairQueued: this.repairInPit && this.pitBoxHasDamage,
-          earlyHoldWarning: this.pitEarlyHoldTimer > 0,
-          releaseWindowRemainingSec: Number(
-            Math.max(0, this.pitReleaseGraceSec - this.pitReadyElapsed).toFixed(2)
-          ),
-          wheels: this.computePitWheelStatuses(boxProg, this.pitGuidedStage === 'ready_release'),
-          gantryState,
-          lastStopSummary:
-            this.lastPitStopSummary && this.lastPitStopSummary.ageSec < 4.5
-              ? { ...this.lastPitStopSummary }
-              : null,
-        };
-      })(),
+      pitStopHud:
+        this.pitGuidedStage === 'none' &&
+        (!this.lastPitStopSummary || this.lastPitStopSummary.ageSec >= 4.5) &&
+        this.pitEarlyHoldTimer <= 0
+          ? this.idlePitStopHud
+          : (() => {
+              const boxProg =
+                this.pitGuidedStage === 'ready_release'
+                  ? 1
+                  : this.pitGuidedStage === 'box'
+                    ? THREE.MathUtils.clamp(
+                        1 - this.pitServingTimer / Math.max(0.1, this.pitTotalTime),
+                        0,
+                        1
+                      )
+                    : 0;
+              const gantryState: 'off' | 'red' | 'amber' | 'green' =
+                this.pitGuidedStage === 'ready_release' || this.pitGuidedStage === 'exit'
+                  ? 'green'
+                  : this.pitGuidedStage === 'box'
+                    ? boxProg >= 0.78
+                      ? 'amber'
+                      : 'red'
+                    : 'off';
+              return {
+                stage: this.pitGuidedStage,
+                elapsedSec: Number(this.pitElapsedTimer.toFixed(2)),
+                estimatedTotalSec: Number(this.pitTotalTime.toFixed(2)),
+                repairQueued: this.repairInPit && this.pitBoxHasDamage,
+                earlyHoldWarning: this.pitEarlyHoldTimer > 0,
+                releaseWindowRemainingSec: Number(
+                  Math.max(0, this.pitReleaseGraceSec - this.pitReadyElapsed).toFixed(2)
+                ),
+                wheels: this.computePitWheelStatuses(boxProg, this.pitGuidedStage === 'ready_release'),
+                gantryState,
+                lastStopSummary:
+                  this.lastPitStopSummary && this.lastPitStopSummary.ageSec < 4.5
+                    ? { ...this.lastPitStopSummary }
+                    : null,
+              };
+            })(),
       nextPitCompound: this.nextPitCompound,
       repairInPit: this.repairInPit,
       pitMandatory,
@@ -5805,8 +5825,22 @@ export class RaceEngine {
     this.lastFrameMs = now;
     const dt = Math.min(0.04, Math.max(0.001, rawDt));
 
-    // Adaptive Graphics Quality Governor (Auto mode only)
+    // Rolling FPS & average frame-time emission directly via DOM-ref callback (zero React re-renders)
     const tabHidden = typeof document !== 'undefined' && document.hidden;
+    if (!tabHidden && !this.contextLost && rawDt > 0.0005 && rawDt < 0.5) {
+      const sampleMs = rawDt * 1000;
+      this.fpsAccumMs += sampleMs;
+      this.fpsFrameCount += 1;
+      if (this.fpsAccumMs >= 260 && this.onFpsUpdate) {
+        const avgMs = this.fpsAccumMs / this.fpsFrameCount;
+        const fps = Math.round(1000 / Math.max(1, avgMs));
+        this.onFpsUpdate(fps, avgMs);
+        this.fpsAccumMs = 0;
+        this.fpsFrameCount = 0;
+      }
+    }
+
+    // Adaptive Graphics Quality Governor (Auto mode only)
     if (
       this.assists.graphicsQuality === 'auto' &&
       !this.isSoftwareGl &&
@@ -7162,12 +7196,8 @@ export class RaceEngine {
     }
     this.nightPoolLights.length = 0;
     this.detachedPiecePool.length = 0;
-    this.composer?.dispose();
-    this.composer = null;
-    this.postPass = null;
-    this.planarReflTarget?.dispose();
-    this.planarReflTarget = null;
-    this.planarCam = null;
+    this.onFpsUpdate = null;
+    this.onSpeedLinesUpdate = null;
     this.renderer.renderLists?.dispose();
     this.renderer.dispose();
     if (this.renderer.domElement.parentNode === this.container) {
