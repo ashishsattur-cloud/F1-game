@@ -260,8 +260,14 @@ function buildRoundedTireGeometry(
   return geo;
 }
 
+const AI_FLAT_MATERIAL = new THREE.MeshStandardMaterial({
+  vertexColors: true,
+  roughness: 0.5,
+  metalness: 0.2,
+});
+
 /** Merges static meshes that share a parent and material, to cut draw calls. */
-function mergeStaticMeshes(rig: object, root: THREE.Object3D, owned: THREE.BufferGeometry[]) {
+function mergeStaticMeshes(rig: object, root: THREE.Object3D, owned: THREE.BufferGeometry[], flat?: THREE.Material) {
   // Anything the rig exposes (wings, wheels, lights, tyre walls) must stay separate
   const keep = new Set<unknown>();
   const visit = (v: unknown) => {
@@ -278,18 +284,31 @@ function mergeStaticMeshes(rig: object, root: THREE.Object3D, owned: THREE.Buffe
     if (keep.has(o) || o.children.length > 0 || !o.visible || !o.parent) return;
     if (Array.isArray(o.material)) return;
     const attrs = Object.keys(o.geometry.attributes).sort().join();
-    const key = [o.parent.id, o.material.id, o.castShadow, o.receiveShadow, o.renderOrder, attrs].join('|');
+    // AI cars: plain-coloured parts can share one material, with the colour stored per vertex
+    const m = o.material as THREE.MeshStandardMaterial;
+    const bake = !!flat && m.isMeshStandardMaterial && !m.map && !m.normalMap && !m.transparent &&
+      (m.emissive.getHex() === 0 || m.emissiveIntensity === 0);
+    const key = [o.parent.id, bake ? 'flat' : m.id, o.castShadow, o.receiveShadow, o.renderOrder, bake ? '' : attrs].join('|');
     const list = buckets.get(key);
     if (list) list.push(o);
     else buckets.set(key, [o]);
   });
 
-  buckets.forEach((meshes) => {
+  buckets.forEach((meshes, key) => {
     if (meshes.length < 2) return;
     const parts = meshes.map((m) => {
       m.updateMatrix();
       const g = m.geometry.index ? m.geometry.toNonIndexed() : m.geometry.clone();
       g.applyMatrix4(m.matrix);
+      if (flat && key.split('|')[1] === 'flat') {
+        Object.keys(g.attributes).forEach((name) => {
+          if (name !== 'position' && name !== 'normal') g.deleteAttribute(name);
+        });
+        const { r, g: green, b } = (m.material as THREE.MeshStandardMaterial).color;
+        const colors = new Float32Array(g.attributes.position.count * 3);
+        for (let i = 0; i < colors.length; i += 3) colors.set([r, green, b], i);
+        g.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+      }
       // Mirrored parts need their triangle winding flipped back
       if (m.matrix.determinant() < 0) {
         Object.values(g.attributes).forEach((a) => {
@@ -310,7 +329,7 @@ function mergeStaticMeshes(rig: object, root: THREE.Object3D, owned: THREE.Buffe
     if (!merged) return;
     owned.push(merged);
     const first = meshes[0];
-    const mesh = new THREE.Mesh(merged, first.material);
+    const mesh = new THREE.Mesh(merged, flat && key.split('|')[1] === 'flat' ? flat : first.material);
     mesh.castShadow = first.castShadow;
     mesh.receiveShadow = first.receiveShadow;
     mesh.renderOrder = first.renderOrder;
@@ -2147,7 +2166,8 @@ export function buildF1CarModel(
   mergeStaticMeshes(
     [rig, fwLeftStub, fwRightStub, drsActuatorPod, noseScuffMesh, sideLeftScuffMesh, sideRightScuffMesh, suspArmsMesh],
     root,
-    geometries
+    geometries,
+    isPlayerCar ? undefined : AI_FLAT_MATERIAL
   );
   return rig;
 }

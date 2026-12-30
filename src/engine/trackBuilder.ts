@@ -3081,8 +3081,8 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
     const tentBaseGeo = trackGeo(new THREE.BoxGeometry(5.6, 2.8, 5.6));
     const tentRoofGeo = trackGeo(new THREE.ConeGeometry(4.5, 2.1, 4));
     tentRoofGeo.rotateY(Math.PI / 4);
-    const tentBaseMat = trackMat(new THREE.MeshStandardMaterial({ color: 0xc2c0ba, roughness: 0.8, metalness: 0.04 }));
-    const tentRoofMat = trackMat(new THREE.MeshStandardMaterial({ color: 0xd4d2cc, roughness: 0.72, metalness: 0.06 }));
+    const tentBaseMat = trackMat(new THREE.MeshLambertMaterial({ color: 0xc2c0ba }));
+    const tentRoofMat = trackMat(new THREE.MeshLambertMaterial({ color: 0xd4d2cc }));
     const tentBases = new THREE.InstancedMesh(tentBaseGeo, tentBaseMat, tentCount);
     const tentRoofs = new THREE.InstancedMesh(tentRoofGeo, tentRoofMat, tentCount);
     const tentPalette = [0xc8c6c0, 0x2b7a9e, 0xb8403c, 0x2e8562, 0xb8842a, 0x334155];
@@ -3124,10 +3124,10 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
     const pavBodyGeo = trackGeo(new THREE.BoxGeometry(16, 7.6, 8.5));
     const pavRoofGeo = trackGeo(new THREE.BoxGeometry(17.4, 0.9, 9.8));
     const pavBodyMat = trackMat(
-      new THREE.MeshStandardMaterial({ color: 0xbcc0c6, roughness: 0.68, metalness: 0.12 })
+      new THREE.MeshLambertMaterial({ color: 0xbcc0c6 })
     );
     const pavRoofMat = trackMat(
-      new THREE.MeshStandardMaterial({ color: 0x263142, roughness: 0.48, metalness: 0.36 })
+      new THREE.MeshLambertMaterial({ color: 0x263142 })
     );
     const pavBodies = new THREE.InstancedMesh(pavBodyGeo, pavBodyMat, pavCount);
     const pavRoofs = new THREE.InstancedMesh(pavRoofGeo, pavRoofMat, pavCount);
@@ -3181,7 +3181,7 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
     );
     bleacherGeo.translate(-5, 0, -11);
     const bleacherMat = trackMat(
-      new THREE.MeshStandardMaterial({ color: 0xcfcac2, roughness: 0.78, metalness: 0.08 })
+      new THREE.MeshLambertMaterial({ color: 0xcfcac2 })
     );
     const extraStands = new THREE.InstancedMesh(bleacherGeo, bleacherMat, extraStandCount);
     const standHues = [0x7e8a9a, 0x5c6776, 0x3b6ca8, 0xb53c38, 0x9aa3ae];
@@ -3216,7 +3216,7 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
     // Trackside race-day props: marshal huts, parked broadcast/support trucks, TV towers
     const hutCount = 90;
     const hutGeo = trackGeo(new THREE.BoxGeometry(2.6, 2.5, 3.2));
-    const hutMat = trackMat(new THREE.MeshStandardMaterial({ color: 0xc6c4be, roughness: 0.78 }));
+    const hutMat = trackMat(new THREE.MeshLambertMaterial({ color: 0xc6c4be }));
     const huts = new THREE.InstancedMesh(hutGeo, hutMat, hutCount);
     let hutPlaced = 0;
     for (let i = 0; i < sampleCount && hutPlaced < hutCount; i += Math.max(4, Math.floor(sampleCount / hutCount))) {
@@ -3241,7 +3241,7 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
 
     const truckCount = 52;
     const truckGeo = trackGeo(new THREE.BoxGeometry(2.6, 3.3, 8.8));
-    const truckMat = trackMat(new THREE.MeshStandardMaterial({ color: 0xd0cec8, roughness: 0.72, metalness: 0.12 }));
+    const truckMat = trackMat(new THREE.MeshLambertMaterial({ color: 0xd0cec8 }));
     const trucks = new THREE.InstancedMesh(truckGeo, truckMat, truckCount);
     const truckPalette = [0xc8c6c0, 0x1e293b, 0xb53c38, 0x1d6894, 0x2c7848, 0xa86420];
     let trPlaced = 0;
@@ -3271,7 +3271,7 @@ export function buildCircuit(circuit: CircuitDefinition, textures: TextureBundle
 
     const towerCount = 36;
     const towerGeo = trackGeo(new THREE.BoxGeometry(1.1, 14.5, 1.1));
-    const towerMat = trackMat(new THREE.MeshStandardMaterial({ color: 0x334155, roughness: 0.45, metalness: 0.65 }));
+    const towerMat = trackMat(new THREE.MeshLambertMaterial({ color: 0x334155 }));
     const towers = new THREE.InstancedMesh(towerGeo, towerMat, towerCount);
     let twPlaced = 0;
     for (let i = 0; i < sampleCount && twPlaced < towerCount; i += Math.max(8, Math.floor(sampleCount / towerCount))) {
