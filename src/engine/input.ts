@@ -405,12 +405,15 @@ export class InputManager {
       // D-pad Down (button 13) cycles pit tire compound cleanly without colliding with D-pad L/R steering
       if (justBtn(13)) cycleTireOffset = 1;
 
-      this.prevButtons = pad.buttons.map((b) => Boolean(b.pressed));
+      this.prevButtons.length = pad.buttons.length;
+      for (let i = 0; i < pad.buttons.length; i++) this.prevButtons[i] = pad.buttons[i].pressed;
     } else {
-      this.prevButtons = [];
+      this.prevButtons.length = 0;
     }
 
-    this.prevKeys = new Set(this.keys);
+    // Reuse the same Set so no new one is created every frame
+    this.prevKeys.clear();
+    this.keys.forEach((k) => this.prevKeys.add(k));
 
     return {
       throttle: THREE.MathUtils.clamp(throttle, 0, 1),
