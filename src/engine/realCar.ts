@@ -1,6 +1,7 @@
 // Car body from "Aston Martin F1 AMR23 2023" by Redgrund, CC BY 4.0 (modified). See public/models/CREDITS.txt
 import * as THREE from 'three';
 import type { F1CarRig } from './carModel';
+import type { TeamSpecs } from '../types/game';
 
 interface Part { name: string; centre: number[]; verts: number; indices: number; pos: number; uv: number; idx: number; }
 type Lod = 'high' | 'low';
@@ -33,23 +34,36 @@ async function load(): Promise<Assets> {
   };
 }
 
-// Zones use the model's own coordinates: +z is the nose, y is height. Lines stay sharp at any detail level.
+// Paint layouts inspired by modern cars, without real sponsor logos
+interface Livery { upper: string; lower: string; nose: string; stripe: string; wing: string; flap: string; }
+const LIVERIES: Record<string, Livery> = {
+  cobalt_bull: { upper: '#14214a', lower: '#14214a', nose: '#ffc400', stripe: '#e10600', wing: '#14214a', flap: '#e10600' },
+  scuderia_rosso: { upper: '#c80000', lower: '#0b0b0d', nose: '#c80000', stripe: '#f4f4f4', wing: '#c80000', flap: '#0b0b0d' },
+  papaya_gp: { upper: '#ff7a00', lower: '#101012', nose: '#ff7a00', stripe: '#101012', wing: '#101012', flap: '#ff7a00' },
+  silver_arrows: { upper: '#0d0f12', lower: '#0d0f12', nose: '#aeb6bd', stripe: '#00d2be', wing: '#0d0f12', flap: '#00d2be' },
+  emerald_aston: { upper: '#00594f', lower: '#0a0f0e', nose: '#00594f', stripe: '#cedc00', wing: '#00594f', flap: '#0a0f0e' },
+};
+
+// Zones use the model's own coordinates: +z is the nose, y is height.
 const BODY_PAINT = `
   vec3 p = vModel; float ax = abs(p.x);
   vec3 carbon = vec3(0.012, 0.013, 0.016);
-  vec3 c = uPaint;
+  float line = 0.31 + 0.07 * p.z;
+  vec3 c = uUpper;
   if (p.z > 1.62 && p.y < 0.38 && (ax > 0.13 || p.y < 0.17)) {
-    // front wing: carbon main plane, coloured flaps and endplates
-    c = ax > 0.57 ? uPaint : (p.y > 0.19 ? uTrim : carbon);
+    c = ax > 0.57 ? uWing : (p.y > 0.19 ? uFlap : carbon); // front wing
   } else if (p.z < -1.08 && p.y > 0.46) {
-    c = p.y > 0.63 ? uTrim : uPaint; // rear wing
+    c = p.y > 0.63 ? uFlap : uWing; // rear wing
   } else {
     bool suspension = ax > 0.25 && p.y < 0.52 && (abs(p.z - 1.34) < 0.34 || abs(p.z + 1.02) < 0.30);
     bool halo = p.y > 0.55 && p.z > 0.14 && p.z < 0.9 && ax < 0.24;
     if (p.y < 0.17 || suspension || halo) c = carbon;
-    else if (p.z > 1.9) c = uTrim; // nose tip
-    else if (p.y > 0.73) c = uTrim; // airbox
-    else if (ax > 0.16 && p.z > -0.95 && p.z < 0.75 && abs(p.y - 0.31 - 0.07 * p.z) < 0.018) c = uTrim; // side stripe
+    else if (p.z > 1.72) c = uNose;
+    else if (p.y > 0.73) c = uNose; // airbox
+    else if (ax > 0.14 && p.z > -1.0 && p.z < 0.85) {
+      if (abs(p.y - line) < 0.028) c = uStripe;
+      else if (p.y < line) c = uLower;
+    } else if (ax < 0.03 && p.y > 0.52 && p.z < -0.05) c = uStripe; // engine cover spine
   }
   diffuseColor.rgb = c;
 `;
@@ -63,16 +77,16 @@ const WHEEL_PAINT = `
   diffuseColor.rgb = c;
 `;
 
-function paintMaterial(paint: THREE.Color, trim: THREE.Color, code: string, key: string) {
-  const material = new THREE.MeshStandardMaterial({ roughness: 0.38, metalness: 0.25, side: THREE.DoubleSide });
+function paintMaterial(colors: Record<string, THREE.Color>, code: string, key: string) {
+  const material = new THREE.MeshStandardMaterial({ roughness: 0.3, metalness: 0.3, side: THREE.DoubleSide });
   material.onBeforeCompile = (shader) => {
-    shader.uniforms.uPaint = { value: paint };
-    shader.uniforms.uTrim = { value: trim };
+    const names = Object.keys(colors);
+    names.forEach((name) => (shader.uniforms[name] = { value: colors[name] }));
     shader.vertexShader = 'varying vec3 vModel;\n' + shader.vertexShader.replace(
       '#include <begin_vertex>',
       '#include <begin_vertex>\nvModel = position;'
     );
-    shader.fragmentShader = 'varying vec3 vModel;\nuniform vec3 uPaint;\nuniform vec3 uTrim;\n' +
+    shader.fragmentShader = 'varying vec3 vModel;\n' + names.map((n) => `uniform vec3 ${n};\n`).join('') +
       shader.fragmentShader.replace('#include <map_fragment>', code);
   };
   material.customProgramCacheKey = () => key;
@@ -80,10 +94,13 @@ function paintMaterial(paint: THREE.Color, trim: THREE.Color, code: string, key:
 }
 
 /** Swaps the code-built bodywork for the loaded model. The old car stays if loading fails. */
-export function attachRealCar(rig: F1CarRig, paintColor: string, trimColor: string, lod: Lod, castShadow: boolean) {
+export function attachRealCar(rig: F1CarRig, team: TeamSpecs, lod: Lod, castShadow: boolean) {
+  const livery = LIVERIES[team.id] ?? {
+    upper: team.primaryColor, lower: team.secondaryColor, nose: team.accentColor,
+    stripe: team.accentColor, wing: team.primaryColor, flap: team.secondaryColor,
+  };
   let disposed = false;
   let compound = 'medium';
-  const trim = new THREE.Color(trimColor);
   const ringColor = new THREE.Color(COMPOUND_COLORS.medium);
   const materials: THREE.Material[] = [];
 
@@ -116,8 +133,12 @@ export function attachRealCar(rig: F1CarRig, paintColor: string, trimColor: stri
     };
     hide(rig.root);
 
-    const body = paintMaterial(new THREE.Color(paintColor), trim, BODY_PAINT, 'car-body');
-    const wheel = paintMaterial(new THREE.Color(paintColor), ringColor, WHEEL_PAINT, 'car-wheel');
+    const color = (hex: string) => new THREE.Color(hex);
+    const body = paintMaterial({
+      uUpper: color(livery.upper), uLower: color(livery.lower), uNose: color(livery.nose),
+      uStripe: color(livery.stripe), uWing: color(livery.wing), uFlap: color(livery.flap),
+    }, BODY_PAINT, 'car-body');
+    const wheel = paintMaterial({ uPaint: color(livery.stripe), uTrim: ringColor }, WHEEL_PAINT, 'car-wheel');
     materials.push(body, wheel);
 
     // Fit the model to the existing wheel positions so physics and cameras still line up
@@ -137,8 +158,13 @@ export function attachRealCar(rig: F1CarRig, paintColor: string, trimColor: stri
     };
 
     const bodyMesh = add(parts[lod][0], body, rig.chassisGroup);
-    bodyMesh.scale.set(widthScale, scale, scale);
-    bodyMesh.position.set(0, front.y - centres[3][1] * scale, front.z + modelFrontZ * scale);
+    // Flatter than the length scale, with the floor just above the road
+    const heightScale = scale * 0.87;
+    const floorY = parts[lod][0].boundingBox ?? new THREE.Box3().setFromBufferAttribute(
+      parts[lod][0].getAttribute('position') as THREE.BufferAttribute
+    );
+    bodyMesh.scale.set(widthScale, heightScale, scale);
+    bodyMesh.position.set(0, 0.03 - floorY.min.y * heightScale, front.z + modelFrontZ * scale);
     bodyMesh.rotation.y = Math.PI;
 
     const partFor = [4, 3, 2, 1]; // FL, FR, RL, RR

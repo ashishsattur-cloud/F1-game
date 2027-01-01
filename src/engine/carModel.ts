@@ -2243,6 +2243,6 @@ export function buildF1CarModel(
     geometries,
     isPlayerCar ? undefined : AI_FLAT_MATERIAL
   );
-  attachRealCar(rig, team.primaryColor, team.accentColor, isPlayerCar ? 'high' : 'low', castShadows && isPlayerCar);
+  attachRealCar(rig, team, isPlayerCar ? 'high' : 'low', castShadows && isPlayerCar);
   return rig;
 }
