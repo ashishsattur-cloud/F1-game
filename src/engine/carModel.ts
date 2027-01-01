@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { attachRealCar } from './realCar';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import {
   DamageState,
@@ -2242,5 +2243,6 @@ export function buildF1CarModel(
     geometries,
     isPlayerCar ? undefined : AI_FLAT_MATERIAL
   );
+  attachRealCar(rig, team.primaryColor, team.accentColor, isPlayerCar ? 'high' : 'low', castShadows && isPlayerCar);
   return rig;
 }

@@ -1107,6 +1107,11 @@ export default function App() {
           </button>
         </div>
       )}
+      {/* CC BY 4.0 attribution for the car model */}
+      <div className="fixed bottom-1 right-2 z-30 text-[10px] text-slate-400/70">
+        Car model: <a href="https://skfb.ly/oSVBL" target="_blank" rel="noreferrer" className="underline">“Aston Martin F1 AMR23 2023”</a> by Redgrund,{' '}
+        <a href="http://creativecommons.org/licenses/by/4.0/" target="_blank" rel="noreferrer" className="underline">CC BY 4.0</a> (modified)
+      </div>
       <GamepadUINavigator
         mapping={assists.gamepadMapping}
         deadzone={assists.gamepadDeadzone}

@@ -930,6 +930,7 @@ export class RaceEngine {
     addMerged(bodyParts, team.primaryColor);
     addMerged(wheelParts, 0x17181b);
     proxy.visible = false;
+    proxy.userData.keep = true; // not part of the old bodywork that the car model hides
     rig.root.add(proxy);
     return proxy;
   }

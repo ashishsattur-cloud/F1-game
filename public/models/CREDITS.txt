@@ -1,0 +1,3 @@
+"Aston Martin F1 AMR23 2023" (https://skfb.ly/oSVBL) by Redgrund is licensed under
+Creative Commons Attribution (http://creativecommons.org/licenses/by/4.0/).
+Changes: triangle count reduced, wheels separated, textures replaced with a team-colour mask.
