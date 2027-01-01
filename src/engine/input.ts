@@ -211,41 +211,33 @@ export class InputManager {
 
     const speedKmh = speedMs * 3.6;
     const speed01 = THREE.MathUtils.clamp((speedKmh - 90) / 245, 0, 1);
-    // Slightly livelier keyboard steering/pedal response for a modest bump in challenge
-    const maxKeySteer =
-      rawKeySteer === 0
-        ? 0
-        : rawKeySteer *
-          (assists.keyboardAssist ? THREE.MathUtils.lerp(1.0, 0.94, speed01) : 1.0);
+    // Keys are only on/off, so build lock up gradually and allow less of it at high speed
+    const maxKeySteer = rawKeySteer * (assists.keyboardAssist ? THREE.MathUtils.lerp(1.0, 0.8, speed01) : 1.0);
 
     let steerDampRate: number;
     if (rawKeySteer === 0) {
-      // Slightly less aggressive auto-centering when key is released
-      steerDampRate = assists.keyboardAssist ? 14.5 : 18.0;
+      steerDampRate = 12; // smooth self-centring
     } else if (
       Math.sign(rawKeySteer) !== Math.sign(this.smoothKeySteer) &&
       Math.abs(this.smoothKeySteer) > 0.06
     ) {
-      // Responsive counter-steering when catching a slide
-      steerDampRate = 19.0;
+      steerDampRate = 14; // quick enough to catch a slide
     } else {
-      // Slightly sharper turn-in requiring cleaner tapping/rhythm on corners
-      steerDampRate = assists.keyboardAssist
-        ? THREE.MathUtils.lerp(13.2, 8.6, speed01)
-        : 20.0;
+      steerDampRate = assists.keyboardAssist ? THREE.MathUtils.lerp(8, 5, speed01) : 12;
     }
 
     this.smoothKeySteer = THREE.MathUtils.damp(this.smoothKeySteer, maxKeySteer, steerDampRate, dt);
+    // Progressive pedals: quicker to release than to press
     this.smoothKeyThrottle = THREE.MathUtils.damp(
       this.smoothKeyThrottle,
       keyThrottleTarget,
-      keyThrottleTarget > this.smoothKeyThrottle ? 22 : 22,
+      keyThrottleTarget > this.smoothKeyThrottle ? 9 : 20,
       dt
     );
     this.smoothKeyBrake = THREE.MathUtils.damp(
       this.smoothKeyBrake,
       keyBrakeTarget,
-      keyBrakeTarget > this.smoothKeyBrake ? 26 : 24,
+      keyBrakeTarget > this.smoothKeyBrake ? 14 : 22,
       dt
     );
 

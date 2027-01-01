@@ -184,7 +184,7 @@ export function attachRealCar(rig: F1CarRig, team: TeamSpecs, lod: Lod, castShad
     // Flatter than the length scale, with the floor just above the road
     const heightScale = scale * 0.87;
     bodyMesh.scale.set(widthScale, heightScale, scale);
-    bodyMesh.position.set(0, 0.015 - FLOOR_HEIGHT * heightScale, front.z + modelFrontZ * scale);
+    bodyMesh.position.set(0, 0.015 - FLOOR_HEIGHT * heightScale - rig.chassisGroup.position.y, front.z + modelFrontZ * scale);
     bodyMesh.rotation.y = Math.PI;
 
     const partFor = [4, 3, 2, 1]; // FL, FR, RL, RR
