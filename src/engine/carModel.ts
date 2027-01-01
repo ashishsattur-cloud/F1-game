@@ -1439,6 +1439,17 @@ export function buildF1CarModel(
     upperCascade.castShadow = false;
     g.add(upperCascade);
 
+    if (isPlayerCar) {
+      // Fourth wing element, stepped up toward the outer edge like a modern wing
+      const topFlap = new THREE.Mesh(
+        trackGeo(buildAirfoilWing(0.46, 0.09 * fwChordScale, 0.011, 0.014, 0.05, 10)),
+        paintSecondary
+      );
+      topFlap.position.set(side * 0.47, 0.11, 0.13);
+      topFlap.rotation.set(0.48 + fwAnglePitch, side * 0.09, side * 0.07);
+      g.add(topFlap);
+    }
+
     // Detachable sculpted outer F1 wing endplate + diveplane group
     const endplateGroup = new THREE.Group();
     endplateGroup.position.set(side * 0.74, -0.02, 0.22);
@@ -1642,6 +1653,17 @@ export function buildF1CarModel(
   rainLight.position.set(0, 0.23, 2.15);
   chassisBodyAnchor.add(rainLight);
 
+  // Player-car detail, baked into the existing merged meshes so it adds no draw calls
+  if (isPlayerCar) {
+    const noseTipGeo = new THREE.SphereGeometry(1, 16, 12);
+    bakeInto(accentGeos, noseTipGeo, 0, 0.232, -2.6, 0, 0, 0, 0.074, 0.05, 0.2);
+    noseTipGeo.dispose();
+
+    const airboxRimGeo = new THREE.TorusGeometry(0.115, 0.02, 8, 20);
+    bakeInto(accentGeos, airboxRimGeo, 0, 0.77, 0.02, 0, 0, 0, 1.05, 0.88, 1);
+    airboxRimGeo.dispose();
+  }
+
   // Flush merged static chassis / floor / aero meshes
   if (primaryGeos.length > 0) {
     const primaryMesh = new THREE.Mesh(mergeNormalized(primaryGeos), paintPrimary);
@@ -1806,6 +1828,16 @@ export function buildF1CarModel(
     wheelNut.rotation.z = Math.PI / 2;
     wheelNut.position.x = signX * (width / 2 + 0.015);
     spin.add(wheelNut);
+
+    if (isPlayerCar) {
+      const rimRing = new THREE.Mesh(
+        trackGeo(new THREE.TorusGeometry(radius * 0.57, 0.012, 6, 28)),
+        metalMat
+      );
+      rimRing.rotation.y = Math.PI / 2;
+      rimRing.position.x = signX * (width / 2 + 0.012);
+      spin.add(rimRing);
+    }
 
     const sideInner = new THREE.Mesh(
       trackGeo(new THREE.CircleGeometry(radius * 0.89, 28)),
