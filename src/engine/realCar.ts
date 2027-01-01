@@ -10,6 +10,7 @@ interface Assets { parts: Record<Lod, THREE.BufferGeometry[]>; centres: number[]
 const COMPOUND_COLORS: Record<string, string> = {
   soft: '#e10600', medium: '#ffd12e', hard: '#f0f0f0', inter: '#3bb44a', wet: '#0067ff',
 };
+const FLOOR_HEIGHT = 0.09; // height of the flat floor in the model file
 let assets: Promise<Assets> | null = null;
 
 async function load(): Promise<Assets> {
@@ -71,7 +72,14 @@ const BODY_PAINT = `
 const WHEEL_PAINT = `
   float r = length(vModel.yz);
   vec3 c = vec3(0.008);
-  if (r < 0.165) c = vec3(0.035, 0.037, 0.042);
+  float a = atan(vModel.y, vModel.z);
+  float ax = abs(vModel.x);
+  if (r > 0.236) {
+    c = vec3(0.022); // tread face
+    if (abs(ax - 0.03) < 0.007 || abs(ax - 0.085) < 0.007) c = vec3(0.0); // grooves
+  }
+  if (r > 0.214 && r < 0.228 && ax > 0.06 && sin(a * 26.0) > 0.0 && cos(a * 2.0) > 0.55) c = vec3(0.55);
+  if (r < 0.165) c = cos(a * 10.0) > 0.75 ? vec3(0.11, 0.115, 0.125) : vec3(0.025, 0.027, 0.032);
   if (r < 0.05) c = uPaint;
   if (r > 0.188 && r < 0.204 && abs(vModel.x) > 0.06) c = uTrim;
   diffuseColor.rgb = c;
@@ -103,6 +111,20 @@ export function attachRealCar(rig: F1CarRig, team: TeamSpecs, lod: Lod, castShad
   let compound = 'medium';
   const ringColor = new THREE.Color(COMPOUND_COLORS.medium);
   const materials: THREE.Material[] = [];
+  const oldMeshes: THREE.Object3D[] = [];
+  const newMeshes: THREE.Object3D[] = [];
+  let classic = false;
+  const showCorrectCar = () => {
+    if (!newMeshes.length) return; // model not loaded yet
+    oldMeshes.forEach((m) => (classic ? m.layers.set(0) : m.layers.disableAll()));
+    newMeshes.forEach((m) => (classic ? m.layers.disableAll() : m.layers.set(0)));
+  };
+  // Cockpit and T-cam were designed around the original bodywork, so they show it
+  rig.root.userData.setClassicView = (on: boolean) => {
+    if (on === classic) return;
+    classic = on;
+    showCorrectCar();
+  };
 
   const originalDispose = rig.dispose.bind(rig);
   rig.dispose = () => {
@@ -127,7 +149,7 @@ export function attachRealCar(rig: F1CarRig, team: TeamSpecs, lod: Lod, castShad
       if (o instanceof THREE.Mesh) {
         const m = o.material as THREE.Material;
         const isEffect = m.blending === THREE.AdditiveBlending || (m.transparent && o.position.y < 0.05);
-        if (!isEffect) o.layers.disableAll();
+        if (!isEffect) oldMeshes.push(o);
       }
       o.children.forEach(hide);
     };
@@ -154,17 +176,15 @@ export function attachRealCar(rig: F1CarRig, team: TeamSpecs, lod: Lod, castShad
       const mesh = new THREE.Mesh(geo, material);
       mesh.castShadow = castShadow;
       parent.add(mesh);
+      newMeshes.push(mesh);
       return mesh;
     };
 
     const bodyMesh = add(parts[lod][0], body, rig.chassisGroup);
     // Flatter than the length scale, with the floor just above the road
     const heightScale = scale * 0.87;
-    const floorY = parts[lod][0].boundingBox ?? new THREE.Box3().setFromBufferAttribute(
-      parts[lod][0].getAttribute('position') as THREE.BufferAttribute
-    );
     bodyMesh.scale.set(widthScale, heightScale, scale);
-    bodyMesh.position.set(0, 0.03 - floorY.min.y * heightScale, front.z + modelFrontZ * scale);
+    bodyMesh.position.set(0, 0.015 - FLOOR_HEIGHT * heightScale, front.z + modelFrontZ * scale);
     bodyMesh.rotation.y = Math.PI;
 
     const partFor = [4, 3, 2, 1]; // FL, FR, RL, RR
@@ -176,5 +196,6 @@ export function attachRealCar(rig: F1CarRig, team: TeamSpecs, lod: Lod, castShad
       mesh.scale.setScalar(radius / centres[part][1]);
       mesh.rotation.y = Math.PI;
     });
+    showCorrectCar();
   }).catch((err) => console.warn('Car model not loaded, using built-in car', err));
 }

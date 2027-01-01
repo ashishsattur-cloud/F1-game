@@ -5189,6 +5189,9 @@ export class RaceEngine {
       this.lastHiddenHelmetAgent = hideHelmetFor;
     }
 
+    const onboard = !inPitTvCam && (this.cameraMode === 'cockpit' || this.cameraMode === 'tcam');
+    this.racers.forEach((r) => r.rig.root.userData.setClassicView?.(onboard && r === activeAgent));
+
     if (!this.onboardCamInitialized) {
       this.smoothOnboardPitch = visPitch;
       this.smoothOnboardRoll = visRoll;
@@ -5232,7 +5235,7 @@ export class RaceEngine {
     } else if (this.cameraMode === 'cockpit') {
       const camScale = CAR_VISUAL_SCALE / 1.1;
       const highSpeedFov = THREE.MathUtils.clamp((speedKmh - 180) / 145, 0, 1) * 5.8;
-      _v2.set(shakeX * 0.35, 0.96 * camScale + shakeY * 0.32, -0.34 * camScale).applyEuler(activeAgent.rig.root.rotation);
+      _v2.set(shakeX * 0.35, 1.04 * camScale + shakeY * 0.32, 0.11 * camScale).applyEuler(activeAgent.rig.root.rotation);
       _camPos.copy(visPos).add(_v2);
       _v1.set(-sinH * cosPitch, sinPitch, -cosH * cosPitch);
       _camTarget.copy(_camPos).addScaledVector(_v1, 22);
@@ -5245,7 +5248,7 @@ export class RaceEngine {
       const camScale = CAR_VISUAL_SCALE / 1.1;
       const highSpeedFov = THREE.MathUtils.clamp((speedKmh - 180) / 145, 0, 1) * 6.0;
       _v1.set(-sinH * cosPitch, sinPitch, -cosH * cosPitch);
-      _camPos.copy(visPos).add(_v2.set(sinH * 0.42 * camScale + shakeX * 0.5, 1.38 * camScale + shakeY * 0.55, cosH * 0.46 * camScale));
+      _camPos.copy(visPos).add(_v2.set(sinH * 0.42 * camScale + shakeX * 0.5, 1.24 * camScale + shakeY * 0.55, cosH * 0.42 * camScale));
       _camTarget.copy(visPos).addScaledVector(_v1, 24);
       _camTarget.y += 0.4 * camScale;
       this.currentCamFov = THREE.MathUtils.damp(this.currentCamFov, 65 + (speedKmh / 350) * 6 + highSpeedFov, 5.5, dt);
