@@ -955,6 +955,42 @@ export function buildF1CarModel(
         expBot: 2.0,
       },
     ];
+    if (isPlayerCar) {
+      // Modern shape: tall wide inlet, deep undercut, then a long ramp down to the floor
+      const shape = [
+        // cy, ryTop, ryBot, rx scale
+        [0.43, 0.125, 0.07, 1.12],
+        [0.425, 0.15, 0.1, 1.15],
+        [0.37, 0.155, 0.16, 1.05],
+        [0.27, 0.11, 0.13, 0.95],
+        [0.215, 0.075, 0.095, 0.9],
+        [0.2, 0.045, 0.06, 0.9],
+      ];
+      podStations.forEach((st, i) => {
+        const [cy, ryTop, ryBot, width] = shape[i];
+        Object.assign(st, { cy, ryTop, ryBot, rx: st.rx * width, expTop: 3.2 });
+      });
+
+      // Bare carbon panel filling the undercut, so the paint sits above a dark lower body
+      const underGeo = buildLoftedHull(
+        [-0.5, -0.1, 0.4, 0.9, 1.3].map((z, i) => ({
+          z,
+          cx: side * [0.46, 0.46, 0.4, 0.3, 0.19][i] * sidepodWidthScale,
+          cy: 0.17,
+          rx: [0.14, 0.17, 0.15, 0.11, 0.07][i] * sidepodWidthScale,
+          ryTop: 0.1,
+          ryBot: 0.07,
+          expTop: 3,
+          expBot: 3,
+        })),
+        podSegs,
+        true,
+        true
+      );
+      bakeInto(matteCarbonGeos, underGeo);
+      underGeo.dispose();
+    }
+
     const podGeo = buildLoftedHull(podStations, podSegs, true, true);
     bakeInto(primaryGeos, podGeo);
     podGeo.dispose();
@@ -1046,6 +1082,7 @@ export function buildF1CarModel(
   louverGeo.dispose();
 
   // 4. Smooth Lofted Engine Cover Canopy, Airbox Roll Hoop, T-Cam & Curved Shark Fin
+  const coverHeight = isPlayerCar ? 1.18 : 1;
   const coverGeo = buildLoftedHull(
     [
       { z: 0.06, cy: 0.65, rx: 0.17, ryTop: 0.21, ryBot: 0.14, expTop: 2.0, expBot: 2.4 },
@@ -1059,7 +1096,7 @@ export function buildF1CarModel(
     true,
     true
   );
-  bakeInto(secondaryGeos, coverGeo);
+  bakeInto(isPlayerCar ? primaryGeos : secondaryGeos, coverGeo, 0, isPlayerCar ? -0.08 : 0, 0, 0, 0, 0, 1, coverHeight, 1);
   coverGeo.dispose();
 
   // Rounded Airbox Intake Cavity
@@ -1492,6 +1529,10 @@ export function buildF1CarModel(
   const frontWingLeft = fwLeft.group;
   const frontWingRight = fwRight.group;
   chassisBodyAnchor.add(frontWingLeft, frontWingRight);
+  if (isPlayerCar) {
+    // Span the full width of the car, like a real front wing
+    [frontWingLeft, frontWingRight].forEach((wing) => (wing.scale.x = 1.12));
+  }
 
   // 8. Sculpted Rear Wing Assembly with Airfoil Mainplane, DRS Flap, Swan-Neck Pylon & Curved Endplates
   const rwChordScale =
